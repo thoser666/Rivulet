@@ -73,7 +73,9 @@ these settings.
   default branch, and because the API keeps one record per project (last write
   wins) a publish on every `develop` push would only overwrite it while
   re-pulling the image. If the action's image breaks, the badge and API data go
-  stale for at most a week; the required check is unaffected.
+  stale for at most a week; the required check is unaffected. To refresh them
+  before the next scheduled run, see
+  [Publishing a Scorecard result on demand](#publishing-a-scorecard-result-on-demand).
 - **Cargo Audit** checks the committed lockfile against the RustSec Advisory
   Database and fails on vulnerabilities; informational warnings remain visible
   in the step summary.
@@ -93,6 +95,47 @@ by `rivulet-core/tests/ci_pinning.rs`. The nightly checker resolves each
 pinned ref with `git ls-remote`; each request has a 30-second timeout so a
 GitHub/network outage cannot hang the workflow indefinitely. It reports a
 newer major separately from same-major staleness.
+
+### Publishing a Scorecard result on demand
+
+`OpenSSF Scorecard (publish)` fires on the weekly schedule only (Mondays 04:17
+UTC, `cron: "17 4 * * 1"`). A pull request, a `develop` push and a manual
+dispatch all run the required scan without publishing, because the job's `if:` is
+the schedule guard. The OpenSSF API keeps one record per project (last write
+wins), so refreshing the badge and that record before the next scheduled run
+means widening the guard for one merge:
+
+1. In a pull request against `develop`, extend the `publish` job's guard so a
+   `develop` push qualifies:
+
+   ```yaml
+   if: (github.event_name == 'schedule' || github.event_name == 'push') && github.ref == 'refs/heads/develop'
+   ```
+
+   The same pull request has to relax the matching assertion in
+   `scorecard_workflow_runs_the_pinned_cli_without_a_docker_image`
+   (`rivulet-core/tests/ci_pinning.rs`), which rejects `'push'` in that line by
+   design. Without both edits the pinning gate stays red.
+
+2. Merge. The push to `develop` runs the whole workflow, and `OpenSSF Scorecard
+   (publish)` publishes the signed result.
+
+3. Confirm the publication: `gh run list --workflow=scorecard.yml --limit 3`
+   then `gh run view <run-id> --log`; the action logs whether the API accepted
+   the result. The record itself is
+   `https://api.securityscorecards.dev/projects/github.com/thoser666/Rivulet`,
+   the payload the badge reads.
+
+4. Revert both edits in a follow-up pull request. That revert publishes once
+   more — the same record with a newer timestamp — which is harmless.
+
+While the widened guard is on `develop`, every merge publishes and re-pulls the
+action's image, so keep that window short. `'push'` is preferred over
+`'workflow_dispatch'`, which the action still documents as experimental. If a
+scheduled run already exists, re-running all of its jobs keeps the original
+`schedule` event and `develop` ref, so the guard still matches — check the job
+list afterwards, and fall back to the widening above when the job stayed
+skipped.
 
 ### Code scanning alert management
 
