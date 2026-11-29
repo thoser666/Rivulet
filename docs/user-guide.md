@@ -60,6 +60,10 @@ Bei schmalen Fenstern kann die Sidebar eingeklappt werden. Alle wichtigen Aktion
 8. Kontrolliere Timer, FPS, Encoderlast und Dateigröße im Statusbereich.
 9. Klicke **Stop Recording**. Die MP4-Datei wird am konfigurierten Ausgabeort gespeichert.
 
+Die Aufnahme-Schaltflächen folgen der Oberflächensprache: **Aufnahme starten/stoppen**,
+**Pausieren/Fortsetzen** und **Stummschalten/Ton einschalten** (englisch: *Start/Stop
+recording*, *Pause/Resume*, *Mute/Unmute*). Die Live-Ansicht nutzt dieselben Beschriftungen.
+
 Standardmäßig wird nicht das rohe Capture-Bild aufgenommen, sondern die aktive
 Szene — die Komposition ist an, und die Aufnahme läuft deshalb in 1920×1080. Der
 Schalter dazu und der komplette Weg von der Szene bis ins gesendete Bild stehen

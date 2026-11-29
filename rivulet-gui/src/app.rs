@@ -13338,7 +13338,8 @@ impl eframe::App for RivuletApp {
                         ui.label(egui::RichText::new(self.tr("windows_screen_recording")).strong());
                         if self.is_windows_recording || self.is_aux_recording {
                             ui.horizontal(|ui| {
-                                let stop_response = theme::accent_button(ui, "⏹ Stop Recording");
+                                let stop_label = format!("⏹ {}", self.tr("stop_recording"));
+                                let stop_response = theme::accent_button(ui, stop_label);
                                 if stop_response.clicked() {
                                     if self.is_aux_recording {
                                         self.stop_aux_recording();
@@ -13349,18 +13350,18 @@ impl eframe::App for RivuletApp {
                                     self.is_muted = false;
                                 }
                                 let pause_label = if self.is_paused {
-                                    "▶ Resume"
+                                    format!("▶ {}", self.tr("resume_recording"))
                                 } else {
-                                    "⏸ Pause"
+                                    format!("⏸ {}", self.tr("pause_recording"))
                                 };
                                 let pause_response = theme::accent_button(ui, pause_label);
                                 if pause_response.clicked() {
                                     self.is_paused = !self.is_paused;
                                 }
                                 let mute_label = if self.is_muted {
-                                    "🔊 Unmute"
+                                    format!("🔊 {}", self.tr("unmute_recording"))
                                 } else {
-                                    "🔇 Mute"
+                                    format!("🔇 {}", self.tr("mute_recording"))
                                 };
                                 let mute_response = theme::accent_button(ui, mute_label);
                                 if mute_response.clicked() {
@@ -13869,17 +13870,17 @@ impl eframe::App for RivuletApp {
                                         self.is_muted = false;
                                     }
                                     let pause_label = if self.is_paused {
-                                        "▶ Resume"
+                                        format!("▶ {}", self.tr("resume_recording"))
                                     } else {
-                                        "⏸ Pause"
+                                        format!("⏸ {}", self.tr("pause_recording"))
                                     };
                                     if ui.button(pause_label).clicked() {
                                         self.is_paused = !self.is_paused;
                                     }
                                     let mute_label = if self.is_muted {
-                                        "🔊 Unmute"
+                                        format!("🔊 {}", self.tr("unmute_recording"))
                                     } else {
-                                        "🔇 Mute"
+                                        format!("🔇 {}", self.tr("mute_recording"))
                                     };
                                     if ui.button(mute_label).clicked() {
                                         self.is_muted = !self.is_muted;
@@ -22987,6 +22988,24 @@ type = {{ kind = "ui_panel", entry_point = "plugin.wasm" }}
             app.engine.audio_sources()[0].routing,
             AudioRouting::STREAM_ONLY
         );
+    }
+
+    #[test]
+    fn record_view_transport_labels_are_translated() {
+        use rivulet_core::Locale;
+        // The record view's transport buttons once rendered hard-coded English
+        // text; the keys must exist in both locales and carry a translation
+        // rather than falling back to the key name.
+        assert_eq!(Locale::En.tr("pause_recording"), "Pause");
+        assert_eq!(Locale::De.tr("pause_recording"), "Pausieren");
+        assert_eq!(Locale::En.tr("resume_recording"), "Resume");
+        assert_eq!(Locale::De.tr("resume_recording"), "Fortsetzen");
+        assert_eq!(Locale::En.tr("mute_recording"), "Mute");
+        assert_eq!(Locale::De.tr("mute_recording"), "Stummschalten");
+        assert_eq!(Locale::En.tr("unmute_recording"), "Unmute");
+        assert_eq!(Locale::De.tr("unmute_recording"), "Ton einschalten");
+        assert_ne!(Locale::En.tr("stop_recording"), "stop_recording");
+        assert_ne!(Locale::De.tr("stop_recording"), "stop_recording");
     }
 
     #[test]

@@ -1,5 +1,15 @@
 ## [Unreleased]
 
+- fix(gui): **the record view's transport buttons are translated.** Stop, pause
+  and mute were hard-coded English ("⏹ Stop Recording", "⏸ Pause", "▶ Resume",
+  "🔇 Mute", "🔊 Unmute") while every other label in the same panel went through
+  `tr()`, so a German UI mixed both languages. They now use `stop_recording` and
+  the new `pause_recording` / `resume_recording` / `mute_recording` /
+  `unmute_recording` keys (EN+DE), and the stop button is built like the Live
+  and non-Windows record views' one (`⏹ <label>`), so the same button reads the
+  same in every view; the non-Windows record view's four hard-coded labels moved
+  to the shared keys as well.
+
 - feat(gui): **the Live workspace is laid out for an 800x600 window.** The view
   used to stack picture, scene dock and mixer in the page's scroll area, so the
   dock started below the fold and the preview was scaled by width only
