@@ -1021,6 +1021,77 @@ fn scene_composition_default() -> bool {
     true
 }
 
+/// Collapsible group of the Settings view. The fourteen setting sections are
+/// folded into these four so the page is navigable instead of one flat column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+enum SettingsGroup {
+    /// Recording controls and outputs: record hotkeys and the NDI feed.
+    Recording,
+    /// Streaming and remote control: obs-websocket and the mobile companion.
+    Streaming,
+    /// Ingested signals: alerts, the webhook receiver and EventSub.
+    Signals,
+    /// Everything else: plugins, MIDI, updates, appearance, Discord presence,
+    /// telemetry and crash reports.
+    Advanced,
+}
+
+impl SettingsGroup {
+    /// i18n key of the group header; doubles as the stable egui id.
+    fn label_key(self) -> &'static str {
+        match self {
+            SettingsGroup::Recording => "settings_group_recording",
+            SettingsGroup::Streaming => "settings_group_streaming",
+            SettingsGroup::Signals => "settings_group_signals",
+            SettingsGroup::Advanced => "settings_group_advanced",
+        }
+    }
+}
+
+/// Open/closed state of the Settings view's groups. Persisted with the rest of
+/// the app state, so a group the user folded stays folded across view switches
+/// and restarts. `Advanced` starts folded: it only holds the rarely changed
+/// settings, and folding it shortens the page on a fresh install.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct SettingsGroupState {
+    recording: bool,
+    streaming: bool,
+    signals: bool,
+    advanced: bool,
+}
+
+impl Default for SettingsGroupState {
+    fn default() -> Self {
+        Self {
+            recording: true,
+            streaming: true,
+            signals: true,
+            advanced: false,
+        }
+    }
+}
+
+impl SettingsGroupState {
+    fn is_open(&self, group: SettingsGroup) -> bool {
+        match group {
+            SettingsGroup::Recording => self.recording,
+            SettingsGroup::Streaming => self.streaming,
+            SettingsGroup::Signals => self.signals,
+            SettingsGroup::Advanced => self.advanced,
+        }
+    }
+
+    fn set_open(&mut self, group: SettingsGroup, open: bool) {
+        match group {
+            SettingsGroup::Recording => self.recording = open,
+            SettingsGroup::Streaming => self.streaming = open,
+            SettingsGroup::Signals => self.signals = open,
+            SettingsGroup::Advanced => self.advanced = open,
+        }
+    }
+}
+
 #[derive(serde::Deserialize, serde::Serialize)]
 #[serde(default)]
 pub struct RivuletApp {
@@ -1041,6 +1112,11 @@ pub struct RivuletApp {
     /// ui-005). Persisted across sessions; `System` follows the OS
     /// reduce-motion setting. Persisted across sessions.
     motion_preference: theme::MotionPreference,
+
+    /// Open/closed state of the Settings view's collapsible groups. Persisted
+    /// so a folded group stays folded across restarts.
+    #[serde(default)]
+    settings_groups: SettingsGroupState,
     /// Reduce-motion state currently applied to the egui context (`None`
     /// until first applied). Not persisted.
     #[serde(skip)]
@@ -2134,6 +2210,7 @@ impl Default for RivuletApp {
             theme_applied: None,
             motion_preference: theme::MotionPreference::default(),
             motion_applied: None,
+            settings_groups: SettingsGroupState::default(),
             os_reduced_motion: None,
             os_reduced_motion_probed_at: None,
             discord_presence_enabled: true,
@@ -8649,6 +8726,24 @@ impl RivuletApp {
         });
     }
 
+    /// Draw the header of a Settings group and report whether its body should
+    /// be drawn this frame. The folding state lives in the persisted
+    /// [`SettingsGroupState`], so it survives view switches and restarts;
+    /// egui's own collapsing state only mirrors it.
+    fn settings_group_open(&mut self, ui: &mut egui::Ui, group: SettingsGroup) -> bool {
+        let mut open = self.settings_groups.is_open(group);
+        let title = self.tr(group.label_key()).to_string();
+        let response = egui::CollapsingHeader::new(egui::RichText::new(title).strong())
+            .id_salt(group.label_key())
+            .open(Some(open))
+            .show(ui, |_ui| {});
+        if response.header_response.clicked() {
+            open = !open;
+        }
+        self.settings_groups.set_open(group, open);
+        open
+    }
+
     fn draw_help_view(&mut self, ui: &mut egui::Ui) {
         ui.add_space(8.0);
         ui.label(egui::RichText::new(self.tr("nav_help")).strong());
@@ -14501,872 +14596,907 @@ impl eframe::App for RivuletApp {
                         ui.label(self.tr_fmt("section_planned", &[milestone.to_string()]));
                     }
 
-                    // Settings: updates section
+                    // Settings: four collapsible groups (recording, streaming,
+                    // signals, then the rarely touched settings) instead of one
+                    // flat column.
                     if self.view == AppView::Settings {
-                        ui.separator();
-                        ui.label(egui::RichText::new(self.tr("updates")).strong());
-                        ui.horizontal(|ui| {
-                            ui.label(self.tr_fmt(
-                                "updates_current_version",
-                                &[env!("CARGO_PKG_VERSION").to_string()],
-                            ));
-                            if theme::accent_button(ui, self.tr("check_for_updates")).clicked() {
-                                self.update_check_clicked = true;
-                            }
-                        });
-                        self.draw_update_status(ui);
                         self.handle_update_actions(ui.ctx().clone());
 
                         // Plugin permission-review dialog (drawn on top of
                         // the settings view while a review is open).
                         self.draw_plugin_review_dialog(ui.ctx());
-
-                        // Settings: appearance (color scheme)
-                        ui.separator();
-                        ui.label(egui::RichText::new(self.tr("theme")).strong());
-                        ui.horizontal(|ui| {
-                            for preference in theme::ThemePreference::all() {
+                        if self.settings_group_open(ui, SettingsGroup::Recording) {
+                            // Settings: NDI output — LAN monitor feed published
+                            // next to a recording/streaming session (M5 #77).
+                            let ndi_section = self.tr("ndi_section");
+                            let ndi_enable = self.tr("ndi_enable");
+                            let ndi_name = self.tr("ndi_name");
+                            let ndi_group = self.tr("ndi_group");
+                            let ndi_hint = self.tr("ndi_hint");
+                            let ndi_plugin_missing = self.tr("ndi_plugin_missing");
+                            ui.separator();
+                            ui.label(egui::RichText::new(ndi_section).strong());
+                            let ndi_colors = theme::StatusColors::for_ui(ui);
+                            if ui
+                                .checkbox(&mut self.ndi_output_enabled, ndi_enable)
+                                .changed()
+                            {
+                                self.apply_ndi_output();
+                            }
+                            ui.horizontal(|ui| {
+                                ui.label(ndi_name);
                                 if ui
-                                    .selectable_label(
-                                        self.theme == *preference,
-                                        self.tr(preference.key()),
+                                    .add(
+                                        egui::TextEdit::singleline(&mut self.ndi_output_name)
+                                            .hint_text("Rivulet")
+                                            .desired_width(180.0),
                                     )
-                                    .clicked()
+                                    .changed()
                                 {
-                                    self.theme = *preference;
+                                    self.apply_ndi_output();
                                 }
-                            }
-                        });
-
-                        // Settings: motion (ui-005, WCAG 2.3.3)
-                        ui.label(egui::RichText::new(self.tr("motion")).strong());
-                        ui.horizontal(|ui| {
-                            for preference in theme::MotionPreference::all() {
-                                if ui
-                                    .selectable_label(
-                                        self.motion_preference == *preference,
-                                        self.tr(preference.key()),
-                                    )
-                                    .clicked()
-                                {
-                                    self.motion_preference = *preference;
-                                }
-                            }
-                        });
-                        ui.label(egui::RichText::new(self.tr("motion_hint")).small().weak());
-
-                        // Settings: Discord Rich Presence (client id + opt-out)
-                        let discord_section = self.tr("discord_section");
-                        let discord_enable = self.tr("discord_presence_enable");
-                        let discord_client_id_label = self.tr("discord_client_id");
-                        let discord_client_id_hint = self.tr("discord_client_id_hint");
-                        let discord_client_id_apply = self.tr("discord_client_id_apply");
-                        let discord_client_id_note = self.tr("discord_client_id_note");
-                        let discord_large_image_label = self.tr("discord_large_image");
-                        let discord_large_image_hint = self.tr("discord_large_image_hint");
-                        ui.separator();
-                        ui.label(egui::RichText::new(discord_section).strong());
-                        ui.checkbox(&mut self.discord_presence_enabled, discord_enable);
-                        let mut apply_client_id = false;
-                        ui.horizontal(|ui| {
-                            ui.label(discord_client_id_label);
-                            apply_client_id = ui
-                                .add(
-                                    egui::TextEdit::singleline(
-                                        &mut self.discord_presence_client_id,
-                                    )
-                                    .hint_text(discord_client_id_hint)
-                                    .desired_width(220.0),
-                                )
-                                .lost_focus()
-                                && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        });
-                        if ui.button(discord_client_id_apply).clicked() {
-                            apply_client_id = true;
-                        }
-                        // Optional artwork asset: the key of an image uploaded
-                        // in the Discord Developer Portal (Rich Presence → Art
-                        // Assets). Rendered as the card artwork like OBS shows
-                        // its logo instead of the generic placeholder icon.
-                        ui.horizontal(|ui| {
-                            ui.label(discord_large_image_label);
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.discord_presence_large_image)
-                                    .hint_text(discord_large_image_hint)
-                                    .desired_width(180.0),
-                            );
-                            if ui.button(self.tr("discord_client_id_apply")).clicked() {
-                                // Force a rebuild so the new artwork applies
-                                // without restarting the app, and validate the
-                                // resulting payload immediately (overlong
-                                // status text / implausible asset key).
-                                apply_client_id = true;
-                            }
-                        });
-                        ui.small(self.tr("discord_large_image_note"));
-                        if apply_client_id {
-                            self.apply_discord_client_id();
-                            self.apply_discord_payload_validation();
-                        }
-                        if let Some(warning) = self.discord_client_id_warning {
-                            let text = match warning {
-                                rivulet_core::discord::ClientIdError::NotNumeric => {
-                                    self.tr("discord_client_id_error_not_numeric")
-                                }
-                                rivulet_core::discord::ClientIdError::Length => {
-                                    self.tr("discord_client_id_error_length")
-                                }
-                            };
-                            ui.colored_label(theme::StatusColors::for_ui(ui).error, text);
-                        }
-                        if let Some(issue) = self.discord_payload_warning {
-                            let text = match issue {
-                                rivulet_core::discord::PayloadIssue::FieldTooLong {
-                                    field,
-                                    len,
-                                } => self.tr_fmt(
-                                    "discord_payload_error_field_too_long",
-                                    &[field.to_owned(), len.to_string()],
-                                ),
-                                rivulet_core::discord::PayloadIssue::InvalidAssetKey => {
-                                    self.tr("discord_payload_error_asset_key").to_string()
-                                }
-                            };
-                            ui.colored_label(theme::StatusColors::for_ui(ui).error, text);
-                        }
-                        ui.small(discord_client_id_note);
-
-                        // Settings: opt-in usage telemetry (off by default,
-                        // privacy-first; see docs/telemetry.md).
-                        let telemetry_section = self.tr("telemetry_section");
-                        let telemetry_enable = self.tr("telemetry_enable");
-                        let telemetry_note = self.tr("telemetry_note");
-                        ui.separator();
-                        ui.label(egui::RichText::new(telemetry_section).strong());
-                        if ui
-                            .checkbox(&mut self.telemetry_enabled, telemetry_enable)
-                            .changed()
-                        {
-                            self.apply_telemetry_policy();
-                        }
-                        ui.small(telemetry_note);
-
-                        // Settings: build a redacted crash report for the
-                        // clipboard and open a prefilled GitHub issue. Local
-                        // only — nothing is transmitted (see docs/logging.md).
-                        let crash_section = self.tr("crash_report_section");
-                        let crash_button = self.tr("crash_report_button");
-                        let crash_note = self.tr("crash_report_note");
-                        ui.separator();
-                        ui.label(egui::RichText::new(crash_section).strong());
-                        if ui.button(crash_button).clicked() {
-                            self.request_crash_report();
-                        }
-                        ui.small(crash_note);
-                        if let Some(status) = self.crash_report_status.clone() {
-                            ui.small(status);
-                        }
-
-                        // Settings: native alert ingestion (follows/subs/
-                        // donations/raids) surfaced in the chat dock. Purely
-                        // local, never transmitted; the optional loopback
-                        // webhook receiver feeds the same queue (see
-                        // docs/alerts-ingest.md for the honest scope).
-                        let alert_section = self.tr("alert_section");
-                        let alert_enable = self.tr("alert_enable");
-                        let alert_note = self.tr("alert_note");
-                        ui.separator();
-                        ui.label(egui::RichText::new(alert_section).strong());
-                        if ui
-                            .checkbox(&mut self.alert_ingest_enabled, alert_enable)
-                            .changed()
-                        {
-                            self.apply_alerts_policy();
-                        }
-                        ui.small(alert_note);
-
-                        // Settings: loopback webhook receiver feeding the
-                        // ingestion queue (Streamlabs donation + Twitch
-                        // EventSub with HMAC verification; 127.0.0.1 only).
-                        let receiver_section = self.tr("alert_receiver_section");
-                        let receiver_enable = self.tr("alert_receiver_enable");
-                        let receiver_port = self.tr("alert_receiver_port");
-                        let receiver_secret = self.tr("alert_receiver_secret");
-                        let receiver_secret_note = self.tr("alert_receiver_secret_note");
-                        let receiver_note = self.tr("alert_receiver_note");
-                        ui.separator();
-                        ui.label(egui::RichText::new(receiver_section).strong());
-                        if ui
-                            .checkbox(&mut self.alerts_receiver_enabled, receiver_enable)
-                            .changed()
-                        {
-                            self.alerts_receiver_error = None;
-                        }
-                        ui.horizontal(|ui| {
-                            ui.label(receiver_port);
-                            ui.add(
-                                egui::DragValue::new(&mut self.alerts_receiver_port)
-                                    .range(1..=65535),
-                            );
-                        });
-                        egui::Grid::new("alerts_receiver_secret_grid")
-                            .num_columns(2)
-                            .show(ui, |ui| {
-                                ui.label(receiver_secret);
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.alerts_twitch_secret)
-                                        .password(true)
-                                        .desired_width(220.0),
-                                );
-                                ui.end_row();
                             });
-                        ui.small(receiver_secret_note);
-                        ui.small(receiver_note);
-                        if let Some(err) = &self.alerts_receiver_error {
-                            let colors = theme::StatusColors::for_ui(ui);
-                            let msg = err.clone();
-                            ui.colored_label(
-                                colors.warning,
-                                self.tr_fmt("alert_receiver_error", std::slice::from_ref(&msg)),
-                            );
-                        } else if let Some(rx) = &self.alerts_receiver {
-                            let addr = rx.addr().to_string();
-                            ui.small(
-                                self.tr_fmt("alert_receiver_running", std::slice::from_ref(&addr)),
-                            );
-                        }
-
-                        // Settings: outbound Twitch EventSub WebSocket — a
-                        // native, forwarder-free delivery path that pushes
-                        // follows/subs/gifts/raids straight into the same
-                        // ingestion queue (see docs/alerts-ingest.md).
-                        let eventsub_section = self.tr("alert_eventsub_section");
-                        let eventsub_enable = self.tr("alert_eventsub_enable");
-                        let eventsub_client_id = self.tr("alert_eventsub_client_id");
-                        let eventsub_token = self.tr("alert_eventsub_token");
-                        let eventsub_broadcaster = self.tr("alert_eventsub_broadcaster");
-                        let eventsub_raid_direction = self.tr("alert_eventsub_raid_direction");
-                        let eventsub_note = self.tr("alert_eventsub_note");
-                        ui.separator();
-                        ui.label(egui::RichText::new(eventsub_section).strong());
-                        if ui
-                            .checkbox(&mut self.alerts_eventsub_enabled, eventsub_enable)
-                            .changed()
-                        {
-                            self.alerts_eventsub_error = None;
-                        }
-                        ui.horizontal(|ui| {
-                            let colors = theme::StatusColors::for_ui(ui);
-                            if let Some(eventsub) = &self.alerts_eventsub {
-                                if eventsub.connected() {
-                                    let subs = eventsub.stats().2.to_string();
-                                    ui.colored_label(
-                                        colors.success,
-                                        self.tr_fmt(
-                                            "alert_eventsub_connected",
-                                            std::slice::from_ref(&subs),
-                                        ),
-                                    );
-                                }
-                            }
-                        });
-                        egui::Grid::new("alerts_eventsub_credentials_grid")
-                            .num_columns(2)
-                            .show(ui, |ui| {
-                                ui.label(eventsub_client_id);
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.alerts_eventsub_client_id)
-                                        .password(true)
-                                        .desired_width(220.0),
-                                );
-                                ui.end_row();
-                                ui.label(eventsub_token);
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.alerts_eventsub_token)
-                                        .password(true)
-                                        .desired_width(220.0),
-                                );
-                                ui.end_row();
-                                ui.label(eventsub_broadcaster);
-                                ui.add(
-                                    egui::TextEdit::singleline(
-                                        &mut self.alerts_eventsub_broadcaster_id,
+                            ui.horizontal(|ui| {
+                                ui.label(ndi_group);
+                                if ui
+                                    .add(
+                                        egui::TextEdit::singleline(&mut self.ndi_output_group)
+                                            .desired_width(180.0),
                                     )
-                                    .desired_width(220.0),
+                                    .changed()
+                                {
+                                    self.apply_ndi_output();
+                                }
+                            });
+                            ui.small(ndi_hint);
+                            if let Some(warning) = &self.ndi_warning {
+                                ui.colored_label(ndi_colors.error, warning);
+                            }
+                            if self.ndi_output_enabled
+                                && !rivulet_core::NdiOutput::new(self.ndi_output_name.trim(), true)
+                                    .plugin_available()
+                            {
+                                ui.colored_label(ndi_colors.warning, ndi_plugin_missing);
+                            }
+
+                            // Settings: hotkeys (per-action rebinding). In-app bindings
+                            // apply while the app is focused on every platform; on Windows
+                            // the bindings are additionally registered at the OS level so
+                            // they keep working while the app is unfocused (see
+                            // `reconcile_global_hotkeys`). See docs/hotkeys.md for the
+                            // exact platform matrix.
+                            let hotkeys_section = self.tr("hotkeys_section");
+                            let hotkeys_hint = self.tr("hotkeys_hint");
+                            let modifier_ctrl = self.tr("modifier_ctrl");
+                            let modifier_alt = self.tr("modifier_alt");
+                            let modifier_shift = self.tr("modifier_shift");
+                            ui.separator();
+                            ui.label(egui::RichText::new(hotkeys_section).strong());
+                            for action in
+                                ["record", "pause", "mute", "save_replay", "delete_source"]
+                            {
+                                self.draw_hotkey_rebind_row(ui, action);
+                            }
+                            ui.small(hotkeys_hint);
+                        }
+                        if self.settings_group_open(ui, SettingsGroup::Streaming) {
+                            // Settings: OBS WebSocket remote control (Stream Deck /
+                            // TouchPortal). Serves the obs-websocket v5 (JSON) protocol on
+                            // 127.0.0.1 so ecosystem tools can switch scenes and control
+                            // recording/streaming (see docs/obs-websocket.md).
+                            let obs_ws_section = self.tr("obs_ws_section");
+                            let obs_ws_enable = self.tr("obs_ws_enable");
+                            let obs_ws_port = self.tr("obs_ws_port");
+                            let obs_ws_password = self.tr("obs_ws_password");
+                            let obs_ws_password_hint = self.tr("obs_ws_password_hint");
+                            let obs_ws_hint = self.tr("obs_ws_hint");
+                            ui.separator();
+                            ui.label(egui::RichText::new(obs_ws_section).strong());
+                            let was_enabled = self.obs_ws_enabled;
+                            ui.checkbox(&mut self.obs_ws_enabled, obs_ws_enable);
+                            let mut port_dirty = false;
+                            let old_port = self.obs_ws_port;
+                            ui.horizontal(|ui| {
+                                ui.label(obs_ws_port);
+                                port_dirty = ui
+                                    .add(
+                                        egui::DragValue::new(&mut self.obs_ws_port)
+                                            .range(1..=65535)
+                                            .speed(1),
+                                    )
+                                    .changed();
+                            });
+                            let mut password_dirty = false;
+                            let old_password = self.obs_ws_password.clone();
+                            ui.horizontal(|ui| {
+                                ui.label(obs_ws_password);
+                                password_dirty = ui
+                                    .add(
+                                        egui::TextEdit::singleline(&mut self.obs_ws_password)
+                                            .password(true),
+                                    )
+                                    .changed();
+                            });
+                            ui.small(obs_ws_password_hint);
+                            if (port_dirty && old_port != self.obs_ws_port)
+                                || (password_dirty && old_password != self.obs_ws_password)
+                            {
+                                self.obs_ws_restart = true;
+                            }
+                            if let Some(status) = &self.obs_ws_status {
+                                ui.colored_label(
+                                    if self.obs_ws_enabled {
+                                        colors.success
+                                    } else {
+                                        colors.warning
+                                    },
+                                    status,
                                 );
-                                ui.end_row();
-                                // Raid direction: selects which channel.raid
-                                // condition the worker subscribes with
-                                // (from_/to_, or two subscriptions for both).
-                                // Changing it feeds the config comparison in
-                                // `apply_alerts_eventsub`, which restarts the
-                                // worker so the new subscriptions are created.
-                                ui.label(eventsub_raid_direction);
-                                // Labels are pre-resolved outside the closure
-                                // so the mutable field borrow and the `self.tr`
-                                // immutable borrow never overlap.
-                                let raid_labels: Vec<(rivulet_core::RaidAlertDirection, String)> =
-                                    rivulet_core::RaidAlertDirection::all()
+                            }
+                            if !self.obs_ws_enabled && was_enabled {
+                                self.obs_ws_status = Some(self.tr("obs_ws_stopped").to_owned());
+                            }
+                            ui.small(obs_ws_hint);
+
+                            // Settings: Mobile & HTTP remote companion (M6). Serves a
+                            // phone/browser page on the LAN that switches scenes and
+                            // controls recording/streaming through the authenticated
+                            // obs-websocket server above (see docs/remote-companion.md).
+                            let companion_section = self.tr("remote_companion_section");
+                            let companion_enable = self.tr("remote_companion_enable");
+                            let companion_port = self.tr("remote_companion_port");
+                            let companion_bind_lan = self.tr("remote_companion_bind_lan");
+                            let companion_bind_lan_hint = self.tr("remote_companion_bind_lan_hint");
+                            let companion_allow_stream_control =
+                                self.tr("remote_companion_allow_stream_control");
+                            let companion_allow_stream_control_hint =
+                                self.tr("remote_companion_allow_stream_control_hint");
+                            let companion_open_page = self.tr("remote_companion_open_page");
+                            ui.separator();
+                            ui.label(egui::RichText::new(companion_section).strong());
+                            let was_companion_enabled = self.remote_companion_enabled;
+                            let was_bind_lan = self.remote_companion_bind_lan;
+                            ui.checkbox(&mut self.remote_companion_enabled, companion_enable);
+                            let mut companion_port_dirty = false;
+                            let old_companion_port = self.remote_companion_port;
+                            ui.horizontal(|ui| {
+                                ui.label(companion_port);
+                                companion_port_dirty = ui
+                                    .add(
+                                        egui::DragValue::new(&mut self.remote_companion_port)
+                                            .range(1..=65535)
+                                            .speed(1),
+                                    )
+                                    .changed();
+                            });
+                            ui.checkbox(&mut self.remote_companion_bind_lan, companion_bind_lan);
+                            ui.small(companion_bind_lan_hint);
+                            // Widening the obs bind or serving the page from a new
+                            // port requires the obs server (and page) to restart.
+                            if companion_port_dirty
+                                && old_companion_port != self.remote_companion_port
+                            {
+                                self.obs_ws_restart = true;
+                            }
+                            if was_companion_enabled != self.remote_companion_enabled
+                                || was_bind_lan != self.remote_companion_bind_lan
+                            {
+                                self.obs_ws_restart = true;
+                            }
+                            if self.remote_companion_bind_lan {
+                                ui.horizontal(|ui| {
+                                    ui.checkbox(
+                                        &mut self.remote_allow_stream_control,
+                                        companion_allow_stream_control,
+                                    );
+                                    ui.small(companion_allow_stream_control_hint);
+                                });
+                            }
+                            if let Some(status) = &self.remote_companion_status {
+                                ui.colored_label(
+                                    if self.remote_companion_enabled && self.obs_ws_enabled {
+                                        colors.success
+                                    } else {
+                                        colors.warning
+                                    },
+                                    status,
+                                );
+                            }
+                            if (self.remote_companion_enabled && !was_companion_enabled)
+                                || (!self.remote_companion_enabled && was_companion_enabled)
+                            {
+                                // Flip the status line immediately on the toggle so
+                                // the section does not show a stale message.
+                                self.remote_companion_status = if self.remote_companion_enabled {
+                                    Some(self.tr("remote_companion_starting").to_owned())
+                                } else {
+                                    Some(self.tr("remote_companion_stopped").to_owned())
+                                };
+                            }
+                            if self.remote_companion_url.is_some()
+                                && ui.button(companion_open_page).clicked()
+                            {
+                                self.open_remote_companion_page();
+                            }
+                            ui.small(self.tr("remote_companion_hint"));
+                        }
+                        if self.settings_group_open(ui, SettingsGroup::Signals) {
+                            // Settings: native alert ingestion (follows/subs/
+                            // donations/raids) surfaced in the chat dock. Purely
+                            // local, never transmitted; the optional loopback
+                            // webhook receiver feeds the same queue (see
+                            // docs/alerts-ingest.md for the honest scope).
+                            let alert_section = self.tr("alert_section");
+                            let alert_enable = self.tr("alert_enable");
+                            let alert_note = self.tr("alert_note");
+                            ui.separator();
+                            ui.label(egui::RichText::new(alert_section).strong());
+                            if ui
+                                .checkbox(&mut self.alert_ingest_enabled, alert_enable)
+                                .changed()
+                            {
+                                self.apply_alerts_policy();
+                            }
+                            ui.small(alert_note);
+
+                            // Settings: loopback webhook receiver feeding the
+                            // ingestion queue (Streamlabs donation + Twitch
+                            // EventSub with HMAC verification; 127.0.0.1 only).
+                            let receiver_section = self.tr("alert_receiver_section");
+                            let receiver_enable = self.tr("alert_receiver_enable");
+                            let receiver_port = self.tr("alert_receiver_port");
+                            let receiver_secret = self.tr("alert_receiver_secret");
+                            let receiver_secret_note = self.tr("alert_receiver_secret_note");
+                            let receiver_note = self.tr("alert_receiver_note");
+                            ui.separator();
+                            ui.label(egui::RichText::new(receiver_section).strong());
+                            if ui
+                                .checkbox(&mut self.alerts_receiver_enabled, receiver_enable)
+                                .changed()
+                            {
+                                self.alerts_receiver_error = None;
+                            }
+                            ui.horizontal(|ui| {
+                                ui.label(receiver_port);
+                                ui.add(
+                                    egui::DragValue::new(&mut self.alerts_receiver_port)
+                                        .range(1..=65535),
+                                );
+                            });
+                            egui::Grid::new("alerts_receiver_secret_grid")
+                                .num_columns(2)
+                                .show(ui, |ui| {
+                                    ui.label(receiver_secret);
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.alerts_twitch_secret)
+                                            .password(true)
+                                            .desired_width(220.0),
+                                    );
+                                    ui.end_row();
+                                });
+                            ui.small(receiver_secret_note);
+                            ui.small(receiver_note);
+                            if let Some(err) = &self.alerts_receiver_error {
+                                let colors = theme::StatusColors::for_ui(ui);
+                                let msg = err.clone();
+                                ui.colored_label(
+                                    colors.warning,
+                                    self.tr_fmt("alert_receiver_error", std::slice::from_ref(&msg)),
+                                );
+                            } else if let Some(rx) = &self.alerts_receiver {
+                                let addr = rx.addr().to_string();
+                                ui.small(
+                                    self.tr_fmt(
+                                        "alert_receiver_running",
+                                        std::slice::from_ref(&addr),
+                                    ),
+                                );
+                            }
+
+                            // Settings: outbound Twitch EventSub WebSocket — a
+                            // native, forwarder-free delivery path that pushes
+                            // follows/subs/gifts/raids straight into the same
+                            // ingestion queue (see docs/alerts-ingest.md).
+                            let eventsub_section = self.tr("alert_eventsub_section");
+                            let eventsub_enable = self.tr("alert_eventsub_enable");
+                            let eventsub_client_id = self.tr("alert_eventsub_client_id");
+                            let eventsub_token = self.tr("alert_eventsub_token");
+                            let eventsub_broadcaster = self.tr("alert_eventsub_broadcaster");
+                            let eventsub_raid_direction = self.tr("alert_eventsub_raid_direction");
+                            let eventsub_note = self.tr("alert_eventsub_note");
+                            ui.separator();
+                            ui.label(egui::RichText::new(eventsub_section).strong());
+                            if ui
+                                .checkbox(&mut self.alerts_eventsub_enabled, eventsub_enable)
+                                .changed()
+                            {
+                                self.alerts_eventsub_error = None;
+                            }
+                            ui.horizontal(|ui| {
+                                let colors = theme::StatusColors::for_ui(ui);
+                                if let Some(eventsub) = &self.alerts_eventsub {
+                                    if eventsub.connected() {
+                                        let subs = eventsub.stats().2.to_string();
+                                        ui.colored_label(
+                                            colors.success,
+                                            self.tr_fmt(
+                                                "alert_eventsub_connected",
+                                                std::slice::from_ref(&subs),
+                                            ),
+                                        );
+                                    }
+                                }
+                            });
+                            egui::Grid::new("alerts_eventsub_credentials_grid")
+                                .num_columns(2)
+                                .show(ui, |ui| {
+                                    ui.label(eventsub_client_id);
+                                    ui.add(
+                                        egui::TextEdit::singleline(
+                                            &mut self.alerts_eventsub_client_id,
+                                        )
+                                        .password(true)
+                                        .desired_width(220.0),
+                                    );
+                                    ui.end_row();
+                                    ui.label(eventsub_token);
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.alerts_eventsub_token)
+                                            .password(true)
+                                            .desired_width(220.0),
+                                    );
+                                    ui.end_row();
+                                    ui.label(eventsub_broadcaster);
+                                    ui.add(
+                                        egui::TextEdit::singleline(
+                                            &mut self.alerts_eventsub_broadcaster_id,
+                                        )
+                                        .desired_width(220.0),
+                                    );
+                                    ui.end_row();
+                                    // Raid direction: selects which channel.raid
+                                    // condition the worker subscribes with
+                                    // (from_/to_, or two subscriptions for both).
+                                    // Changing it feeds the config comparison in
+                                    // `apply_alerts_eventsub`, which restarts the
+                                    // worker so the new subscriptions are created.
+                                    ui.label(eventsub_raid_direction);
+                                    // Labels are pre-resolved outside the closure
+                                    // so the mutable field borrow and the `self.tr`
+                                    // immutable borrow never overlap.
+                                    let raid_labels: Vec<(
+                                        rivulet_core::RaidAlertDirection,
+                                        String,
+                                    )> = rivulet_core::RaidAlertDirection::all()
                                         .iter()
                                         .map(|d| (*d, self.raid_direction_label(*d)))
                                         .collect();
-                                let selected_raid =
-                                    self.raid_direction_label(self.alerts_raid_direction);
-                                egui::ComboBox::from_id_salt("alerts_raid_direction")
-                                    .selected_text(selected_raid)
-                                    .show_ui(ui, |ui| {
-                                        for (direction, label) in &raid_labels {
-                                            ui.selectable_value(
-                                                &mut self.alerts_raid_direction,
-                                                *direction,
-                                                label.clone(),
-                                            );
-                                        }
-                                    });
-                                ui.end_row();
-                            });
-                        if let Some(err) = &self.alerts_eventsub_error {
-                            let colors = theme::StatusColors::for_ui(ui);
-                            let msg = err.clone();
-                            ui.colored_label(
-                                colors.warning,
-                                self.tr_fmt("alert_eventsub_error", std::slice::from_ref(&msg)),
-                            );
-                        }
-                        ui.small(eventsub_note);
-
-                        // Settings: NDI output — LAN monitor feed published
-                        // next to a recording/streaming session (M5 #77).
-                        let ndi_section = self.tr("ndi_section");
-                        let ndi_enable = self.tr("ndi_enable");
-                        let ndi_name = self.tr("ndi_name");
-                        let ndi_group = self.tr("ndi_group");
-                        let ndi_hint = self.tr("ndi_hint");
-                        let ndi_plugin_missing = self.tr("ndi_plugin_missing");
-                        ui.separator();
-                        ui.label(egui::RichText::new(ndi_section).strong());
-                        let ndi_colors = theme::StatusColors::for_ui(ui);
-                        if ui
-                            .checkbox(&mut self.ndi_output_enabled, ndi_enable)
-                            .changed()
-                        {
-                            self.apply_ndi_output();
-                        }
-                        ui.horizontal(|ui| {
-                            ui.label(ndi_name);
-                            if ui
-                                .add(
-                                    egui::TextEdit::singleline(&mut self.ndi_output_name)
-                                        .hint_text("Rivulet")
-                                        .desired_width(180.0),
-                                )
-                                .changed()
-                            {
-                                self.apply_ndi_output();
-                            }
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label(ndi_group);
-                            if ui
-                                .add(
-                                    egui::TextEdit::singleline(&mut self.ndi_output_group)
-                                        .desired_width(180.0),
-                                )
-                                .changed()
-                            {
-                                self.apply_ndi_output();
-                            }
-                        });
-                        ui.small(ndi_hint);
-                        if let Some(warning) = &self.ndi_warning {
-                            ui.colored_label(ndi_colors.error, warning);
-                        }
-                        if self.ndi_output_enabled
-                            && !rivulet_core::NdiOutput::new(self.ndi_output_name.trim(), true)
-                                .plugin_available()
-                        {
-                            ui.colored_label(ndi_colors.warning, ndi_plugin_missing);
-                        }
-
-                        // Settings: hotkeys (per-action rebinding). In-app bindings
-                        // apply while the app is focused on every platform; on Windows
-                        // the bindings are additionally registered at the OS level so
-                        // they keep working while the app is unfocused (see
-                        // `reconcile_global_hotkeys`). See docs/hotkeys.md for the
-                        // exact platform matrix.
-                        let hotkeys_section = self.tr("hotkeys_section");
-                        let hotkeys_hint = self.tr("hotkeys_hint");
-                        let modifier_ctrl = self.tr("modifier_ctrl");
-                        let modifier_alt = self.tr("modifier_alt");
-                        let modifier_shift = self.tr("modifier_shift");
-                        ui.separator();
-                        ui.label(egui::RichText::new(hotkeys_section).strong());
-                        for action in ["record", "pause", "mute", "save_replay", "delete_source"] {
-                            self.draw_hotkey_rebind_row(ui, action);
-                        }
-                        ui.small(hotkeys_hint);
-
-                        // Settings: OBS WebSocket remote control (Stream Deck /
-                        // TouchPortal). Serves the obs-websocket v5 (JSON) protocol on
-                        // 127.0.0.1 so ecosystem tools can switch scenes and control
-                        // recording/streaming (see docs/obs-websocket.md).
-                        let obs_ws_section = self.tr("obs_ws_section");
-                        let obs_ws_enable = self.tr("obs_ws_enable");
-                        let obs_ws_port = self.tr("obs_ws_port");
-                        let obs_ws_password = self.tr("obs_ws_password");
-                        let obs_ws_password_hint = self.tr("obs_ws_password_hint");
-                        let obs_ws_hint = self.tr("obs_ws_hint");
-                        ui.separator();
-                        ui.label(egui::RichText::new(obs_ws_section).strong());
-                        let was_enabled = self.obs_ws_enabled;
-                        ui.checkbox(&mut self.obs_ws_enabled, obs_ws_enable);
-                        let mut port_dirty = false;
-                        let old_port = self.obs_ws_port;
-                        ui.horizontal(|ui| {
-                            ui.label(obs_ws_port);
-                            port_dirty = ui
-                                .add(
-                                    egui::DragValue::new(&mut self.obs_ws_port)
-                                        .range(1..=65535)
-                                        .speed(1),
-                                )
-                                .changed();
-                        });
-                        let mut password_dirty = false;
-                        let old_password = self.obs_ws_password.clone();
-                        ui.horizontal(|ui| {
-                            ui.label(obs_ws_password);
-                            password_dirty = ui
-                                .add(
-                                    egui::TextEdit::singleline(&mut self.obs_ws_password)
-                                        .password(true),
-                                )
-                                .changed();
-                        });
-                        ui.small(obs_ws_password_hint);
-                        if (port_dirty && old_port != self.obs_ws_port)
-                            || (password_dirty && old_password != self.obs_ws_password)
-                        {
-                            self.obs_ws_restart = true;
-                        }
-                        if let Some(status) = &self.obs_ws_status {
-                            ui.colored_label(
-                                if self.obs_ws_enabled {
-                                    colors.success
-                                } else {
-                                    colors.warning
-                                },
-                                status,
-                            );
-                        }
-                        if !self.obs_ws_enabled && was_enabled {
-                            self.obs_ws_status = Some(self.tr("obs_ws_stopped").to_owned());
-                        }
-                        ui.small(obs_ws_hint);
-
-                        // Settings: Mobile & HTTP remote companion (M6). Serves a
-                        // phone/browser page on the LAN that switches scenes and
-                        // controls recording/streaming through the authenticated
-                        // obs-websocket server above (see docs/remote-companion.md).
-                        let companion_section = self.tr("remote_companion_section");
-                        let companion_enable = self.tr("remote_companion_enable");
-                        let companion_port = self.tr("remote_companion_port");
-                        let companion_bind_lan = self.tr("remote_companion_bind_lan");
-                        let companion_bind_lan_hint = self.tr("remote_companion_bind_lan_hint");
-                        let companion_allow_stream_control =
-                            self.tr("remote_companion_allow_stream_control");
-                        let companion_allow_stream_control_hint =
-                            self.tr("remote_companion_allow_stream_control_hint");
-                        let companion_open_page = self.tr("remote_companion_open_page");
-                        ui.separator();
-                        ui.label(egui::RichText::new(companion_section).strong());
-                        let was_companion_enabled = self.remote_companion_enabled;
-                        let was_bind_lan = self.remote_companion_bind_lan;
-                        ui.checkbox(&mut self.remote_companion_enabled, companion_enable);
-                        let mut companion_port_dirty = false;
-                        let old_companion_port = self.remote_companion_port;
-                        ui.horizontal(|ui| {
-                            ui.label(companion_port);
-                            companion_port_dirty = ui
-                                .add(
-                                    egui::DragValue::new(&mut self.remote_companion_port)
-                                        .range(1..=65535)
-                                        .speed(1),
-                                )
-                                .changed();
-                        });
-                        ui.checkbox(&mut self.remote_companion_bind_lan, companion_bind_lan);
-                        ui.small(companion_bind_lan_hint);
-                        // Widening the obs bind or serving the page from a new
-                        // port requires the obs server (and page) to restart.
-                        if companion_port_dirty && old_companion_port != self.remote_companion_port
-                        {
-                            self.obs_ws_restart = true;
-                        }
-                        if was_companion_enabled != self.remote_companion_enabled
-                            || was_bind_lan != self.remote_companion_bind_lan
-                        {
-                            self.obs_ws_restart = true;
-                        }
-                        if self.remote_companion_bind_lan {
-                            ui.horizontal(|ui| {
-                                ui.checkbox(
-                                    &mut self.remote_allow_stream_control,
-                                    companion_allow_stream_control,
-                                );
-                                ui.small(companion_allow_stream_control_hint);
-                            });
-                        }
-                        if let Some(status) = &self.remote_companion_status {
-                            ui.colored_label(
-                                if self.remote_companion_enabled && self.obs_ws_enabled {
-                                    colors.success
-                                } else {
-                                    colors.warning
-                                },
-                                status,
-                            );
-                        }
-                        if (self.remote_companion_enabled && !was_companion_enabled)
-                            || (!self.remote_companion_enabled && was_companion_enabled)
-                        {
-                            // Flip the status line immediately on the toggle so
-                            // the section does not show a stale message.
-                            self.remote_companion_status = if self.remote_companion_enabled {
-                                Some(self.tr("remote_companion_starting").to_owned())
-                            } else {
-                                Some(self.tr("remote_companion_stopped").to_owned())
-                            };
-                        }
-                        if self.remote_companion_url.is_some()
-                            && ui.button(companion_open_page).clicked()
-                        {
-                            self.open_remote_companion_page();
-                        }
-                        ui.small(self.tr("remote_companion_hint"));
-
-                        // Settings: Plugins — discovered bundles, permission
-                        // review and enable/disable (plugin-system RFC Phase 3).
-                        self.draw_plugins_section(ui);
-
-                        // Settings: MIDI controller mapping (Korg NanoKontrol etc.).
-                        // Maps MIDI messages (note/CC on a channel) to actions such as
-                        // scene switches, master volume, and chroma-key toggles.
-                        let midi_section = self.tr("midi_section");
-                        let midi_enable = self.tr("midi_enable");
-                        let midi_device = self.tr("midi_device");
-                        let midi_no_devices = self.tr("midi_no_devices");
-                        let midi_hint = self.tr("midi_hint");
-                        let midi_channel = self.tr("midi_channel");
-                        let midi_kind = self.tr("midi_kind");
-                        let midi_number = self.tr("midi_number");
-                        let midi_action = self.tr("midi_action");
-                        let midi_remove = self.tr("midi_remove");
-                        let midi_add = self.tr("midi_add");
-                        let midi_scene = self.tr("midi_scene");
-                        ui.separator();
-                        ui.label(egui::RichText::new(midi_section).strong());
-                        if ui.checkbox(&mut self.midi_enabled, midi_enable).changed() {
-                            self.midi_dirty = true;
-                        }
-                        // Device picker: refresh the list whenever the user opens the
-                        // dropdown so hot-plugged devices appear.
-                        ui.horizontal(|ui| {
-                            ui.label(midi_device);
-                            if self.midi_devices.is_empty() {
-                                self.midi_devices = list_devices();
-                            }
-                            if self.midi_devices.is_empty() {
-                                ui.weak(midi_no_devices);
-                            } else {
-                                let selected = self
-                                    .midi_devices
-                                    .get(self.midi_device_index)
-                                    .cloned()
-                                    .unwrap_or_default();
-                                let before = self.midi_device_index;
-                                egui::ComboBox::from_id_salt("midi_device")
-                                    .selected_text(selected)
-                                    .show_ui(ui, |ui| {
-                                        for (idx, name) in self.midi_devices.iter().enumerate() {
-                                            ui.selectable_value(
-                                                &mut self.midi_device_index,
-                                                idx,
-                                                name,
-                                            );
-                                        }
-                                    });
-                                if self.midi_device_index != before {
-                                    // Drop the cached list so it is re-enumerated (and
-                                    // the index re-validated) on the next open.
-                                    self.midi_devices = Vec::new();
-                                    self.midi_dirty = true;
-                                }
-                            }
-                        });
-                        if let Some(status) = &self.midi_status {
-                            ui.colored_label(colors.warning, status);
-                        }
-                        // Binding list with a remove button per row.
-                        let mut remove: Option<usize> = None;
-                        for (idx, binding) in self.midi_mapping.bindings.iter().enumerate() {
-                            ui.horizontal(|ui| {
-                                ui.label(format!(
-                                    "{} {} · ch {}",
-                                    binding.kind.label(),
-                                    binding.number,
-                                    binding.channel + 1
-                                ));
-                                ui.label(self.midi_action_label(&binding.action));
-                                if ui.small_button(midi_remove).clicked() {
-                                    remove = Some(idx);
-                                }
-                            });
-                        }
-                        if let Some(idx) = remove {
-                            self.midi_mapping.bindings.remove(idx);
-                            self.midi_dirty = true;
-                        }
-                        // "Add binding" row.
-                        ui.horizontal(|ui| {
-                            ui.label(midi_kind);
-                            for kind in [
-                                rivulet_core::MidiKind::NoteOn,
-                                rivulet_core::MidiKind::NoteOff,
-                                rivulet_core::MidiKind::ControlChange,
-                            ] {
-                                ui.selectable_value(&mut self.midi_new_kind, kind, kind.label());
-                            }
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label(midi_channel);
-                            let mut channel_ui = self.midi_new_channel + 1;
-                            if ui
-                                .add(egui::DragValue::new(&mut channel_ui).range(1..=16))
-                                .changed()
-                            {
-                                self.midi_new_channel = channel_ui - 1;
-                            }
-                            ui.label(midi_number);
-                            ui.add(egui::DragValue::new(&mut self.midi_new_number).range(0..=127));
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label(midi_action);
-                            let actions = [
-                                ("ToggleRecord", self.tr("midi_action_record")),
-                                ("ToggleStream", self.tr("midi_action_stream")),
-                                ("ToggleMute", self.tr("midi_action_mute")),
-                                ("SetMasterVolume", self.tr("midi_action_volume")),
-                                ("ToggleChromaKey", self.tr("midi_action_chroma")),
-                                ("SwitchScene", self.tr("midi_action_scene")),
-                            ];
-                            let selected = actions
-                                .iter()
-                                .find(|(name, _)| *name == self.midi_new_action)
-                                .map(|(_, label)| *label)
-                                .unwrap_or_else(|| self.midi_new_action.as_str());
-                            egui::ComboBox::from_id_salt("midi_action")
-                                .selected_text(selected)
-                                .show_ui(ui, |ui| {
-                                    for (name, label) in actions {
-                                        ui.selectable_value(
-                                            &mut self.midi_new_action,
-                                            name.to_owned(),
-                                            label,
-                                        );
-                                    }
-                                });
-                            if self.midi_new_action == "SwitchScene" {
-                                ui.label(midi_scene);
-                                let names: Vec<(uuid::Uuid, String)> = self
-                                    .scenes
-                                    .scenes()
-                                    .iter()
-                                    .map(|s| (s.id, s.name.clone()))
-                                    .collect();
-                                let selected_name = self
-                                    .midi_new_scene
-                                    .and_then(|id| names.iter().find(|(sid, _)| *sid == id))
-                                    .map(|(_, name)| name.clone())
-                                    .unwrap_or_else(|| self.tr("midi_scene_none").to_owned());
-                                egui::ComboBox::from_id_salt("midi_scene_pick")
-                                    .selected_text(selected_name)
-                                    .show_ui(ui, |ui| {
-                                        for (id, name) in &names {
-                                            if ui
-                                                .selectable_label(
-                                                    self.midi_new_scene == Some(*id),
-                                                    name,
-                                                )
-                                                .clicked()
-                                            {
-                                                self.midi_new_scene = Some(*id);
+                                    let selected_raid =
+                                        self.raid_direction_label(self.alerts_raid_direction);
+                                    egui::ComboBox::from_id_salt("alerts_raid_direction")
+                                        .selected_text(selected_raid)
+                                        .show_ui(ui, |ui| {
+                                            for (direction, label) in &raid_labels {
+                                                ui.selectable_value(
+                                                    &mut self.alerts_raid_direction,
+                                                    *direction,
+                                                    label.clone(),
+                                                );
                                             }
-                                        }
-                                    });
+                                        });
+                                    ui.end_row();
+                                });
+                            if let Some(err) = &self.alerts_eventsub_error {
+                                let colors = theme::StatusColors::for_ui(ui);
+                                let msg = err.clone();
+                                ui.colored_label(
+                                    colors.warning,
+                                    self.tr_fmt("alert_eventsub_error", std::slice::from_ref(&msg)),
+                                );
                             }
-                            if ui.button(midi_add).clicked() {
-                                let action = match self.midi_new_action.as_str() {
-                                    "ToggleStream" => rivulet_core::MidiAction::ToggleStream,
-                                    "ToggleMute" => rivulet_core::MidiAction::ToggleMute,
-                                    "SetMasterVolume" => rivulet_core::MidiAction::SetMasterVolume,
-                                    "ToggleChromaKey" => rivulet_core::MidiAction::ToggleChromaKey,
-                                    "SwitchScene" => {
-                                        if let Some(id) = self.midi_new_scene {
-                                            rivulet_core::MidiAction::SwitchScene(id)
-                                        } else {
-                                            rivulet_core::MidiAction::ToggleRecord
-                                        }
-                                    }
-                                    _ => rivulet_core::MidiAction::ToggleRecord,
-                                };
-                                self.midi_mapping
-                                    .bindings
-                                    .push(rivulet_core::MidiBinding::new(
-                                        self.midi_new_channel,
-                                        self.midi_new_kind,
-                                        self.midi_new_number,
-                                        action,
-                                    ));
+                            ui.small(eventsub_note);
+                        }
+                        if self.settings_group_open(ui, SettingsGroup::Advanced) {
+                            // Settings: Plugins — discovered bundles, permission
+                            // review and enable/disable (plugin-system RFC Phase 3).
+                            self.draw_plugins_section(ui);
+
+                            // Settings: MIDI controller mapping (Korg NanoKontrol etc.).
+                            // Maps MIDI messages (note/CC on a channel) to actions such as
+                            // scene switches, master volume, and chroma-key toggles.
+                            let midi_section = self.tr("midi_section");
+                            let midi_enable = self.tr("midi_enable");
+                            let midi_device = self.tr("midi_device");
+                            let midi_no_devices = self.tr("midi_no_devices");
+                            let midi_hint = self.tr("midi_hint");
+                            let midi_channel = self.tr("midi_channel");
+                            let midi_kind = self.tr("midi_kind");
+                            let midi_number = self.tr("midi_number");
+                            let midi_action = self.tr("midi_action");
+                            let midi_remove = self.tr("midi_remove");
+                            let midi_add = self.tr("midi_add");
+                            let midi_scene = self.tr("midi_scene");
+                            ui.separator();
+                            ui.label(egui::RichText::new(midi_section).strong());
+                            if ui.checkbox(&mut self.midi_enabled, midi_enable).changed() {
                                 self.midi_dirty = true;
                             }
-                        });
-                        // Learn mode: capture the next moved control into the row.
-                        ui.horizontal(|ui| {
-                            let learn_label = if self.midi_learn {
-                                self.tr("midi_learn_waiting")
-                            } else {
-                                self.tr("midi_learn")
-                            };
-                            let mut learn = self.midi_learn;
-                            if ui.selectable_label(self.midi_learn, learn_label).clicked() {
-                                learn = !self.midi_learn;
-                                if learn {
-                                    // Start fresh: clear any earlier capture.
-                                    self.midi_learn_captured = None;
+                            // Device picker: refresh the list whenever the user opens the
+                            // dropdown so hot-plugged devices appear.
+                            ui.horizontal(|ui| {
+                                ui.label(midi_device);
+                                if self.midi_devices.is_empty() {
+                                    self.midi_devices = list_devices();
                                 }
-                            }
-                            self.midi_learn = learn;
-                            if let Some(captured) = &self.midi_learn_captured {
-                                ui.label(format!(
-                                    "{}: {} {} · ch {}",
-                                    self.tr("midi_learn_captured"),
-                                    captured.kind.label(),
-                                    captured.number,
-                                    captured.channel + 1
-                                ));
-                                if ui.small_button(self.tr("midi_learn_clear")).clicked() {
-                                    self.midi_learn_captured = None;
-                                }
-                            }
-                        });
-                        // Per-device presets: save the whole mapping under a name for
-                        // the currently selected device, load it back, or delete it.
-                        let midi_presets_label = self.tr("midi_presets");
-                        let midi_preset_name_hint = self.tr("midi_preset_name_hint");
-                        let midi_preset_save = self.tr("midi_preset_save");
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new(midi_presets_label).strong());
-                            if ui
-                                .add_enabled(
-                                    self.midi_devices.get(self.midi_device_index).is_some(),
-                                    egui::TextEdit::singleline(&mut self.midi_preset_name)
-                                        .hint_text(midi_preset_name_hint),
-                                )
-                                .changed()
-                            {
-                                // Keep the dropdown in sync with the typed name.
-                                self.midi_selected_preset = Some(self.midi_preset_name.clone());
-                            }
-                            if ui
-                                .add_enabled(
-                                    !self.midi_preset_name.trim().is_empty()
-                                        && self.midi_devices.get(self.midi_device_index).is_some(),
-                                    egui::Button::new(midi_preset_save),
-                                )
-                                .clicked()
-                            {
-                                if let Some(device) =
-                                    self.midi_devices.get(self.midi_device_index).cloned()
-                                {
-                                    self.midi_presets.save(
-                                        &device,
-                                        self.midi_preset_name.trim(),
-                                        self.midi_mapping.clone(),
-                                    );
-                                    self.midi_selected_preset = Some(self.midi_preset_name.clone());
-                                }
-                            }
-                        });
-                        let midi_preset_load = self.tr("midi_preset_load");
-                        let midi_preset_apply = self.tr("midi_preset_apply");
-                        let midi_preset_apply_hint = self.tr("midi_preset_apply_hint");
-                        let midi_preset_delete = self.tr("midi_preset_delete");
-                        let midi_preset_delete_hint = self.tr("midi_preset_delete_hint");
-                        if let Some(device) = self.midi_devices.get(self.midi_device_index).cloned()
-                        {
-                            // Clone the names: they are only used to drive the dropdown
-                            // and the borrow would otherwise fight the mutable `self`
-                            // captures below.
-                            let names: Vec<String> = self
-                                .midi_presets
-                                .names_for(&device)
-                                .into_iter()
-                                .map(str::to_owned)
-                                .collect();
-                            if !names.is_empty() {
-                                ui.horizontal(|ui| {
-                                    ui.label(midi_preset_load);
-                                    egui::ComboBox::from_id_salt("midi_preset_pick")
-                                        .selected_text(
-                                            self.midi_selected_preset
-                                                .as_deref()
-                                                .filter(|n| names.iter().any(|c| c == n))
-                                                .unwrap_or_default(),
-                                        )
+                                if self.midi_devices.is_empty() {
+                                    ui.weak(midi_no_devices);
+                                } else {
+                                    let selected = self
+                                        .midi_devices
+                                        .get(self.midi_device_index)
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    let before = self.midi_device_index;
+                                    egui::ComboBox::from_id_salt("midi_device")
+                                        .selected_text(selected)
                                         .show_ui(ui, |ui| {
-                                            for name in &names {
+                                            for (idx, name) in self.midi_devices.iter().enumerate()
+                                            {
                                                 ui.selectable_value(
-                                                    &mut self.midi_selected_preset,
-                                                    Some(name.clone()),
+                                                    &mut self.midi_device_index,
+                                                    idx,
                                                     name,
                                                 );
                                             }
                                         });
-                                    if ui
-                                        .add_enabled(
-                                            self.midi_selected_preset.is_some(),
-                                            egui::Button::new(midi_preset_apply),
-                                        )
-                                        .on_hover_text(midi_preset_apply_hint)
-                                        .clicked()
-                                    {
-                                        if let Some(name) = self.midi_selected_preset.clone() {
-                                            if let Some(mapping) =
-                                                self.midi_presets.load(&device, &name)
-                                            {
-                                                self.midi_mapping = mapping.clone();
-                                                self.midi_dirty = true;
-                                            }
-                                        }
+                                    if self.midi_device_index != before {
+                                        // Drop the cached list so it is re-enumerated (and
+                                        // the index re-validated) on the next open.
+                                        self.midi_devices = Vec::new();
+                                        self.midi_dirty = true;
                                     }
-                                    if ui
-                                        .add_enabled(
-                                            self.midi_selected_preset.is_some(),
-                                            egui::Button::new(midi_preset_delete),
-                                        )
-                                        .on_hover_text(midi_preset_delete_hint)
-                                        .clicked()
-                                    {
-                                        if let Some(name) = self.midi_selected_preset.clone() {
-                                            self.midi_presets.delete(&device, &name);
-                                            self.midi_selected_preset = None;
-                                        }
+                                }
+                            });
+                            if let Some(status) = &self.midi_status {
+                                ui.colored_label(colors.warning, status);
+                            }
+                            // Binding list with a remove button per row.
+                            let mut remove: Option<usize> = None;
+                            for (idx, binding) in self.midi_mapping.bindings.iter().enumerate() {
+                                ui.horizontal(|ui| {
+                                    ui.label(format!(
+                                        "{} {} · ch {}",
+                                        binding.kind.label(),
+                                        binding.number,
+                                        binding.channel + 1
+                                    ));
+                                    ui.label(self.midi_action_label(&binding.action));
+                                    if ui.small_button(midi_remove).clicked() {
+                                        remove = Some(idx);
                                     }
                                 });
                             }
+                            if let Some(idx) = remove {
+                                self.midi_mapping.bindings.remove(idx);
+                                self.midi_dirty = true;
+                            }
+                            // "Add binding" row.
+                            ui.horizontal(|ui| {
+                                ui.label(midi_kind);
+                                for kind in [
+                                    rivulet_core::MidiKind::NoteOn,
+                                    rivulet_core::MidiKind::NoteOff,
+                                    rivulet_core::MidiKind::ControlChange,
+                                ] {
+                                    ui.selectable_value(
+                                        &mut self.midi_new_kind,
+                                        kind,
+                                        kind.label(),
+                                    );
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label(midi_channel);
+                                let mut channel_ui = self.midi_new_channel + 1;
+                                if ui
+                                    .add(egui::DragValue::new(&mut channel_ui).range(1..=16))
+                                    .changed()
+                                {
+                                    self.midi_new_channel = channel_ui - 1;
+                                }
+                                ui.label(midi_number);
+                                ui.add(
+                                    egui::DragValue::new(&mut self.midi_new_number).range(0..=127),
+                                );
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label(midi_action);
+                                let actions = [
+                                    ("ToggleRecord", self.tr("midi_action_record")),
+                                    ("ToggleStream", self.tr("midi_action_stream")),
+                                    ("ToggleMute", self.tr("midi_action_mute")),
+                                    ("SetMasterVolume", self.tr("midi_action_volume")),
+                                    ("ToggleChromaKey", self.tr("midi_action_chroma")),
+                                    ("SwitchScene", self.tr("midi_action_scene")),
+                                ];
+                                let selected = actions
+                                    .iter()
+                                    .find(|(name, _)| *name == self.midi_new_action)
+                                    .map(|(_, label)| *label)
+                                    .unwrap_or_else(|| self.midi_new_action.as_str());
+                                egui::ComboBox::from_id_salt("midi_action")
+                                    .selected_text(selected)
+                                    .show_ui(ui, |ui| {
+                                        for (name, label) in actions {
+                                            ui.selectable_value(
+                                                &mut self.midi_new_action,
+                                                name.to_owned(),
+                                                label,
+                                            );
+                                        }
+                                    });
+                                if self.midi_new_action == "SwitchScene" {
+                                    ui.label(midi_scene);
+                                    let names: Vec<(uuid::Uuid, String)> = self
+                                        .scenes
+                                        .scenes()
+                                        .iter()
+                                        .map(|s| (s.id, s.name.clone()))
+                                        .collect();
+                                    let selected_name = self
+                                        .midi_new_scene
+                                        .and_then(|id| names.iter().find(|(sid, _)| *sid == id))
+                                        .map(|(_, name)| name.clone())
+                                        .unwrap_or_else(|| self.tr("midi_scene_none").to_owned());
+                                    egui::ComboBox::from_id_salt("midi_scene_pick")
+                                        .selected_text(selected_name)
+                                        .show_ui(ui, |ui| {
+                                            for (id, name) in &names {
+                                                if ui
+                                                    .selectable_label(
+                                                        self.midi_new_scene == Some(*id),
+                                                        name,
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    self.midi_new_scene = Some(*id);
+                                                }
+                                            }
+                                        });
+                                }
+                                if ui.button(midi_add).clicked() {
+                                    let action = match self.midi_new_action.as_str() {
+                                        "ToggleStream" => rivulet_core::MidiAction::ToggleStream,
+                                        "ToggleMute" => rivulet_core::MidiAction::ToggleMute,
+                                        "SetMasterVolume" => {
+                                            rivulet_core::MidiAction::SetMasterVolume
+                                        }
+                                        "ToggleChromaKey" => {
+                                            rivulet_core::MidiAction::ToggleChromaKey
+                                        }
+                                        "SwitchScene" => {
+                                            if let Some(id) = self.midi_new_scene {
+                                                rivulet_core::MidiAction::SwitchScene(id)
+                                            } else {
+                                                rivulet_core::MidiAction::ToggleRecord
+                                            }
+                                        }
+                                        _ => rivulet_core::MidiAction::ToggleRecord,
+                                    };
+                                    self.midi_mapping.bindings.push(
+                                        rivulet_core::MidiBinding::new(
+                                            self.midi_new_channel,
+                                            self.midi_new_kind,
+                                            self.midi_new_number,
+                                            action,
+                                        ),
+                                    );
+                                    self.midi_dirty = true;
+                                }
+                            });
+                            // Learn mode: capture the next moved control into the row.
+                            ui.horizontal(|ui| {
+                                let learn_label = if self.midi_learn {
+                                    self.tr("midi_learn_waiting")
+                                } else {
+                                    self.tr("midi_learn")
+                                };
+                                let mut learn = self.midi_learn;
+                                if ui.selectable_label(self.midi_learn, learn_label).clicked() {
+                                    learn = !self.midi_learn;
+                                    if learn {
+                                        // Start fresh: clear any earlier capture.
+                                        self.midi_learn_captured = None;
+                                    }
+                                }
+                                self.midi_learn = learn;
+                                if let Some(captured) = &self.midi_learn_captured {
+                                    ui.label(format!(
+                                        "{}: {} {} · ch {}",
+                                        self.tr("midi_learn_captured"),
+                                        captured.kind.label(),
+                                        captured.number,
+                                        captured.channel + 1
+                                    ));
+                                    if ui.small_button(self.tr("midi_learn_clear")).clicked() {
+                                        self.midi_learn_captured = None;
+                                    }
+                                }
+                            });
+                            // Per-device presets: save the whole mapping under a name for
+                            // the currently selected device, load it back, or delete it.
+                            let midi_presets_label = self.tr("midi_presets");
+                            let midi_preset_name_hint = self.tr("midi_preset_name_hint");
+                            let midi_preset_save = self.tr("midi_preset_save");
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new(midi_presets_label).strong());
+                                if ui
+                                    .add_enabled(
+                                        self.midi_devices.get(self.midi_device_index).is_some(),
+                                        egui::TextEdit::singleline(&mut self.midi_preset_name)
+                                            .hint_text(midi_preset_name_hint),
+                                    )
+                                    .changed()
+                                {
+                                    // Keep the dropdown in sync with the typed name.
+                                    self.midi_selected_preset = Some(self.midi_preset_name.clone());
+                                }
+                                if ui
+                                    .add_enabled(
+                                        !self.midi_preset_name.trim().is_empty()
+                                            && self
+                                                .midi_devices
+                                                .get(self.midi_device_index)
+                                                .is_some(),
+                                        egui::Button::new(midi_preset_save),
+                                    )
+                                    .clicked()
+                                {
+                                    if let Some(device) =
+                                        self.midi_devices.get(self.midi_device_index).cloned()
+                                    {
+                                        self.midi_presets.save(
+                                            &device,
+                                            self.midi_preset_name.trim(),
+                                            self.midi_mapping.clone(),
+                                        );
+                                        self.midi_selected_preset =
+                                            Some(self.midi_preset_name.clone());
+                                    }
+                                }
+                            });
+                            let midi_preset_load = self.tr("midi_preset_load");
+                            let midi_preset_apply = self.tr("midi_preset_apply");
+                            let midi_preset_apply_hint = self.tr("midi_preset_apply_hint");
+                            let midi_preset_delete = self.tr("midi_preset_delete");
+                            let midi_preset_delete_hint = self.tr("midi_preset_delete_hint");
+                            if let Some(device) =
+                                self.midi_devices.get(self.midi_device_index).cloned()
+                            {
+                                // Clone the names: they are only used to drive the dropdown
+                                // and the borrow would otherwise fight the mutable `self`
+                                // captures below.
+                                let names: Vec<String> = self
+                                    .midi_presets
+                                    .names_for(&device)
+                                    .into_iter()
+                                    .map(str::to_owned)
+                                    .collect();
+                                if !names.is_empty() {
+                                    ui.horizontal(|ui| {
+                                        ui.label(midi_preset_load);
+                                        egui::ComboBox::from_id_salt("midi_preset_pick")
+                                            .selected_text(
+                                                self.midi_selected_preset
+                                                    .as_deref()
+                                                    .filter(|n| names.iter().any(|c| c == n))
+                                                    .unwrap_or_default(),
+                                            )
+                                            .show_ui(ui, |ui| {
+                                                for name in &names {
+                                                    ui.selectable_value(
+                                                        &mut self.midi_selected_preset,
+                                                        Some(name.clone()),
+                                                        name,
+                                                    );
+                                                }
+                                            });
+                                        if ui
+                                            .add_enabled(
+                                                self.midi_selected_preset.is_some(),
+                                                egui::Button::new(midi_preset_apply),
+                                            )
+                                            .on_hover_text(midi_preset_apply_hint)
+                                            .clicked()
+                                        {
+                                            if let Some(name) = self.midi_selected_preset.clone() {
+                                                if let Some(mapping) =
+                                                    self.midi_presets.load(&device, &name)
+                                                {
+                                                    self.midi_mapping = mapping.clone();
+                                                    self.midi_dirty = true;
+                                                }
+                                            }
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                self.midi_selected_preset.is_some(),
+                                                egui::Button::new(midi_preset_delete),
+                                            )
+                                            .on_hover_text(midi_preset_delete_hint)
+                                            .clicked()
+                                        {
+                                            if let Some(name) = self.midi_selected_preset.clone() {
+                                                self.midi_presets.delete(&device, &name);
+                                                self.midi_selected_preset = None;
+                                            }
+                                        }
+                                    });
+                                }
+                            }
+                            ui.small(midi_hint);
+                            ui.separator();
+                            ui.label(egui::RichText::new(self.tr("updates")).strong());
+                            ui.horizontal(|ui| {
+                                ui.label(self.tr_fmt(
+                                    "updates_current_version",
+                                    &[env!("CARGO_PKG_VERSION").to_string()],
+                                ));
+                                if theme::accent_button(ui, self.tr("check_for_updates")).clicked()
+                                {
+                                    self.update_check_clicked = true;
+                                }
+                            });
+                            self.draw_update_status(ui);
+
+                            // Settings: appearance (color scheme)
+                            ui.separator();
+                            ui.label(egui::RichText::new(self.tr("theme")).strong());
+                            ui.horizontal(|ui| {
+                                for preference in theme::ThemePreference::all() {
+                                    if ui
+                                        .selectable_label(
+                                            self.theme == *preference,
+                                            self.tr(preference.key()),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.theme = *preference;
+                                    }
+                                }
+                            });
+
+                            // Settings: motion (ui-005, WCAG 2.3.3)
+                            ui.label(egui::RichText::new(self.tr("motion")).strong());
+                            ui.horizontal(|ui| {
+                                for preference in theme::MotionPreference::all() {
+                                    if ui
+                                        .selectable_label(
+                                            self.motion_preference == *preference,
+                                            self.tr(preference.key()),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.motion_preference = *preference;
+                                    }
+                                }
+                            });
+                            ui.label(egui::RichText::new(self.tr("motion_hint")).small().weak());
+
+                            // Settings: Discord Rich Presence (client id + opt-out)
+                            let discord_section = self.tr("discord_section");
+                            let discord_enable = self.tr("discord_presence_enable");
+                            let discord_client_id_label = self.tr("discord_client_id");
+                            let discord_client_id_hint = self.tr("discord_client_id_hint");
+                            let discord_client_id_apply = self.tr("discord_client_id_apply");
+                            let discord_client_id_note = self.tr("discord_client_id_note");
+                            let discord_large_image_label = self.tr("discord_large_image");
+                            let discord_large_image_hint = self.tr("discord_large_image_hint");
+                            ui.separator();
+                            ui.label(egui::RichText::new(discord_section).strong());
+                            ui.checkbox(&mut self.discord_presence_enabled, discord_enable);
+                            let mut apply_client_id = false;
+                            ui.horizontal(|ui| {
+                                ui.label(discord_client_id_label);
+                                apply_client_id = ui
+                                    .add(
+                                        egui::TextEdit::singleline(
+                                            &mut self.discord_presence_client_id,
+                                        )
+                                        .hint_text(discord_client_id_hint)
+                                        .desired_width(220.0),
+                                    )
+                                    .lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            });
+                            if ui.button(discord_client_id_apply).clicked() {
+                                apply_client_id = true;
+                            }
+                            // Optional artwork asset: the key of an image uploaded
+                            // in the Discord Developer Portal (Rich Presence → Art
+                            // Assets). Rendered as the card artwork like OBS shows
+                            // its logo instead of the generic placeholder icon.
+                            ui.horizontal(|ui| {
+                                ui.label(discord_large_image_label);
+                                ui.add(
+                                    egui::TextEdit::singleline(
+                                        &mut self.discord_presence_large_image,
+                                    )
+                                    .hint_text(discord_large_image_hint)
+                                    .desired_width(180.0),
+                                );
+                                if ui.button(self.tr("discord_client_id_apply")).clicked() {
+                                    // Force a rebuild so the new artwork applies
+                                    // without restarting the app, and validate the
+                                    // resulting payload immediately (overlong
+                                    // status text / implausible asset key).
+                                    apply_client_id = true;
+                                }
+                            });
+                            ui.small(self.tr("discord_large_image_note"));
+                            if apply_client_id {
+                                self.apply_discord_client_id();
+                                self.apply_discord_payload_validation();
+                            }
+                            if let Some(warning) = self.discord_client_id_warning {
+                                let text = match warning {
+                                    rivulet_core::discord::ClientIdError::NotNumeric => {
+                                        self.tr("discord_client_id_error_not_numeric")
+                                    }
+                                    rivulet_core::discord::ClientIdError::Length => {
+                                        self.tr("discord_client_id_error_length")
+                                    }
+                                };
+                                ui.colored_label(theme::StatusColors::for_ui(ui).error, text);
+                            }
+                            if let Some(issue) = self.discord_payload_warning {
+                                let text = match issue {
+                                    rivulet_core::discord::PayloadIssue::FieldTooLong {
+                                        field,
+                                        len,
+                                    } => self.tr_fmt(
+                                        "discord_payload_error_field_too_long",
+                                        &[field.to_owned(), len.to_string()],
+                                    ),
+                                    rivulet_core::discord::PayloadIssue::InvalidAssetKey => {
+                                        self.tr("discord_payload_error_asset_key").to_string()
+                                    }
+                                };
+                                ui.colored_label(theme::StatusColors::for_ui(ui).error, text);
+                            }
+                            ui.small(discord_client_id_note);
+
+                            // Settings: opt-in usage telemetry (off by default,
+                            // privacy-first; see docs/telemetry.md).
+                            let telemetry_section = self.tr("telemetry_section");
+                            let telemetry_enable = self.tr("telemetry_enable");
+                            let telemetry_note = self.tr("telemetry_note");
+                            ui.separator();
+                            ui.label(egui::RichText::new(telemetry_section).strong());
+                            if ui
+                                .checkbox(&mut self.telemetry_enabled, telemetry_enable)
+                                .changed()
+                            {
+                                self.apply_telemetry_policy();
+                            }
+                            ui.small(telemetry_note);
+
+                            // Settings: build a redacted crash report for the
+                            // clipboard and open a prefilled GitHub issue. Local
+                            // only — nothing is transmitted (see docs/logging.md).
+                            let crash_section = self.tr("crash_report_section");
+                            let crash_button = self.tr("crash_report_button");
+                            let crash_note = self.tr("crash_report_note");
+                            ui.separator();
+                            ui.label(egui::RichText::new(crash_section).strong());
+                            if ui.button(crash_button).clicked() {
+                                self.request_crash_report();
+                            }
+                            ui.small(crash_note);
+                            if let Some(status) = self.crash_report_status.clone() {
+                                ui.small(status);
+                            }
                         }
-                        ui.small(midi_hint);
                     }
 
                     ui.horizontal(|ui| {

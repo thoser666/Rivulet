@@ -73,6 +73,19 @@
   `1bd86f2` -> `915412f`; `security.yml` and `scorecard.yml` both point at the
   released commit, `docs/ci-action-pins.md` is regenerated and the
   `PINNED_ACTIONS` table in `rivulet-core/tests/ci_pinning.rs` matches.
+- feat(gui): **the Settings view is split into four collapsible groups.** The
+  fourteen sections used to be one flat column; they now sit under Recording
+  (NDI output, hotkeys), Streaming (obs-websocket, remote companion), Signals
+  (alerts, webhook receiver, EventSub) and Advanced (plugins, MIDI, updates,
+  theme/motion, Discord presence, telemetry, crash reports), in that order.
+  Each group is a `CollapsingHeader` whose open state is stored in the app
+  state (`settings_groups`), so a folded group stays folded across view
+  switches and restarts; Advanced starts folded, the other three start open.
+  Update handling and the plugin permission dialog were hoisted out of the
+  sections, so a folded group can neither stall an update nor hide the dialog.
+  The four headers are translated in EN+DE (`settings_group_recording`,
+  `settings_group_streaming`, `settings_group_signals`,
+  `settings_group_advanced`).
 
 - fix(deps): **`cookie` moves to 0.18.3, clearing `RUSTSEC-2026-0594`** — a
   medium (6.5) advisory published on 2026-11-23: private cookies took their

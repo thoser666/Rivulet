@@ -981,6 +981,10 @@ Discord Rich Presence. Never includes stream keys, URLs, paths or window titles.
                 ("mixer_unavailable", "The audio mixer is currently only available on Linux."),
                 // Theme
                 ("theme", "Theme"),
+                ("settings_group_recording", "Recording"),
+                ("settings_group_streaming", "Streaming"),
+                ("settings_group_signals", "Signals"),
+                ("settings_group_advanced", "Advanced"),
                 ("theme_system", "System"),
                 ("theme_dark", "Dark"),
                 ("theme_light", "Light"),
@@ -1895,6 +1899,10 @@ Discord Rich Presence. Enthält nie Stream-Keys, URLs, Pfade oder Fenstertitel."
                 ("mixer_unavailable", "Der Audio-Mixer ist derzeit nur unter Linux verfügbar."),
                 // Theme
                 ("theme", "Farbschema"),
+                ("settings_group_recording", "Aufnahme"),
+                ("settings_group_streaming", "Streaming"),
+                ("settings_group_signals", "Signale"),
+                ("settings_group_advanced", "Erweitert"),
                 ("theme_system", "System"),
                 ("theme_dark", "Dunkel"),
                 ("theme_light", "Hell"),
