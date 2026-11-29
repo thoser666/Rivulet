@@ -169,6 +169,16 @@ Die Vorschau zeigt vor der Aufnahme das ausgewählte Capture-Ziel und während d
 
 Eine Vorschau ist eine Zielkontrolle, kein Qualitätsnachweis für den finalen Encode. Prüfe für wichtige Aufnahmen zusätzlich FPS und Dateigröße.
 
+### Arbeitsfläche und kleine Fenster
+
+Die Live-Ansicht ist auf ein 800×600-Fenster ausgelegt: Die Aufnahme-/Stream-Leiste steht oben,
+Bild und Szenen-Dock teilen sich die obere Reihe (Dock rechts), der Mixer liegt als Leiste darunter.
+Das Bild wird in Breite und Höhe eingepasst und reserviert schon vor dem ersten Frame seinen Platz
+im 16:9-Format, damit das Layout beim Start der Vorschau nicht springt. Nur Dock und Mixer scrollen
+innerhalb ihres Bereichs. Reicht die Höhe nicht — sehr kleines Fenster oder viele Status- und
+Fehlermeldungen —, bekommt die Arbeitsfläche einen eigenen Scrollbereich, statt unten abgeschnitten
+zu werden.
+
 ## 7. Streaming einrichten
 
 1. Öffne **Stream**.
