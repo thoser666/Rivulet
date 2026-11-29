@@ -13338,7 +13338,8 @@ impl eframe::App for RivuletApp {
                         ui.label(egui::RichText::new(self.tr("windows_screen_recording")).strong());
                         if self.is_windows_recording || self.is_aux_recording {
                             ui.horizontal(|ui| {
-                                let stop_response = theme::accent_button(ui, "⏹ Stop Recording");
+                                let stop_label = format!("⏹ {}", self.tr("stop_recording"));
+                                let stop_response = theme::accent_button(ui, stop_label);
                                 if stop_response.clicked() {
                                     if self.is_aux_recording {
                                         self.stop_aux_recording();
@@ -13349,18 +13350,18 @@ impl eframe::App for RivuletApp {
                                     self.is_muted = false;
                                 }
                                 let pause_label = if self.is_paused {
-                                    "▶ Resume"
+                                    format!("▶ {}", self.tr("resume_recording"))
                                 } else {
-                                    "⏸ Pause"
+                                    format!("⏸ {}", self.tr("pause_recording"))
                                 };
                                 let pause_response = theme::accent_button(ui, pause_label);
                                 if pause_response.clicked() {
                                     self.is_paused = !self.is_paused;
                                 }
                                 let mute_label = if self.is_muted {
-                                    "🔊 Unmute"
+                                    format!("🔊 {}", self.tr("unmute_recording"))
                                 } else {
-                                    "🔇 Mute"
+                                    format!("🔇 {}", self.tr("mute_recording"))
                                 };
                                 let mute_response = theme::accent_button(ui, mute_label);
                                 if mute_response.clicked() {
@@ -13869,17 +13870,17 @@ impl eframe::App for RivuletApp {
                                         self.is_muted = false;
                                     }
                                     let pause_label = if self.is_paused {
-                                        "▶ Resume"
+                                        format!("▶ {}", self.tr("resume_recording"))
                                     } else {
-                                        "⏸ Pause"
+                                        format!("⏸ {}", self.tr("pause_recording"))
                                     };
                                     if ui.button(pause_label).clicked() {
                                         self.is_paused = !self.is_paused;
                                     }
                                     let mute_label = if self.is_muted {
-                                        "🔊 Unmute"
+                                        format!("🔊 {}", self.tr("unmute_recording"))
                                     } else {
-                                        "🔇 Mute"
+                                        format!("🔇 {}", self.tr("mute_recording"))
                                     };
                                     if ui.button(mute_label).clicked() {
                                         self.is_muted = !self.is_muted;
