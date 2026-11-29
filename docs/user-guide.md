@@ -36,6 +36,12 @@ Die linke Sidebar ist in folgende Bereiche aufgeteilt:
 - **Assistant** – derzeit vorbereitet
 - **Settings** – Sprache, Theme, Codec, Presets, Hotkeys und Updates
 
+Jeder Bereich hat ein Tastenkürzel: `Ctrl+1` bis `Ctrl+8` (macOS: `Cmd+1` bis `Cmd+8`) in der
+Reihenfolge der Sidebar — `Ctrl+1` öffnet die Live-Ansicht, `Ctrl+8` die Hilfe. Das Kürzel steht
+rechts im Sidebar-Eintrag als gedämpfter Hinweis. Die Ziffern sind bewusst mit Strg/Cmd belegt:
+ohne Modifier bleiben sie der Zifferneingabe und die `F1`–`F8` den Szenen-Hotkeys vorbehalten, und
+in Textfeldern greifen die Kürzel nicht.
+
 Am unteren Rand der Sidebar zeigt Rivulet eine **globale Statusmeldung**: Treten in einem Hintergrund-Tab
 Probleme auf (z. B. fehlgeschlagener Chat-/Plugin-Ladevorgang, OBS-WebSocket-Verbindung, Szenen-Export oder
 Keyring-Zugriff), erscheint die schwerwiegendste Meldung dort als Spiegel des zuständigen Bereichs — gekennzeichnet
