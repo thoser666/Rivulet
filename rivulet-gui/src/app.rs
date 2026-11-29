@@ -5438,31 +5438,101 @@ impl RivuletApp {
             ui.colored_label(colors.error, error);
         }
 
-        // ── Picture ───────────────────────────────────────────────────────
+        // ── Workspace ─────────────────────────────────────────────────────
+        // The Live workspace has to work in an 800x600 window without
+        // scrolling, so the remaining box is split instead of stacked: picture
+        // and scene dock side by side on top, the mixer as a strip below. Only
+        // the dock and the mixer scroll inside themselves, the page does not.
+        // The broadcast bar drawn above stays on screen.
         ui.separator();
-        self.draw_recording_preview_sized(ui, 900.0);
-        let composition_label = self.tr("scene_composition_toggle").to_owned();
-        let composition_hint = self.tr("scene_composition_hint").to_owned();
-        ui.checkbox(&mut self.compose_scene, composition_label)
-            .on_hover_text(composition_hint);
+        let spacing = ui.spacing().item_spacing.y;
+        let available = ui.available_size();
+        let workspace = egui::vec2(available.x.max(1.0), available.y.max(1.0));
+        if live_workspace_needs_scroll(available.y, spacing) {
+            // A small window or a stack of status/error lines leaves too little
+            // height for the layout, so the page's scrolling comes back instead
+            // of cutting the mixer off. The content keeps its minimum height, so
+            // the strips stay readable while the page scrolls.
+            let fallback = egui::vec2(
+                workspace.x,
+                live_workspace_min_height(spacing).max(workspace.y),
+            );
+            egui::ScrollArea::vertical()
+                .id_salt("live_workspace_fallback")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    self.draw_live_workspace(ui, colors, switch_target, fallback);
+                });
+        } else {
+            self.draw_live_workspace(ui, colors, switch_target, workspace);
+        }
+    }
 
-        // ── Scene switcher ────────────────────────────────────────────────
-        // The same dock as the Scenes view, including multi-select, so switching
-        // and selection rules cannot drift between the two places.
-        ui.separator();
-        ui.label(egui::RichText::new(self.tr("nav_scenes")).strong());
-        egui::ScrollArea::vertical()
-            .id_salt("live_scene_dock")
-            .max_height(240.0)
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                self.draw_scene_dock(ui, colors, switch_target);
-            });
+    /// Lay out the Live workspace (picture, scene dock, mixer) inside `size`.
+    ///
+    /// Split out of [`Self::draw_live_view`] so the small-window fallback can
+    /// draw the same layout at its minimum height inside a scroll area, instead
+    /// of growing a second code path for the same regions.
+    fn draw_live_workspace(
+        &mut self,
+        ui: &mut egui::Ui,
+        colors: &theme::StatusColors,
+        switch_target: Option<uuid::Uuid>,
+        size: egui::Vec2,
+    ) {
+        let spacing = ui.spacing().item_spacing.y;
+        let mixer_height = (size.y * 0.3).clamp(LIVE_MIXER_MIN_HEIGHT, 170.0);
+        let dock_width = (size.x * 0.32).clamp(170.0, 280.0);
+        let top_height = (size.y - mixer_height - spacing).max(80.0);
+        let picture_width = (size.x - dock_width - spacing).max(80.0);
+        // 56 px stay free for the preview's title and status line plus the
+        // composition toggle; the dock loses only its own header.
+        let picture_height = (top_height - 56.0).max(60.0);
+        let dock_height = (top_height - 30.0).max(60.0);
 
-        // ── Mixer ─────────────────────────────────────────────────────────
-        ui.separator();
-        ui.label(egui::RichText::new(self.tr("nav_mixer")).strong());
-        self.draw_inline_audio_mixer(ui);
+        ui.horizontal(|ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(picture_width, top_height),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    self.draw_recording_preview_sized(ui, picture_width, Some(picture_height));
+                    let composition_label = self.tr("scene_composition_toggle").to_owned();
+                    let composition_hint = self.tr("scene_composition_hint").to_owned();
+                    ui.checkbox(&mut self.compose_scene, composition_label)
+                        .on_hover_text(composition_hint);
+                },
+            );
+            // The same dock as the Scenes view, including multi-select, so
+            // switching and selection rules cannot drift between the places.
+            ui.allocate_ui_with_layout(
+                egui::vec2(dock_width, top_height),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.separator();
+                    ui.label(egui::RichText::new(self.tr("nav_scenes")).strong());
+                    egui::ScrollArea::vertical()
+                        .id_salt("live_scene_dock")
+                        .max_height(dock_height)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            self.draw_scene_dock(ui, colors, switch_target);
+                        });
+                },
+            );
+        });
+        ui.allocate_ui_with_layout(
+            egui::vec2(size.x, mixer_height),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("live_mixer_scroll")
+                    .max_height((mixer_height - 4.0).max(40.0))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        self.draw_inline_audio_mixer(ui);
+                    });
+            },
+        );
     }
 
     fn draw_scenes_view(&mut self, ui: &mut egui::Ui, colors: &theme::StatusColors) {
@@ -7575,26 +7645,44 @@ impl RivuletApp {
     }
 
     fn draw_recording_preview(&mut self, ui: &mut egui::Ui) {
-        self.draw_recording_preview_sized(ui, 480.0);
+        self.draw_recording_preview_sized(ui, 480.0, None);
     }
 
     /// The same thumbnail at a caller-chosen maximum width: the Record view
     /// keeps its 480 px panel while the Live workspace asks for the space it
     /// has. One texture and one refresh path, so a larger preview cannot spawn
     /// a second capture pipeline.
-    fn draw_recording_preview_sized(&mut self, ui: &mut egui::Ui, max_width: f32) {
+    fn draw_recording_preview_sized(
+        &mut self,
+        ui: &mut egui::Ui,
+        max_width: f32,
+        max_height: Option<f32>,
+    ) {
         let colors = theme::StatusColors::for_ui(ui);
         ui.group(|ui| {
             ui.label(egui::RichText::new(self.tr("recording_preview_title")).strong());
+            let (frame_width, frame_height) =
+                preview_aspect_source(self.recording_preview.width, self.recording_preview.height);
+            let available_width = ui.available_width().clamp(1.0, max_width);
+            let size = match max_height {
+                // Live workspace: the picture fits both dimensions instead of
+                // overrunning the viewport height. The box is reserved from the
+                // last frame's aspect (16:9 before the first one), so it neither
+                // jumps when frames start nor collapses when they stop.
+                Some(max_height) => fit_preview_size(
+                    frame_width,
+                    frame_height,
+                    available_width,
+                    max_height.max(1.0),
+                ),
+                // Record view: unchanged width-only sizing.
+                None => {
+                    let scale = (available_width / frame_width.max(1) as f32).clamp(0.05, 0.5);
+                    egui::vec2(frame_width as f32 * scale, frame_height as f32 * scale)
+                }
+            };
+            let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
             if let Some(preview) = &self.recording_preview.texture {
-                let max_width = ui.available_width().clamp(1.0, max_width);
-                let scale =
-                    (max_width / self.recording_preview.width.max(1) as f32).clamp(0.05, 0.5);
-                let size = egui::vec2(
-                    self.recording_preview.width as f32 * scale,
-                    self.recording_preview.height as f32 * scale,
-                );
-                let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
                 let alpha = theme::preview_fade_alpha(
                     ui.ctx(),
                     egui::Id::new("recording_preview_fade"),
@@ -7606,6 +7694,18 @@ impl RivuletApp {
                     egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                     egui::Color32::from_white_alpha((alpha * 255.0) as u8),
                 );
+            } else if max_height.is_some() {
+                // Reserved but still empty: keep the outline so the region reads
+                // as "picture pending" instead of vanishing and reflowing the
+                // workspace when the first frame arrives.
+                ui.painter().rect_stroke(
+                    rect,
+                    4.0,
+                    egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            if self.recording_preview.texture.is_some() {
                 let state_key = if self.is_recording_active() {
                     "recording_preview_active"
                 } else {
@@ -13195,6 +13295,14 @@ impl eframe::App for RivuletApp {
             ui.heading(self.tr(self.view.nav_key()));
             ui.separator();
 
+            // The Live workspace fills the viewport exactly (picture fitted,
+            // dock on the right, mixer below), so it is drawn outside the
+            // page's scroll area: an 800x600 window shows all of it without
+            // scrolling. Every other view keeps the scroll area below.
+            if self.view == AppView::Live {
+                self.draw_live_view(ui, &colors);
+            }
+
             // The view content lives in a scroll area: when the window is
             // shrunk (narrow layout), controls at the bottom of a view stay
             // reachable instead of being clipped without any way to scroll.
@@ -14358,12 +14466,6 @@ impl eframe::App for RivuletApp {
                         self.draw_mixer_sources(ui);
                     }
 
-                    // Live workspace: picture, scene switcher and mixer stay
-                    // together, with the record/stream bar above them.
-                    if self.view == AppView::Live {
-                        self.draw_live_view(ui, &colors);
-                    }
-
                     // Scenes: list, switching, add/rename/remove
                     if self.view == AppView::Scenes {
                         self.draw_scenes_view(ui, &colors);
@@ -15303,6 +15405,55 @@ impl eframe::App for RivuletApp {
 /// so the disconnect detection never swallows a frame: a previous separate
 /// `try_recv()` probe consumed one frame per UI tick and dropped it, which
 /// starved the pipeline and prevented any MP4 from being written.
+/// Largest box with the picture's aspect ratio that fits `max_width`×`max_height`.
+///
+/// Pure so the Live layout is testable without a window: the preview must fit
+/// both dimensions in an 800x600 window instead of overrunning the viewport
+/// height the way width-only scaling did.
+fn fit_preview_size(width: u32, height: u32, max_width: f32, max_height: f32) -> egui::Vec2 {
+    let aspect = width.max(1) as f32 / height.max(1) as f32;
+    let max_width = max_width.max(1.0);
+    let max_height = max_height.max(1.0);
+    if max_width / aspect <= max_height {
+        egui::vec2(max_width, max_width / aspect)
+    } else {
+        egui::vec2(max_height * aspect, max_height)
+    }
+}
+
+/// Smallest height of the picture/dock row at which the Live workspace still
+/// reads as a workspace; below it the view falls back to scrolling.
+const LIVE_WORKSPACE_MIN_TOP_HEIGHT: f32 = 200.0;
+/// Smallest mixer strip height; the `clamp` in [`RivuletApp::draw_live_workspace`]
+/// starts here, so the fallback threshold and the layout cannot drift apart.
+const LIVE_MIXER_MIN_HEIGHT: f32 = 90.0;
+
+/// Height the Live workspace needs to fit without scrolling: the picture/dock
+/// row, the mixer strip and the gap between them.
+fn live_workspace_min_height(spacing: f32) -> f32 {
+    LIVE_WORKSPACE_MIN_TOP_HEIGHT + LIVE_MIXER_MIN_HEIGHT + spacing
+}
+
+/// True when the Live workspace does not fit the remaining height and has to
+/// scroll. `false` (fit) is only returned for a height that is at least the
+/// minimum, so a NaN height scrolls rather than clipping.
+fn live_workspace_needs_scroll(available_height: f32, spacing: f32) -> bool {
+    // An unknown height must never clip silently, hence the explicit NaN check
+    // instead of a negated comparison (which clippy rejects as unreadable).
+    available_height.is_nan() || available_height < live_workspace_min_height(spacing)
+}
+
+/// Aspect the preview reserves space for: the last frame's dimensions, or 16:9
+/// before the first frame arrives. Reserving from a fixed aspect is what keeps
+/// the Live layout from jumping when frames start late or stop.
+fn preview_aspect_source(width: u32, height: u32) -> (u32, u32) {
+    if width > 0 && height > 0 {
+        (width, height)
+    } else {
+        (16, 9)
+    }
+}
+
 fn drain_frames_and_check_end(
     receiver: &std::sync::mpsc::Receiver<RawFrame>,
     stop_signal: &AtomicBool,
@@ -20425,6 +20576,42 @@ mod tests {
         assert_eq!(
             theme::ThemePreference::default(),
             theme::ThemePreference::System
+        );
+    }
+
+    #[test]
+    fn live_workspace_scrolls_only_when_the_layout_cannot_fit() {
+        let spacing = 8.0;
+        let minimum = live_workspace_min_height(spacing);
+        // 800x600 leaves well over the minimum, and exactly the minimum still
+        // fits; anything below it has to scroll so the mixer is not clipped.
+        assert!(!live_workspace_needs_scroll(420.0, spacing));
+        assert!(!live_workspace_needs_scroll(minimum, spacing));
+        assert!(live_workspace_needs_scroll(minimum - 1.0, spacing));
+        assert!(live_workspace_needs_scroll(150.0, spacing));
+        // An unknown height must never clip silently.
+        assert!(live_workspace_needs_scroll(f32::NAN, spacing));
+    }
+
+    #[test]
+    fn live_preview_fits_both_dimensions_and_reserves_before_the_first_frame() {
+        // Landscape capture: the width is the limiting dimension.
+        let (w, h) = preview_aspect_source(1920, 1080);
+        let boxed = fit_preview_size(w, h, 400.0, 300.0);
+        assert!((boxed.x - 400.0).abs() < 0.5, "width fit: {boxed:?}");
+        assert!((boxed.y - 225.0).abs() < 0.5, "aspect kept: {boxed:?}");
+        // Portrait capture: the height is the limiting dimension.
+        let tall = fit_preview_size(1080, 1920, 400.0, 300.0);
+        assert!((tall.y - 300.0).abs() < 0.5, "height fit: {tall:?}");
+        assert!((tall.x - 168.75).abs() < 0.5, "aspect kept: {tall:?}");
+        // Before the first frame the box reserves exactly the area a 16:9
+        // capture will use, so the picture cannot jump when frames arrive.
+        let empty = preview_aspect_source(0, 0);
+        assert_eq!(empty, (16, 9));
+        let reserved = fit_preview_size(empty.0, empty.1, 400.0, 300.0);
+        assert!(
+            (reserved.x - boxed.x).abs() < 0.5 && (reserved.y - boxed.y).abs() < 0.5,
+            "reserved box must match the first 16:9 frame: {reserved:?} vs {boxed:?}"
         );
     }
 
