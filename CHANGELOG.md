@@ -1,5 +1,28 @@
 ## [Unreleased]
 
+- feat(gui): **the Settings view has a filter.** Fourteen sections in four
+  groups beat one flat column, but "where is that setting?" still meant opening
+  every group. A field above the groups now matches section titles in both UI
+  languages: groups with a hit open and the matching section gets an accent
+  frame, groups without a hit are hidden, and a query that only names a group
+  ("advanced", "erweitert") keeps that whole group reachable. The filter is
+  transient (never persisted), the clear button resets it, and both the empty
+  result and the match count are localized.
+
+- feat(gui): **the Settings view is split into four collapsible groups.** The
+  fourteen sections used to be one flat column; they now sit under Recording
+  (NDI output, hotkeys), Streaming (obs-websocket, remote companion), Signals
+  (alerts, webhook receiver, EventSub) and Advanced (plugins, MIDI, updates,
+  theme/motion, Discord presence, telemetry, crash reports), in that order.
+  Each group is a `CollapsingHeader` whose open state is stored in the app
+  state (`settings_groups`), so a folded group stays folded across view
+  switches and restarts; Advanced starts folded, the other three start open.
+  Update handling and the plugin permission dialog were hoisted out of the
+  sections, so a folded group can neither stall an update nor hide the dialog.
+  The four headers are translated in EN+DE (`settings_group_recording`,
+  `settings_group_streaming`, `settings_group_signals`,
+  `settings_group_advanced`).
+
 - fix(gui): **the record view's transport buttons are translated.** Stop, pause
   and mute were hard-coded English ("⏹ Stop Recording", "⏸ Pause", "▶ Resume",
   "🔇 Mute", "🔊 Unmute") while every other label in the same panel went through
@@ -73,19 +96,6 @@
   `1bd86f2` -> `915412f`; `security.yml` and `scorecard.yml` both point at the
   released commit, `docs/ci-action-pins.md` is regenerated and the
   `PINNED_ACTIONS` table in `rivulet-core/tests/ci_pinning.rs` matches.
-- feat(gui): **the Settings view is split into four collapsible groups.** The
-  fourteen sections used to be one flat column; they now sit under Recording
-  (NDI output, hotkeys), Streaming (obs-websocket, remote companion), Signals
-  (alerts, webhook receiver, EventSub) and Advanced (plugins, MIDI, updates,
-  theme/motion, Discord presence, telemetry, crash reports), in that order.
-  Each group is a `CollapsingHeader` whose open state is stored in the app
-  state (`settings_groups`), so a folded group stays folded across view
-  switches and restarts; Advanced starts folded, the other three start open.
-  Update handling and the plugin permission dialog were hoisted out of the
-  sections, so a folded group can neither stall an update nor hide the dialog.
-  The four headers are translated in EN+DE (`settings_group_recording`,
-  `settings_group_streaming`, `settings_group_signals`,
-  `settings_group_advanced`).
 
 - fix(deps): **`cookie` moves to 0.18.3, clearing `RUSTSEC-2026-0594`** — a
   medium (6.5) advisory published on 2026-11-23: private cookies took their

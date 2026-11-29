@@ -1092,6 +1092,68 @@ impl SettingsGroupState {
     }
 }
 
+/// The Settings view's sections in draw order. The keys are i18n keys and the
+/// filter's stable identifiers; the drawing code uses the same keys, so a
+/// section that exists here but not in the view (or vice versa) is a bug.
+const SETTINGS_SECTIONS: &[(SettingsGroup, &str)] = &[
+    (SettingsGroup::Recording, "ndi_section"),
+    (SettingsGroup::Recording, "hotkeys_section"),
+    (SettingsGroup::Streaming, "obs_ws_section"),
+    (SettingsGroup::Streaming, "remote_companion_section"),
+    (SettingsGroup::Signals, "alert_section"),
+    (SettingsGroup::Signals, "alert_receiver_section"),
+    (SettingsGroup::Signals, "alert_eventsub_section"),
+    (SettingsGroup::Advanced, "plugins_section"),
+    (SettingsGroup::Advanced, "midi_section"),
+    (SettingsGroup::Advanced, "updates"),
+    (SettingsGroup::Advanced, "theme"),
+    (SettingsGroup::Advanced, "motion"),
+    (SettingsGroup::Advanced, "discord_section"),
+    (SettingsGroup::Advanced, "telemetry_section"),
+    (SettingsGroup::Advanced, "crash_report_section"),
+];
+
+/// Every group in sidebar order, so the filter walks them deterministically.
+const SETTINGS_GROUPS: [SettingsGroup; 4] = [
+    SettingsGroup::Recording,
+    SettingsGroup::Streaming,
+    SettingsGroup::Signals,
+    SettingsGroup::Advanced,
+];
+
+/// Case-insensitive substring test against a localized title. `query` must
+/// already be trimmed and lower-cased (see [`settings_filter_query`]).
+fn settings_text_hits(query: &str, text: &str) -> bool {
+    text.to_lowercase().contains(query)
+}
+
+/// Normalize the raw filter field: `None` while it is blank, otherwise the
+/// trimmed, lower-cased query.
+fn settings_filter_query(raw: &str) -> Option<String> {
+    let query = raw.trim().to_lowercase();
+    (!query.is_empty()).then_some(query)
+}
+
+/// True when a section's own title matches in either locale, so a German UI
+/// still finds "Hotkeys" and an English UI still finds "Farbschema".
+fn settings_section_hits(query: &str, section_key: &str) -> bool {
+    [Locale::En, Locale::De]
+        .into_iter()
+        .any(|locale| settings_text_hits(query, locale.tr(section_key)))
+}
+
+/// True when a group should stay visible for `query`: one of its sections
+/// matches, or the query names the group itself ("advanced", "erweitert"),
+/// which keeps the whole group reachable without a section to highlight.
+fn settings_group_hits(query: &str, group: SettingsGroup) -> bool {
+    [Locale::En, Locale::De]
+        .into_iter()
+        .any(|locale| settings_text_hits(query, locale.tr(group.label_key())))
+        || SETTINGS_SECTIONS.iter().any(|(section_group, key)| {
+            *section_group == group && settings_section_hits(query, key)
+        })
+}
+
 #[derive(serde::Deserialize, serde::Serialize)]
 #[serde(default)]
 pub struct RivuletApp {
@@ -1117,6 +1179,11 @@ pub struct RivuletApp {
     /// so a folded group stays folded across restarts.
     #[serde(default)]
     settings_groups: SettingsGroupState,
+    /// Transient filter over the Settings view's groups and sections. Not
+    /// persisted: a filter left over from the last session would hide the
+    /// settings the user came back for.
+    #[serde(skip)]
+    settings_filter: String,
     /// Reduce-motion state currently applied to the egui context (`None`
     /// until first applied). Not persisted.
     #[serde(skip)]
@@ -2211,6 +2278,7 @@ impl Default for RivuletApp {
             motion_preference: theme::MotionPreference::default(),
             motion_applied: None,
             settings_groups: SettingsGroupState::default(),
+            settings_filter: String::new(),
             os_reduced_motion: None,
             os_reduced_motion_probed_at: None,
             discord_presence_enabled: true,
@@ -8729,19 +8797,82 @@ impl RivuletApp {
     /// Draw the header of a Settings group and report whether its body should
     /// be drawn this frame. The folding state lives in the persisted
     /// [`SettingsGroupState`], so it survives view switches and restarts;
-    /// egui's own collapsing state only mirrors it.
-    fn settings_group_open(&mut self, ui: &mut egui::Ui, group: SettingsGroup) -> bool {
-        let mut open = self.settings_groups.is_open(group);
+    /// egui's own collapsing state only mirrors it. While the Settings filter is
+    /// active (`force_open`) every visible group stays open, and clicks do not
+    /// overwrite the folded state the user chose.
+    fn settings_group_open(
+        &mut self,
+        ui: &mut egui::Ui,
+        group: SettingsGroup,
+        force_open: bool,
+    ) -> bool {
+        let mut open = force_open || self.settings_groups.is_open(group);
         let title = self.tr(group.label_key()).to_string();
         let response = egui::CollapsingHeader::new(egui::RichText::new(title).strong())
             .id_salt(group.label_key())
             .open(Some(open))
             .show(ui, |_ui| {});
-        if response.header_response.clicked() {
-            open = !open;
+        if !force_open {
+            if response.header_response.clicked() {
+                open = !open;
+            }
+            self.settings_groups.set_open(group, open);
         }
-        self.settings_groups.set_open(group, open);
         open
+    }
+
+    /// Draw the filter field above the Settings groups, report how many groups
+    /// it keeps visible, and return the normalized query (`None` while the field
+    /// is blank).
+    fn draw_settings_filter(&mut self, ui: &mut egui::Ui) -> Option<String> {
+        let hint = self.tr("settings_search_hint");
+        let clear = self.tr("settings_search_clear");
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.settings_filter)
+                    .hint_text(hint)
+                    .desired_width(220.0),
+            );
+            if !self.settings_filter.is_empty() && ui.button(clear).clicked() {
+                self.settings_filter.clear();
+            }
+        });
+
+        let query = settings_filter_query(&self.settings_filter)?;
+        let groups = SETTINGS_GROUPS
+            .iter()
+            .filter(|group| settings_group_hits(&query, **group))
+            .count();
+        if groups == 0 {
+            let shown = self.settings_filter.trim().to_owned();
+            ui.label(self.tr_fmt("settings_search_no_results", &[shown]));
+        } else {
+            ui.small(self.tr_fmt("settings_search_matches", &[groups.to_string()]));
+        }
+        Some(query)
+    }
+
+    /// Draw a Settings section header. While the filter is active and this
+    /// section's title matches it, the header is framed in the accent color so
+    /// the hit stands out inside a group that stayed visible.
+    fn settings_section_header(&self, ui: &mut egui::Ui, key: &str, label: &str) {
+        ui.separator();
+        let matched = settings_filter_query(&self.settings_filter)
+            .is_some_and(|query| settings_section_hits(&query, key));
+        let text = egui::RichText::new(label).strong();
+        if matched {
+            let accent = theme::ThemePalette::for_ui(ui).accent;
+            egui::Frame::default()
+                .fill(accent.gamma_multiply(0.15))
+                .stroke(egui::Stroke::new(1.0, accent))
+                .inner_margin(egui::Margin::symmetric(6, 2))
+                .corner_radius(egui::CornerRadius::same(4))
+                .show(ui, |ui| {
+                    ui.label(text);
+                });
+        } else {
+            ui.label(text);
+        }
     }
 
     fn draw_help_view(&mut self, ui: &mut egui::Ui) {
@@ -10883,8 +11014,7 @@ impl RivuletApp {
     /// after drawing; the dialog is rendered on top of the settings view.
     fn draw_plugins_section(&mut self, ui: &mut egui::Ui) {
         let colors = theme::StatusColors::for_ui(ui);
-        ui.separator();
-        ui.label(egui::RichText::new(self.tr("plugins_section")).strong());
+        self.settings_section_header(ui, "plugins_section", self.tr("plugins_section"));
         if ui.button(self.tr("plugins_scan")).clicked() {
             self.rescan_plugins();
         }
@@ -14600,12 +14730,26 @@ impl eframe::App for RivuletApp {
                     // signals, then the rarely touched settings) instead of one
                     // flat column.
                     if self.view == AppView::Settings {
+                        // Filter over the four groups: matching groups open
+                        // and highlight their sections, non-matching groups
+                        // vanish from the page.
+                        let settings_query = self.draw_settings_filter(ui);
                         self.handle_update_actions(ui.ctx().clone());
 
                         // Plugin permission-review dialog (drawn on top of
                         // the settings view while a review is open).
                         self.draw_plugin_review_dialog(ui.ctx());
-                        if self.settings_group_open(ui, SettingsGroup::Recording) {
+                        let recording_visible = match &settings_query {
+                            Some(query) => settings_group_hits(query, SettingsGroup::Recording),
+                            None => true,
+                        };
+                        if recording_visible
+                            && self.settings_group_open(
+                                ui,
+                                SettingsGroup::Recording,
+                                settings_query.is_some(),
+                            )
+                        {
                             // Settings: NDI output — LAN monitor feed published
                             // next to a recording/streaming session (M5 #77).
                             let ndi_section = self.tr("ndi_section");
@@ -14614,8 +14758,7 @@ impl eframe::App for RivuletApp {
                             let ndi_group = self.tr("ndi_group");
                             let ndi_hint = self.tr("ndi_hint");
                             let ndi_plugin_missing = self.tr("ndi_plugin_missing");
-                            ui.separator();
-                            ui.label(egui::RichText::new(ndi_section).strong());
+                            self.settings_section_header(ui, "ndi_section", ndi_section);
                             let ndi_colors = theme::StatusColors::for_ui(ui);
                             if ui
                                 .checkbox(&mut self.ndi_output_enabled, ndi_enable)
@@ -14670,8 +14813,7 @@ impl eframe::App for RivuletApp {
                             let modifier_ctrl = self.tr("modifier_ctrl");
                             let modifier_alt = self.tr("modifier_alt");
                             let modifier_shift = self.tr("modifier_shift");
-                            ui.separator();
-                            ui.label(egui::RichText::new(hotkeys_section).strong());
+                            self.settings_section_header(ui, "hotkeys_section", hotkeys_section);
                             for action in
                                 ["record", "pause", "mute", "save_replay", "delete_source"]
                             {
@@ -14679,7 +14821,17 @@ impl eframe::App for RivuletApp {
                             }
                             ui.small(hotkeys_hint);
                         }
-                        if self.settings_group_open(ui, SettingsGroup::Streaming) {
+                        let streaming_visible = match &settings_query {
+                            Some(query) => settings_group_hits(query, SettingsGroup::Streaming),
+                            None => true,
+                        };
+                        if streaming_visible
+                            && self.settings_group_open(
+                                ui,
+                                SettingsGroup::Streaming,
+                                settings_query.is_some(),
+                            )
+                        {
                             // Settings: OBS WebSocket remote control (Stream Deck /
                             // TouchPortal). Serves the obs-websocket v5 (JSON) protocol on
                             // 127.0.0.1 so ecosystem tools can switch scenes and control
@@ -14690,8 +14842,7 @@ impl eframe::App for RivuletApp {
                             let obs_ws_password = self.tr("obs_ws_password");
                             let obs_ws_password_hint = self.tr("obs_ws_password_hint");
                             let obs_ws_hint = self.tr("obs_ws_hint");
-                            ui.separator();
-                            ui.label(egui::RichText::new(obs_ws_section).strong());
+                            self.settings_section_header(ui, "obs_ws_section", obs_ws_section);
                             let was_enabled = self.obs_ws_enabled;
                             ui.checkbox(&mut self.obs_ws_enabled, obs_ws_enable);
                             let mut port_dirty = false;
@@ -14752,8 +14903,11 @@ impl eframe::App for RivuletApp {
                             let companion_allow_stream_control_hint =
                                 self.tr("remote_companion_allow_stream_control_hint");
                             let companion_open_page = self.tr("remote_companion_open_page");
-                            ui.separator();
-                            ui.label(egui::RichText::new(companion_section).strong());
+                            self.settings_section_header(
+                                ui,
+                                "remote_companion_section",
+                                companion_section,
+                            );
                             let was_companion_enabled = self.remote_companion_enabled;
                             let was_bind_lan = self.remote_companion_bind_lan;
                             ui.checkbox(&mut self.remote_companion_enabled, companion_enable);
@@ -14820,7 +14974,17 @@ impl eframe::App for RivuletApp {
                             }
                             ui.small(self.tr("remote_companion_hint"));
                         }
-                        if self.settings_group_open(ui, SettingsGroup::Signals) {
+                        let signals_visible = match &settings_query {
+                            Some(query) => settings_group_hits(query, SettingsGroup::Signals),
+                            None => true,
+                        };
+                        if signals_visible
+                            && self.settings_group_open(
+                                ui,
+                                SettingsGroup::Signals,
+                                settings_query.is_some(),
+                            )
+                        {
                             // Settings: native alert ingestion (follows/subs/
                             // donations/raids) surfaced in the chat dock. Purely
                             // local, never transmitted; the optional loopback
@@ -14829,8 +14993,7 @@ impl eframe::App for RivuletApp {
                             let alert_section = self.tr("alert_section");
                             let alert_enable = self.tr("alert_enable");
                             let alert_note = self.tr("alert_note");
-                            ui.separator();
-                            ui.label(egui::RichText::new(alert_section).strong());
+                            self.settings_section_header(ui, "alert_section", alert_section);
                             if ui
                                 .checkbox(&mut self.alert_ingest_enabled, alert_enable)
                                 .changed()
@@ -14848,8 +15011,11 @@ impl eframe::App for RivuletApp {
                             let receiver_secret = self.tr("alert_receiver_secret");
                             let receiver_secret_note = self.tr("alert_receiver_secret_note");
                             let receiver_note = self.tr("alert_receiver_note");
-                            ui.separator();
-                            ui.label(egui::RichText::new(receiver_section).strong());
+                            self.settings_section_header(
+                                ui,
+                                "alert_receiver_section",
+                                receiver_section,
+                            );
                             if ui
                                 .checkbox(&mut self.alerts_receiver_enabled, receiver_enable)
                                 .changed()
@@ -14904,8 +15070,11 @@ impl eframe::App for RivuletApp {
                             let eventsub_broadcaster = self.tr("alert_eventsub_broadcaster");
                             let eventsub_raid_direction = self.tr("alert_eventsub_raid_direction");
                             let eventsub_note = self.tr("alert_eventsub_note");
-                            ui.separator();
-                            ui.label(egui::RichText::new(eventsub_section).strong());
+                            self.settings_section_header(
+                                ui,
+                                "alert_eventsub_section",
+                                eventsub_section,
+                            );
                             if ui
                                 .checkbox(&mut self.alerts_eventsub_enabled, eventsub_enable)
                                 .changed()
@@ -14996,7 +15165,17 @@ impl eframe::App for RivuletApp {
                             }
                             ui.small(eventsub_note);
                         }
-                        if self.settings_group_open(ui, SettingsGroup::Advanced) {
+                        let advanced_visible = match &settings_query {
+                            Some(query) => settings_group_hits(query, SettingsGroup::Advanced),
+                            None => true,
+                        };
+                        if advanced_visible
+                            && self.settings_group_open(
+                                ui,
+                                SettingsGroup::Advanced,
+                                settings_query.is_some(),
+                            )
+                        {
                             // Settings: Plugins — discovered bundles, permission
                             // review and enable/disable (plugin-system RFC Phase 3).
                             self.draw_plugins_section(ui);
@@ -15016,8 +15195,7 @@ impl eframe::App for RivuletApp {
                             let midi_remove = self.tr("midi_remove");
                             let midi_add = self.tr("midi_add");
                             let midi_scene = self.tr("midi_scene");
-                            ui.separator();
-                            ui.label(egui::RichText::new(midi_section).strong());
+                            self.settings_section_header(ui, "midi_section", midi_section);
                             if ui.checkbox(&mut self.midi_enabled, midi_enable).changed() {
                                 self.midi_dirty = true;
                             }
@@ -15335,8 +15513,7 @@ impl eframe::App for RivuletApp {
                                 }
                             }
                             ui.small(midi_hint);
-                            ui.separator();
-                            ui.label(egui::RichText::new(self.tr("updates")).strong());
+                            self.settings_section_header(ui, "updates", self.tr("updates"));
                             ui.horizontal(|ui| {
                                 ui.label(self.tr_fmt(
                                     "updates_current_version",
@@ -15350,8 +15527,7 @@ impl eframe::App for RivuletApp {
                             self.draw_update_status(ui);
 
                             // Settings: appearance (color scheme)
-                            ui.separator();
-                            ui.label(egui::RichText::new(self.tr("theme")).strong());
+                            self.settings_section_header(ui, "theme", self.tr("theme"));
                             ui.horizontal(|ui| {
                                 for preference in theme::ThemePreference::all() {
                                     if ui
@@ -15367,7 +15543,7 @@ impl eframe::App for RivuletApp {
                             });
 
                             // Settings: motion (ui-005, WCAG 2.3.3)
-                            ui.label(egui::RichText::new(self.tr("motion")).strong());
+                            self.settings_section_header(ui, "motion", self.tr("motion"));
                             ui.horizontal(|ui| {
                                 for preference in theme::MotionPreference::all() {
                                     if ui
@@ -15392,8 +15568,7 @@ impl eframe::App for RivuletApp {
                             let discord_client_id_note = self.tr("discord_client_id_note");
                             let discord_large_image_label = self.tr("discord_large_image");
                             let discord_large_image_hint = self.tr("discord_large_image_hint");
-                            ui.separator();
-                            ui.label(egui::RichText::new(discord_section).strong());
+                            self.settings_section_header(ui, "discord_section", discord_section);
                             ui.checkbox(&mut self.discord_presence_enabled, discord_enable);
                             let mut apply_client_id = false;
                             ui.horizontal(|ui| {
@@ -15471,8 +15646,11 @@ impl eframe::App for RivuletApp {
                             let telemetry_section = self.tr("telemetry_section");
                             let telemetry_enable = self.tr("telemetry_enable");
                             let telemetry_note = self.tr("telemetry_note");
-                            ui.separator();
-                            ui.label(egui::RichText::new(telemetry_section).strong());
+                            self.settings_section_header(
+                                ui,
+                                "telemetry_section",
+                                telemetry_section,
+                            );
                             if ui
                                 .checkbox(&mut self.telemetry_enabled, telemetry_enable)
                                 .changed()
@@ -15487,8 +15665,7 @@ impl eframe::App for RivuletApp {
                             let crash_section = self.tr("crash_report_section");
                             let crash_button = self.tr("crash_report_button");
                             let crash_note = self.tr("crash_report_note");
-                            ui.separator();
-                            ui.label(egui::RichText::new(crash_section).strong());
+                            self.settings_section_header(ui, "crash_report_section", crash_section);
                             if ui.button(crash_button).clicked() {
                                 self.request_crash_report();
                             }
@@ -23166,6 +23343,67 @@ type = {{ kind = "ui_panel", entry_point = "plugin.wasm" }}
         ] {
             assert_ne!(Locale::En.tr(group.label_key()), group.label_key());
             assert_ne!(Locale::De.tr(group.label_key()), group.label_key());
+        }
+    }
+
+    #[test]
+    fn settings_filter_matches_sections_and_hides_other_groups() {
+        use rivulet_core::Locale;
+
+        // Case and surrounding whitespace never matter.
+        let query = settings_filter_query("  HOTKEYS ").expect("non-blank query");
+        assert_eq!(query, "hotkeys");
+        assert!(settings_filter_query("   ").is_none());
+
+        // A section hit keeps its group visible and highlights that section.
+        assert!(settings_section_hits(&query, "hotkeys_section"));
+        assert!(!settings_section_hits(&query, "ndi_section"));
+        assert!(settings_group_hits(&query, SettingsGroup::Recording));
+        assert!(!settings_group_hits(&query, SettingsGroup::Signals));
+        assert!(!settings_group_hits(&query, SettingsGroup::Advanced));
+
+        // Both locales are searched: the German title of "Hotkeys" is
+        // "Tastenkürzel", and a query only needs to match one of them.
+        let german = settings_filter_query("tastenk").expect("non-blank query");
+        assert!(settings_section_hits(&german, "hotkeys_section"));
+        assert!(settings_group_hits(&german, SettingsGroup::Recording));
+
+        // Naming only a group keeps the whole group reachable, without a
+        // section highlight.
+        let group_only = settings_filter_query("erweitert").expect("non-blank query");
+        assert!(settings_group_hits(&group_only, SettingsGroup::Advanced));
+        assert!(!SETTINGS_SECTIONS
+            .iter()
+            .any(|(_, key)| settings_section_hits(&group_only, key)));
+
+        // A query without any hit hides every group.
+        let miss = settings_filter_query("zzz-no-such-setting").expect("non-blank query");
+        assert!(!SETTINGS_GROUPS
+            .iter()
+            .any(|group| settings_group_hits(&miss, *group)));
+
+        // The table covers every group, and every title the filter renders is
+        // translated in both locales, so it can never surface a raw key.
+        for group in SETTINGS_GROUPS {
+            assert!(
+                SETTINGS_SECTIONS.iter().any(|(g, _)| *g == group),
+                "group {group:?} has no section in SETTINGS_SECTIONS"
+            );
+            assert_ne!(Locale::En.tr(group.label_key()), group.label_key());
+            assert_ne!(Locale::De.tr(group.label_key()), group.label_key());
+        }
+        for (_, key) in SETTINGS_SECTIONS {
+            assert_ne!(Locale::En.tr(key), *key, "missing EN title for {key}");
+            assert_ne!(Locale::De.tr(key), *key, "missing DE title for {key}");
+        }
+        for key in [
+            "settings_search_hint",
+            "settings_search_clear",
+            "settings_search_matches",
+            "settings_search_no_results",
+        ] {
+            assert_ne!(Locale::En.tr(key), key, "missing EN string for {key}");
+            assert_ne!(Locale::De.tr(key), key, "missing DE string for {key}");
         }
     }
 

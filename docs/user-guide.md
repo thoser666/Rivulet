@@ -351,6 +351,13 @@ Auf- und Zuklappen wird gespeichert und beim nächsten Start wiederhergestellt; 
 zugeklappt, die übrigen Gruppen offen. Sprache wechselst du über das Sprachmenü oben; Codec,
 Aufnahme-Preset, Ausgabeordner und Replay Buffer liegen in der Aufnahme-Ansicht.
 
+Über den Gruppen filtert ein Suchfeld nach Abschnittstiteln. Gruppen mit Treffern klappen auf
+und der passende Abschnitt ist farblich hervorgehoben; Gruppen ohne Treffer werden ausgeblendet.
+Gesucht wird in Deutsch und Englisch — „hotkeys“ findet also auch **Tastenkürzel**, und
+„Farbschema“ den Abschnitt **Theme**. Benennt der Begriff nur eine Gruppe (etwa „erweitert“),
+bleibt die ganze Gruppe sichtbar, ohne dass ein Abschnitt hervorgehoben wird. **Filter leeren**
+setzt die Suche zurück; der Filter wird nicht gespeichert.
+
 ### Sprache
 
 Rivulet ist auf Deutsch und Englisch verfügbar. Unter **Settings → Sprache** stellst du die Oberflächensprache um; **System** übernimmt die Betriebssystem-Sprache beim ersten Start. Die Umschaltung wirkt sofort, ohne Neustart. Alle Oberflächentexte werden gepflegt und per Test darauf geprüft, dass keine Übersetzung fehlt.
