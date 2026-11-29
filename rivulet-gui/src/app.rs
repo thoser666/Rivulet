@@ -310,6 +310,38 @@ impl AppView {
         }
     }
 
+    /// The in-app shortcut of this view: the platform command modifier plus a
+    /// digit in sidebar order (`Ctrl/Cmd+1` for Live … `Ctrl/Cmd+8` for Help).
+    ///
+    /// The digit is deliberately modified: plain `1`..`8` belong to text input
+    /// and unmodified `F1`..`F8` belong to the scene hotkeys
+    /// (`HotkeyConfig::scene_hotkeys`), so a view shortcut can never take a
+    /// combo those two already own.
+    fn shortcut_key(self) -> egui::Key {
+        match self {
+            AppView::Live => egui::Key::Num1,
+            AppView::Record => egui::Key::Num2,
+            AppView::Mixer => egui::Key::Num3,
+            AppView::Scenes => egui::Key::Num4,
+            AppView::Stream => egui::Key::Num5,
+            AppView::Assistant => egui::Key::Num6,
+            AppView::Settings => egui::Key::Num7,
+            AppView::Help => egui::Key::Num8,
+        }
+    }
+
+    /// Hint the sidebar entry shows for [`Self::shortcut_key`] ("Ctrl+1",
+    /// "Cmd+1" on macOS): the modifier dispatch actually listens for, so the
+    /// hint never advertises a combo that does nothing.
+    fn shortcut_hint(self) -> String {
+        let modifier = if cfg!(target_os = "macos") {
+            "Cmd"
+        } else {
+            "Ctrl"
+        };
+        format!("{modifier}+{}", key_name(self.shortcut_key()))
+    }
+
     /// Whether this view renders the scene dock, and therefore whether the
     /// multi-select keys (`Ctrl/Cmd+A`, `Esc`, `Delete`, copy/paste) act on
     /// scenes (#366).
@@ -12952,6 +12984,17 @@ impl eframe::App for RivuletApp {
             // Scene history shortcuts are handled globally, but only when a
             // text field is not focused so normal editing remains unaffected.
             if !wants_keyboard_input {
+                // View switching: `Ctrl/Cmd+1..8` in sidebar order. The command
+                // modifier keeps the digits out of text editing and off the
+                // plain `F1..F8` scene hotkeys.
+                if i.modifiers.command && !i.modifiers.alt && !i.modifiers.shift {
+                    for view in AppView::all() {
+                        if i.key_pressed(view.shortcut_key()) {
+                            self.view = *view;
+                            break;
+                        }
+                    }
+                }
                 let mut switch_targets: Vec<uuid::Uuid> = Vec::new();
                 for (scene_id, binding) in &self.hotkeys.scene_hotkeys {
                     if binding.pressed_in(i) {
@@ -13276,12 +13319,26 @@ impl eframe::App for RivuletApp {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         for view in AppView::all() {
-                            let response =
-                                ui.selectable_label(self.view == *view, self.tr(view.nav_key()));
-                            theme::paint_interaction_stroke(ui, &response);
-                            if response.clicked() {
-                                self.view = *view;
-                            }
+                            ui.horizontal(|ui| {
+                                let response = ui
+                                    .selectable_label(self.view == *view, self.tr(view.nav_key()));
+                                theme::paint_interaction_stroke(ui, &response);
+                                if response.clicked() {
+                                    self.view = *view;
+                                }
+                                // The shortcut is metadata, not part of the
+                                // entry's label: dimmed and at the right edge.
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            egui::RichText::new(view.shortcut_hint())
+                                                .small()
+                                                .weak(),
+                                        );
+                                    },
+                                );
+                            });
                         }
                     });
                 // Global status/error surface (audit finding ui-007): a
