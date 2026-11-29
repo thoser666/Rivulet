@@ -23066,6 +23066,37 @@ type = {{ kind = "ui_panel", entry_point = "plugin.wasm" }}
     }
 
     #[test]
+    fn view_shortcuts_are_unique_and_follow_the_sidebar_order() {
+        let keys: Vec<egui::Key> = AppView::all()
+            .iter()
+            .map(|view| view.shortcut_key())
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                egui::Key::Num1,
+                egui::Key::Num2,
+                egui::Key::Num3,
+                egui::Key::Num4,
+                egui::Key::Num5,
+                egui::Key::Num6,
+                egui::Key::Num7,
+                egui::Key::Num8,
+            ],
+            "every sidebar view must own one digit, in sidebar order"
+        );
+        // The hint names the modifier the dispatcher listens for, so it never
+        // advertises a combo that does nothing.
+        let modifier = if cfg!(target_os = "macos") {
+            "Cmd"
+        } else {
+            "Ctrl"
+        };
+        assert_eq!(AppView::Live.shortcut_hint(), format!("{modifier}+1"));
+        assert_eq!(AppView::Help.shortcut_hint(), format!("{modifier}+8"));
+    }
+
+    #[test]
     fn audio_mixer_i18n_keys_translate_in_both_locales() {
         use rivulet_core::Locale;
         for key in [
