@@ -23139,6 +23139,37 @@ type = {{ kind = "ui_panel", entry_point = "plugin.wasm" }}
     }
 
     #[test]
+    fn settings_groups_remember_their_state_and_are_translated() {
+        let mut state = SettingsGroupState::default();
+        assert!(state.is_open(SettingsGroup::Recording));
+        assert!(state.is_open(SettingsGroup::Streaming));
+        assert!(state.is_open(SettingsGroup::Signals));
+        assert!(!state.is_open(SettingsGroup::Advanced));
+        state.set_open(SettingsGroup::Advanced, true);
+        state.set_open(SettingsGroup::Recording, false);
+        assert!(state.is_open(SettingsGroup::Advanced));
+        assert!(!state.is_open(SettingsGroup::Recording));
+
+        // The state is persisted with the app, so it must survive a round trip.
+        let json = serde_json::to_string(&state).expect("serialize the group state");
+        let restored: SettingsGroupState =
+            serde_json::from_str(&json).expect("deserialize the group state");
+        assert!(restored.is_open(SettingsGroup::Advanced));
+        assert!(!restored.is_open(SettingsGroup::Recording));
+
+        use rivulet_core::Locale;
+        for group in [
+            SettingsGroup::Recording,
+            SettingsGroup::Streaming,
+            SettingsGroup::Signals,
+            SettingsGroup::Advanced,
+        ] {
+            assert_ne!(Locale::En.tr(group.label_key()), group.label_key());
+            assert_ne!(Locale::De.tr(group.label_key()), group.label_key());
+        }
+    }
+
+    #[test]
     fn audio_mixer_i18n_keys_translate_in_both_locales() {
         use rivulet_core::Locale;
         for key in [
