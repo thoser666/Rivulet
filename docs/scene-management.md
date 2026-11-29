@@ -286,6 +286,7 @@ The importer maps:
 | `pos` and `alignment` | `Transform::x` / `y`, with the anchor converted to a top-left corner |
 | `bounds` when `bounds_type` is set | `Transform::width` / `height` |
 | `rot` | `Transform::rotation` |
+| `resolution` (OBS 31+) | `pos` and `bounds` scaled onto the 1920x1080 program canvas; `CanvasRescaled` in the report |
 | `crop_left` / `crop_top` / `crop_right` / `crop_bottom` | `Crop` on the binding |
 | `visible` / `locked` on the item | Binding visibility and lock |
 | `device_id`, `video_device_id`, `device`, `window`, `monitor` | `Source::device_id`, in OBS's own vocabulary |
@@ -408,7 +409,11 @@ that is cut off, transform/crop/visibility/lock, every alignment anchor, the
 reversed item order (first OBS item front-most), unsupported plugin sources,
 payload keys, device ids, the global transition, a dangling item, an unknown
 `current_scene`, a missing `scene_order`, the JSON report shape, and the typed
-errors for invalid JSON, an empty collection and a missing file.
+errors for invalid JSON, an empty collection and a missing file. A collection
+authored on another base canvas is rescaled onto the 1920x1080 program canvas
+(positions and sizes scaled per axis, crop and rotation untouched) and says so
+through `CanvasRescaled`; a collection already on 1920x1080 keeps its numbers
+and carries no scaling note.
 
 `rivulet-cli/src/import.rs` tests the command surface: flag validation (missing
 mode, `--dry-run` with `--out`, unknown flag, extra files), a dry run writing

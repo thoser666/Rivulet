@@ -1,5 +1,66 @@
 ## [Unreleased]
 
+- fix(gui): **the Live picture shows crop and rotation of the encoded picture.**
+  The program picture ignored a layer's crop and drew a rotated layer
+  unrotated, so a scene could look different on screen than in the recording
+  and the stream - exactly the drift a "what is on air" view must not have. The
+  picture is now built from the same `SceneSnapshot` the compositor builds and
+  paints through the compositor's own helpers: `rivulet_core::layer_bounds` for
+  the placement (transform rect clipped to the canvas, the rect a rotated layer
+  is written into), `rivulet_core::crop_region` for the source pixels a layer
+  shows (drawn as the texture's UV rectangle, so a crop no longer moves the
+  layer), a rotated texture-mapped quad clipped to that same rect, and
+  `rivulet_core::layer_tile_color` as the single tile-colour table. A crop that
+  consumes the frame falls back to the tile, like the compositor. Tests:
+  `program_scene_rects_are_the_encoded_layer_rects`,
+  `program_layer_uv_follows_the_layer_crop` and
+  `program_layer_quad_rotates_about_the_rect_center` (GUI) pin the mapping;
+  `layer_bounds_are_the_rendered_pixel_bounds` and
+  `crop_region_is_the_sampled_source_not_the_layer_rect` (core) pin that the
+  helpers are what the rasterizer actually paints.
+
+- fix(core): **an audio layer paints no placeholder box in the composed
+  program.** A scene with an audio source (an imported OBS collection, for
+  example) had the audio layer's transform filled with a grey tile, so the
+  recording and the stream carried a box where the sound actually is. Audio
+  layers stay in the snapshot (the scene owns them) but paint nothing, and the
+  Live picture skips them the same way. Test: `an_audio_layer_paints_no_tile`.
+
+- feat(core): **an OBS collection authored on another canvas is scaled onto the
+  1920×1080 program canvas.** OBS 31+ stores the base resolution a collection
+  was authored on; a 1280×720 collection was previously imported verbatim, so
+  every layer landed in the top-left corner of Rivulet's canvas. Positions and
+  sizes are now multiplied by the canvas ratio (each axis on its own, the way
+  OBS rescales a collection), while crop (source pixels) and rotation (an
+  angle) stay untouched, and the report names the origin resolution in a new
+  `CanvasRescaled` note. A collection already on 1920×1080 is imported
+  unchanged and carries no note; a collection without a stored resolution (OBS
+  30 and older) keeps OBS's 1920×1080 default. Tests:
+  `a_collection_on_another_canvas_is_scaled_to_the_program_canvas` and
+  `a_collection_on_the_program_canvas_is_not_rescaled`.
+
+- feat(gui): **the Live workspace shows the program scene, not just the capture.**
+  After an OBS import the tab listed the imported scenes in the dock and showed
+  nothing else, because the picture was the raw capture preview from the Record
+  view: the scene only reached the picture once recording or streaming composed
+  it. The picture now renders the active scene (Studio Mode: the preview scene)
+  over the scene canvas, which is also what the encoder gets. Screen, game and
+  webcam layers carry the live capture pixels while a capture preview runs;
+  every other layer, and every capture layer without pixels, keeps its
+  kind-coloured tile with the source name - the same fallback the snapshot
+  export and the compositor already use. Composition off, no active scene or a
+  scene without a picture layer keeps the previous capture preview and hint, so
+  nothing can blank out. The Record view keeps its raw capture thumbnail
+  unchanged.
+
+- fix(gui): **the empty recording preview's hint leads to the source picker.**
+  The Live workspace draws the same preview as the Record view but owns no
+  source picker, so "Select a source to preview it." sat in the picture area as
+  dead text that did nothing when clicked. Outside the Record view the hint is
+  now a link that switches to the Record view, where the monitor or window that
+  feeds the preview is chosen (hovering it names the target view); the Record
+  view keeps the plain instruction right above its own picker.
+
 - feat(gui): **the Settings view has a filter.** Fourteen sections in four
   groups beat one flat column, but "where is that setting?" still meant opening
   every group. A field above the groups now matches section titles in both UI

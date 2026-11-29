@@ -1,5 +1,9 @@
 #![allow(unused_imports, dead_code, unused_variables)]
 
+// The drawing code of each sidebar view lives in its own module; the state and
+// the shared helpers stay in this file.
+mod views;
+
 use crate::launcher_icons::{self, LauncherGlyph};
 use crate::midi_io::{list_devices, MidiListener};
 use crate::theme;
@@ -7,8 +11,9 @@ use eframe::egui;
 use rivulet_core::{
     AudioFilterConfig, AudioRouting, AudioSource, CaptureRegion, DiscordPresence,
     DiscordPresenceConfig, GlobalBinding, GlobalHotkey, KeyCode, Locale, ModMask, PresenceActivity,
-    PresenceStatus, RivuletEngine, SkippedFilter, StreamConnectionResult, StreamHealthStatus,
-    StreamPlatform, StreamPreset, StreamProbeResult, StreamSettings, StreamStats, VodTrack,
+    PresenceStatus, RivuletEngine, SkippedFilter, SourceKind, StreamConnectionResult,
+    StreamHealthStatus, StreamPlatform, StreamPreset, StreamProbeResult, StreamSettings,
+    StreamStats, VodTrack,
 };
 use std::collections::BTreeMap;
 use std::sync::mpsc::Receiver;
@@ -244,7 +249,7 @@ const STREAM_WORKSPACE_ALERTS_WIDTH: f32 = 1080.0;
 
 // --- Auto-update state machine ---
 #[derive(Debug, Clone, PartialEq, Default)]
-enum UpdateUi {
+pub(crate) enum UpdateUi {
     #[default]
     Idle,
     Checking,
@@ -362,7 +367,7 @@ enum ChatAction {
 
 /// Review state of a discovered plugin, shown in the Plugins settings list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PluginReviewState {
+pub(crate) enum PluginReviewState {
     /// Every requested capability decided and the plugin enabled.
     Enabled,
     /// Every requested capability decided, but the plugin disabled.
@@ -1024,7 +1029,7 @@ fn scene_composition_default() -> bool {
 /// Collapsible group of the Settings view. The fourteen setting sections are
 /// folded into these four so the page is navigable instead of one flat column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-enum SettingsGroup {
+pub(crate) enum SettingsGroup {
     /// Recording controls and outputs: record hotkeys and the NDI feed.
     Recording,
     /// Streaming and remote control: obs-websocket and the mobile companion.
@@ -2730,30 +2735,6 @@ const CRASH_REPORT_REPOSITORY: &str = "thoser666/Rivulet";
 impl RivuletApp {
     // == Multi-track audio routing (issue #154 Phase 2) ==================
 
-    /// Push the current [`AudioSource`] list into the engine (idempotent --
-    /// called on every mixer edit and before every session start).
-    fn sync_audio_routing(&mut self) {
-        if self.audio_mixer_needs_sync {
-            self.engine.set_audio_sources(self.audio_sources.clone());
-            self.audio_mixer_needs_sync = false;
-        }
-        // Per-track bus model (issue #242): push bus/send-track edits into
-        // the engine and mirror its sanitized config back so the UI always
-        // renders what a session will actually use.
-        if self.audio_track_needs_sync {
-            self.engine
-                .set_audio_track_config(self.audio_track_config.clone());
-            self.audio_track_config = self.engine.audio_track_config().clone();
-            self.audio_track_needs_sync = false;
-        }
-    }
-
-    /// Flags the per-track bus config as dirty and pushes it into the engine
-    /// on the next frame (`sync_audio_routing`).
-    fn mark_audio_tracks_dirty(&mut self) {
-        self.audio_track_needs_sync = true;
-    }
-
     /// Whether the per-track bus model drives the sessions: any source with
     /// explicit bus membership opts the mixer into the track model (mirrors
     /// the engine gate; the GUI shows membership toggles only then).
@@ -2761,51 +2742,6 @@ impl RivuletApp {
         self.audio_sources
             .iter()
             .any(|s| !s.track_members.is_empty())
-    }
-
-    /// Start or stop the WASAPI per-application captures so they exactly
-    /// mirror the Application-kind sources with a resolved `pid:<n>` target
-    /// while a capture session is active (Phase 3 Windows / Phase 4 Linux,
-    /// issue #154). Called every UI tick; starting is idempotent per source id
-    /// and stopping joins the capture threads.
-    ///
-    /// Frames travel through an mpsc channel and are drained on the UI thread
-    /// (the same architecture as the macOS audio capture), so the engine is
-    /// only ever touched from the UI thread.
-    /// Re-enumerate the per-app process list in place (#154 follow-up): a
-    /// newly started process appears without a manual refresh; one that has
-    /// exited drops out. The current pid selection survives when the process
-    /// still exists; when it exited, the selection is cleared so the
-    /// pending-process hint shows and the add button cannot silently target
-    /// a dead pid. macOS lists devices under the shared fallback pid, so
-    /// the existence check is the pid identity itself.
-    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
-    fn refresh_app_audio_processes_live(&mut self) {
-        self.app_audio_processes = Some(rivulet_audio::list_audio_processes());
-        self.app_audio_processes_last_refresh = Some(std::time::Instant::now());
-        if let Some(selected) = &self.audio_mixer_new_source_pid {
-            let still_alive = self
-                .app_audio_processes
-                .as_ref()
-                .is_some_and(|ps| ps.iter().any(|p| &p.pid == selected));
-            if !still_alive {
-                tracing::debug!(
-                    pid = selected,
-                    "selected process exited; clearing picker selection"
-                );
-                self.audio_mixer_new_source_pid = None;
-            }
-        }
-    }
-
-    /// Whether the process list is due for a live refresh: never enumerated,
-    /// or the bounded interval has elapsed. Pure so the contract is testable
-    /// on every platform.
-    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
-    fn app_audio_processes_refresh_due(&self, now: std::time::Instant) -> bool {
-        self.app_audio_processes_last_refresh
-            .map(|last| now.duration_since(last) >= APP_AUDIO_PROCESSES_REFRESH_INTERVAL)
-            .unwrap_or(true)
     }
 
     /// Start or stop the WASAPI per-application captures so they exactly
@@ -2885,38 +2821,6 @@ impl RivuletApp {
             self.audio_device_list_last_refresh = Some(std::time::Instant::now());
         }
         self.audio_device_list.clone().unwrap_or_default()
-    }
-
-    /// Re-enumerate the device list in place (issue #229 follow-up, issue
-    /// #231 Linux + macOS): a newly plugged or unplugged device appears or
-    /// disappears without a restart. The current device-id selection
-    /// survives when the device still exists; when it vanished, the
-    /// selection is cleared so the pending-device hint shows and the add
-    /// button cannot silently target a dead device.
-    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
-    fn refresh_audio_devices_live(&mut self) {
-        self.audio_device_list = Some(list_audio_devices());
-        self.audio_device_list_last_refresh = Some(std::time::Instant::now());
-        if let Some(selected) = &self.audio_mixer_new_source_device_id {
-            if !self
-                .audio_device_list
-                .as_ref()
-                .is_some_and(|list| list.iter().any(|d| &d.device_id() == selected))
-            {
-                tracing::debug!(device_id = %selected, "selected device vanished; clearing picker selection");
-                self.audio_mixer_new_source_device_id = None;
-            }
-        }
-    }
-
-    /// Whether the device list is due for a live refresh: never enumerated,
-    /// or the bounded interval has elapsed. Pure so the contract is testable
-    /// on every platform (the enumeration itself is platform-backed).
-    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
-    fn audio_devices_refresh_due(&self, now: std::time::Instant) -> bool {
-        self.audio_device_list_last_refresh
-            .map(|last| now.duration_since(last) >= AUDIO_DEVICES_REFRESH_INTERVAL)
-            .unwrap_or(true)
     }
 
     /// Start/stop the device captures for the routed device sources
@@ -3217,322 +3121,6 @@ impl RivuletApp {
         }
     }
 
-    /// The Mixer view: source list with the full routing matrix, add/remove,
-    /// and the filter panel entry points.
-    fn draw_mixer_sources(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(self.tr("audio_routing_sources")).strong());
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button(self.tr("audio_source_add")).clicked() {
-                    let kind = match self.audio_mixer_new_source_kind {
-                        0 => rivulet_core::AudioSourceKind::Application,
-                        1 => rivulet_core::AudioSourceKind::InputDevice,
-                        2 => rivulet_core::AudioSourceKind::OutputDevice,
-                        _ => rivulet_core::AudioSourceKind::Mixed,
-                    };
-                    let name = if self.audio_mixer_new_source_name.trim().is_empty() {
-                        self.tr("audio_source_default_name").to_owned()
-                    } else {
-                        self.audio_mixer_new_source_name.trim().to_owned()
-                    };
-                    let device_id = match kind {
-                        #[cfg(any(
-                            target_os = "windows",
-                            target_os = "linux",
-                            target_os = "macos"
-                        ))]
-                        rivulet_core::AudioSourceKind::Application => self
-                            .audio_mixer_new_source_pid
-                            .map(|pid| format!("pid:{pid}"))
-                            .unwrap_or_else(|| "pending_app".to_owned()),
-                        #[cfg(not(any(
-                            target_os = "windows",
-                            target_os = "linux",
-                            target_os = "macos"
-                        )))]
-                        #[allow(unused_variables)]
-                        rivulet_core::AudioSourceKind::Application => "pending_app".to_owned(),
-                        // Issue #229 / #231: on Windows, Linux and macOS
-                        // the Input/Output pickers select a concrete device
-                        // ("wasapi-out:<id>" / "wasapi-in:<id>" endpoints,
-                        // "pw-src:<node>" / "pw-mon:<node>" nodes,
-                        // "core-audio-in:<name>" devices); without a
-                        // selection the legacy placeholders keep the old
-                        // behavior. Other platforms stay on the placeholders.
-                        #[cfg(not(any(
-                            target_os = "windows",
-                            target_os = "linux",
-                            target_os = "macos"
-                        )))]
-                        rivulet_core::AudioSourceKind::InputDevice => "default_input".to_owned(),
-                        #[cfg(not(any(
-                            target_os = "windows",
-                            target_os = "linux",
-                            target_os = "macos"
-                        )))]
-                        rivulet_core::AudioSourceKind::OutputDevice => "system_loopback".to_owned(),
-                        #[cfg(any(
-                            target_os = "windows",
-                            target_os = "linux",
-                            target_os = "macos"
-                        ))]
-                        rivulet_core::AudioSourceKind::InputDevice => self
-                            .audio_mixer_new_source_device_id
-                            .clone()
-                            .unwrap_or_else(|| "default_input".to_owned()),
-                        #[cfg(any(
-                            target_os = "windows",
-                            target_os = "linux",
-                            target_os = "macos"
-                        ))]
-                        rivulet_core::AudioSourceKind::OutputDevice => self
-                            .audio_mixer_new_source_device_id
-                            .clone()
-                            .unwrap_or_else(|| "system_loopback".to_owned()),
-                        rivulet_core::AudioSourceKind::Mixed => "mixed".to_owned(),
-                    };
-                    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
-                    {
-                        if self.audio_mixer_new_source_kind == 0 {
-                            self.audio_mixer_new_source_pid = None;
-                        }
-                        if self.audio_mixer_new_source_kind == 1
-                            || self.audio_mixer_new_source_kind == 2
-                        {
-                            self.audio_mixer_new_source_device_id = None;
-                        }
-                    }
-                    let source = AudioSource::new(name, device_id, kind);
-                    let _ = self.engine.add_audio_source(source.clone());
-                    self.audio_sources.push(source);
-                    self.audio_mixer_needs_sync = true;
-                    self.audio_mixer_new_source_name.clear();
-                }
-                let hint = self.tr("audio_source_name");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.audio_mixer_new_source_name)
-                        .hint_text(hint)
-                        .desired_width(140.0),
-                );
-                egui::ComboBox::from_id_salt("audio_mixer_new_source_kind")
-                    .selected_text(self.tr(self.audio_mixer_new_source_kind_key()).to_owned())
-                    .width(110.0)
-                    .show_ui(ui, |ui| {
-                        for i in 0..4 {
-                            let key = self.audio_mixer_new_source_kind_key_at(i);
-                            let label = self.tr(key).to_owned();
-                            ui.selectable_value(&mut self.audio_mixer_new_source_kind, i, label);
-                        }
-                    });
-            });
-        });
-        ui.label(egui::RichText::new(self.tr("audio_routing_hint")).weak());
-        // Phase 3 (Windows) / Phase 4 (Linux): process picker for
-        // Application-kind sources.
-        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
-        if self.audio_mixer_new_source_kind == 0 {
-            ui.horizontal(|ui| {
-                ui.label(self.tr("audio_source_pick_process"));
-                let refresh_clicked = ui
-                    .button("⟳")
-                    .on_hover_text(self.tr("audio_source_refresh_processes"))
-                    .clicked();
-                // Bounded live refresh: re-enumerate while the picker is
-                // visible so a newly started process appears without a
-                // manual refresh. A selection whose process exited is
-                // cleared so the pending-process hint shows instead of
-                // silently adding a dead pid (first open counts as due).
-                if refresh_clicked
-                    || self.app_audio_processes_refresh_due(std::time::Instant::now())
-                {
-                    self.refresh_app_audio_processes_live();
-                }
-                let picker_label = self
-                    .audio_mixer_new_source_pid
-                    .and_then(|pid| {
-                        self.app_audio_processes
-                            .as_ref()
-                            .and_then(|ps| ps.iter().find(|p| p.pid == pid))
-                            .map(|p| format!("{} ({pid})", p.name))
-                    })
-                    .unwrap_or_else(|| self.tr("audio_source_no_process_selected").to_owned());
-                egui::ComboBox::from_id_salt("audio_mixer_new_source_pid")
-                    .selected_text(picker_label)
-                    .width(260.0)
-                    .show_ui(ui, |ui| {
-                        if let Some(processes) = &self.app_audio_processes {
-                            for proc in processes {
-                                let label = format!("{} ({})", proc.name, proc.pid);
-                                ui.selectable_value(
-                                    &mut self.audio_mixer_new_source_pid,
-                                    Some(proc.pid),
-                                    label,
-                                );
-                            }
-                        }
-                    });
-            });
-            if self.audio_mixer_new_source_pid.is_none() {
-                ui.label(egui::RichText::new(self.tr("audio_source_pid_required")).weak());
-            }
-            // macOS fallback semantics: Application sources all share the
-            // system loopback mix (macOS has no per-app capture API).
-            #[cfg(target_os = "macos")]
-            ui.label(egui::RichText::new(self.tr("audio_app_fallback_hint")).weak());
-        }
-        // Issue #229 / #231: device picker for Input/Output-kind sources
-        // (Windows WASAPI endpoints, Linux PipeWire nodes, macOS Core Audio
-        // devices). Lists active devices with friendly names; the defaults
-        // are marked. Mirrors the process picker above: cached list, manual
-        // refresh, pending-selection hint — plus a bounded live refresh so
-        // plugged/unplugged devices appear or drop out without a restart
-        // (same pattern as the game-window list).
-        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
-        if self.audio_mixer_new_source_kind == 1 || self.audio_mixer_new_source_kind == 2 {
-            ui.horizontal(|ui| {
-                ui.label(self.tr("audio_source_pick_device"));
-                let refresh_clicked = ui
-                    .button("⟳")
-                    .on_hover_text(self.tr("audio_source_refresh_devices"))
-                    .clicked();
-                // Bounded live refresh: re-enumerate while the picker is
-                // visible so a newly plugged endpoint appears without a
-                // restart. A vanished endpoint clears the selection so the
-                // pending-device hint shows instead of silently adding a
-                // dead device id (first open counts as due).
-                if refresh_clicked || self.audio_devices_refresh_due(std::time::Instant::now()) {
-                    self.refresh_audio_devices_live();
-                }
-                let default_marker = self.tr("audio_source_default_device").to_owned();
-                let picker_label = self
-                    .audio_mixer_new_source_device_id
-                    .as_deref()
-                    .and_then(|id| {
-                        self.audio_device_list
-                            .as_ref()
-                            .and_then(|ds| ds.iter().find(|d| d.device_id() == id))
-                            .map(|d| audio_device_picker_label(d, &default_marker))
-                    })
-                    .unwrap_or_else(|| self.tr("audio_source_no_device_selected").to_owned());
-                egui::ComboBox::from_id_salt("audio_mixer_new_source_device")
-                    .selected_text(picker_label)
-                    .width(260.0)
-                    .show_ui(ui, |ui| {
-                        if let Some(devices) = &self.audio_device_list {
-                            for device in devices {
-                                let label = audio_device_picker_label(device, &default_marker);
-                                ui.selectable_value(
-                                    &mut self.audio_mixer_new_source_device_id,
-                                    Some(device.device_id()),
-                                    label,
-                                );
-                            }
-                        }
-                    });
-            });
-            if self.audio_mixer_new_source_device_id.is_none() {
-                ui.label(egui::RichText::new(self.tr("audio_source_device_required")).weak());
-            }
-            // Issue #231 (macOS): honest OutputDevice semantics — macOS has
-            // no render-loopback API, so an OutputDevice source needs a
-            // virtual loopback driver (BlackHole & co). Show the install
-            // hint instead of silently recording silence.
-            #[cfg(target_os = "macos")]
-            if self.audio_mixer_new_source_kind == 2 {
-                ui.label(
-                    egui::RichText::new(self.tr("audio_source_output_device_loopback_hint")).weak(),
-                );
-            }
-        }
-        if self.audio_sources.is_empty() {
-            ui.label(egui::RichText::new(self.tr("audio_routing_legacy_active")).weak());
-        }
-        self.draw_audio_tracks_panel(ui);
-        let mut remove_id: Option<uuid::Uuid> = None;
-        egui::Grid::new("audio_routing_matrix")
-            .num_columns(4)
-            .spacing([12.0, 4.0])
-            .show(ui, |ui| {
-                ui.strong(self.tr("audio_source_name"));
-                ui.strong(self.tr("audio_routing_record"));
-                ui.strong(self.tr("audio_routing_stream"));
-                ui.strong("");
-                ui.end_row();
-                for source in self.audio_sources.clone() {
-                    ui.label(format!("{} {}", source.kind.icon(), source.name));
-                    self.draw_audio_source_strip(ui, &source, true);
-                    let remove_label = self.tr("audio_source_remove");
-                    if theme::icon_button(ui, "🗑")
-                        .on_hover_text(remove_label)
-                        .clicked()
-                    {
-                        remove_id = Some(source.id);
-                    }
-                    ui.end_row();
-                }
-            });
-        if let Some(id) = remove_id {
-            self.remove_audio_source(id);
-        }
-        self.draw_audio_source_filter_panel(ui);
-    }
-
-    /// The per-track bus panel (issue #242): one row per bus with enable,
-    /// master gain (dB) and mute, plus the streaming send-track selector.
-    /// Edits update the GUI copy and flag `audio_track_needs_sync`; the
-    /// engine mirror happens in `sync_audio_routing`.
-    fn draw_audio_tracks_panel(&mut self, ui: &mut egui::Ui) {
-        ui.separator();
-        ui.label(egui::RichText::new(self.tr("audio_tracks_panel_title")).strong());
-        ui.label(egui::RichText::new(self.tr("audio_tracks_hint")).weak());
-        let send_track = self.audio_track_config.send_track;
-        let mut config = self.audio_track_config.clone();
-        let mut changed = false;
-        egui::Grid::new("audio_tracks_grid")
-            .num_columns(5)
-            .spacing([12.0, 4.0])
-            .show(ui, |ui| {
-                ui.strong(self.tr("audio_tracks_track"));
-                ui.strong(self.tr("audio_tracks_enabled"));
-                ui.strong(self.tr("audio_tracks_gain"));
-                ui.strong(self.tr("audio_source_mute"));
-                ui.strong(self.tr("audio_tracks_send"));
-                ui.end_row();
-                for bus in &mut config.tracks {
-                    ui.label(format!("{} {}", bus.id, self.tr("audio_tracks_track")));
-                    if ui.checkbox(&mut bus.enabled, "").changed() {
-                        changed = true;
-                    }
-                    if ui
-                        .add(
-                            egui::Slider::new(&mut bus.gain_db, -30.0..=30.0)
-                                .suffix(" dB")
-                                .show_value(true),
-                        )
-                        .changed()
-                    {
-                        changed = true;
-                    }
-                    if ui.toggle_value(&mut bus.muted, "🔇").changed() {
-                        changed = true;
-                    }
-                    if ui
-                        .radio(send_track == bus.id, "")
-                        .on_hover_text(self.tr("audio_tracks_send_hint"))
-                        .clicked()
-                    {
-                        config.send_track = bus.id;
-                        changed = true;
-                    }
-                    ui.end_row();
-                }
-            });
-        if changed {
-            self.audio_track_config = config;
-            self.mark_audio_tracks_dirty();
-        }
-    }
-
     /// The compact inline mixer strip (Record/Stream views): shared per-source
     /// controls without the routing matrix (badges instead) so recording and
     /// streaming never require a view switch. The full matrix stays in the
@@ -3548,182 +3136,15 @@ impl RivuletApp {
         }
         self.draw_audio_source_filter_panel(ui);
     }
-
-    /// The i18n key of the currently selected "new source" kind.
-    fn audio_mixer_new_source_kind_key(&self) -> &'static str {
-        self.audio_mixer_new_source_kind_key_at(self.audio_mixer_new_source_kind)
-    }
-
-    fn audio_mixer_new_source_kind_key_at(&self, index: usize) -> &'static str {
-        match index {
-            0 => "audio_source_kind_app",
-            1 => "audio_source_kind_input",
-            2 => "audio_source_kind_output",
-            _ => "audio_source_kind_mixed",
-        }
-    }
-
-    /// Refresh the list of available camera devices.
-    ///
-    /// Platform-independent: `camera::list_cameras()` and the backing fields
-    /// carry no `cfg`, and the startup path calls this unconditionally — the
-    /// method must therefore live in the unconditional impl, not in the
-    /// `cfg(target_os = "windows")` one (that placement broke the Linux build
-    /// with E0599 while compiling clean on Windows).
-    fn refresh_camera_devices(&mut self) {
-        self.camera_devices = rivulet_core::camera::list_cameras();
-        self.selected_camera_idx = None;
-    }
 }
 
 // --- Game-window live preview (shared by Linux + Windows) ---
 #[cfg(any(target_os = "linux", target_os = "windows"))]
-impl RivuletApp {
-    /// Refresh the list of game-like windows for game capture mode.
-    ///
-    /// On Linux the list comes from `rivulet-core` (xdotool + xcap). The
-    /// core list is empty on Windows, so xcap's own window enumeration is
-    /// used there with the same heuristic (visible title, larger than
-    /// 640x480). This also makes the live game-window preview targetable
-    /// on both platforms.
-    fn refresh_game_windows(&mut self) {
-        self.game_windows = crate::app::enumerate_game_windows();
-        self.game_windows_last_refresh = Some(std::time::Instant::now());
-        self.selected_game_window_idx = None;
-        self.game_preview = None;
-        self.game_preview_error = None;
-    }
-
-    /// Live-refresh the game-window list while the picker is open, re-using the
-    /// current selection (by window id) whenever the window still exists and
-    /// re-targeting the preview to it. Unlike [`Self::refresh_game_windows`] it does
-    /// not clear the selection, so an auto-refresh never silently deselects the
-    /// window the user is about to record.
-    fn refresh_game_windows_live(&mut self) {
-        let keep_id = self
-            .selected_game_window_idx
-            .and_then(|idx| self.game_windows.get(idx))
-            .map(|w| w.id);
-        self.game_windows = crate::app::enumerate_game_windows();
-        self.game_windows_last_refresh = Some(std::time::Instant::now());
-        self.selected_game_window_idx =
-            keep_id.and_then(|id| self.game_windows.iter().position(|w| w.id == id));
-        self.game_preview = None;
-        self.game_preview_error = None;
-    }
-
-    /// Grab a single frame from the given window (via xcap) for the live
-    /// game-window preview.
-    fn grab_game_window_preview(&mut self, ctx: &egui::Context, window_id: u64) {
-        match game_window_preview_image(window_id) {
-            Some(image) => {
-                self.game_preview = Some(GamePreview::new(ctx, image, window_id));
-                self.game_preview_error = None;
-            }
-            None => {
-                // Keep any previous preview (a transient grab failure should
-                // not blank the thumbnail); only surface the error once.
-                if self.game_preview.is_none() {
-                    self.game_preview_error = Some(self.tr("game_preview_unavailable").to_string());
-                }
-            }
-        }
-    }
-
-    /// Keep the game-window preview fresh while the game-capture picker is
-    /// open: grab a new frame when the selection changed or when at least
-    /// [`GAME_PREVIEW_REFRESH_INTERVAL`] elapsed since the last grab. Also
-    /// re-enumerates the window list live (bounded by
-    /// [`GAME_WINDOWS_REFRESH_INTERVAL`]) so new/closed windows appear without
-    /// the user manually refreshing.
-    fn update_game_preview(&mut self, ctx: &egui::Context) {
-        let now = std::time::Instant::now();
-        // Live window-list refresh: only when at least the refresh interval has
-        // elapsed since the last enumeration, and only while a game window is
-        // actually selected (the picker is in use).
-        let list_stale = self
-            .game_windows_last_refresh
-            .map(|last| now.duration_since(last) >= GAME_WINDOWS_REFRESH_INTERVAL)
-            .unwrap_or(true);
-        if self.selected_game_window_idx.is_some() && list_stale {
-            self.refresh_game_windows_live();
-        }
-
-        let Some(idx) = self.selected_game_window_idx else {
-            self.game_preview = None;
-            self.game_preview_error = None;
-            return;
-        };
-        let Some(game_window) = self.game_windows.get(idx) else {
-            return;
-        };
-
-        let should_refresh = should_refresh_game_preview(
-            self.game_preview.as_ref().map(|p| p.window_id),
-            game_window.id,
-            self.game_preview.as_ref().map(|p| p.last_refresh),
-            now,
-        );
-        if should_refresh {
-            self.grab_game_window_preview(ctx, game_window.id);
-        }
-    }
-}
+impl RivuletApp {}
 
 // --- Windows logic implementation ---
 #[cfg(target_os = "windows")]
 impl RivuletApp {
-    fn refresh_capture_sources(&mut self) {
-        self.monitors = Monitor::enumerate().unwrap_or_default();
-
-        self.windows = Window::enumerate()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|w| {
-                // FIX: filter by title (is_capturable removed)
-                !w.title().unwrap_or_default().is_empty()
-            })
-            .collect();
-
-        self.selected_monitor_idx = None;
-        self.selected_window_idx = None;
-    }
-
-    /// Refresh the installed-game table (launcher-based identification,
-    /// issue #239). Windows-only in this slice; the local read degrades to
-    /// an empty list when no launcher is installed.
-    #[cfg(target_os = "windows")]
-    fn refresh_installed_games(&mut self) {
-        self.installed_games = rivulet_core::game_detection::list_installed_games();
-        self.running_games = rivulet_core::game_detection::detect_running_game();
-    }
-
-    /// Open the region editor for the currently selected monitor, capturing
-    /// a preview via xcap (the capture itself uses windows-capture).
-    fn open_region_editor(&mut self, ctx: &egui::Context) {
-        let Some(idx) = self.selected_monitor_idx else {
-            return;
-        };
-        let Some(monitor) = self.monitors.get(idx) else {
-            return;
-        };
-        let name = monitor.name().unwrap_or_default();
-        self.region_editor_dims =
-            Some((monitor.width().unwrap_or(0), monitor.height().unwrap_or(0)));
-        self.region_preview_error = None;
-        let xcap_monitors = xcap::Monitor::all().unwrap_or_default();
-        match monitor_preview_image(&xcap_monitors, &name) {
-            Some(image) => self.region_preview = Some(RegionPreview::new(ctx, image)),
-            None => {
-                self.region_preview_error = Some(self.tr_fmt(
-                    "region_preview_failed",
-                    &[self.tr("region_preview_unavailable").to_string()],
-                ));
-            }
-        }
-        self.region_editor_open = true;
-    }
-
     #[cfg(target_os = "windows")]
     fn start_windows_recording(&mut self) {
         // A new session starts with clean feedback: drop any completion handle
@@ -4171,54 +3592,6 @@ impl RivuletApp {
         format_skipped_filters(self.locale, skipped)
     }
 
-    fn refresh_linux_sources(&mut self) {
-        self.monitors = xcap::Monitor::all().unwrap_or_default();
-        if self
-            .selected_monitor_idx
-            .map_or(true, |idx| idx >= self.monitors.len())
-        {
-            self.selected_monitor_idx = None;
-        }
-
-        // Ignore windows with an empty title (portal backgrounds etc.).
-        self.windows = xcap::Window::all()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|w| !w.title().unwrap_or_default().trim().is_empty())
-            .collect();
-        if self
-            .selected_window_idx
-            .map_or(true, |idx| idx >= self.windows.len())
-        {
-            self.selected_window_idx = None;
-        }
-    }
-
-    /// Open the region editor for the currently selected monitor, capturing
-    /// a live preview of it for the drag selection.
-    fn open_region_editor(&mut self, ctx: &egui::Context) {
-        let Some(idx) = self.selected_monitor_idx else {
-            return;
-        };
-        let Some(monitor) = self.monitors.get(idx) else {
-            return;
-        };
-        let name = monitor.name().unwrap_or_default();
-        self.region_editor_dims =
-            Some((monitor.width().unwrap_or(0), monitor.height().unwrap_or(0)));
-        self.region_preview_error = None;
-        match monitor_preview_image(&self.monitors, &name) {
-            Some(image) => self.region_preview = Some(RegionPreview::new(ctx, image)),
-            None => {
-                self.region_preview_error = Some(self.tr_fmt(
-                    "region_preview_failed",
-                    &[self.tr("region_preview_unavailable").to_string()],
-                ));
-            }
-        }
-        self.region_editor_open = true;
-    }
-
     /// Attempt to start recording via the PipeWire portal (G6).
     /// Returns `true` if the portal was available and recording started.
     /// Returns `false` if the portal is unavailable (fallback to xcap).
@@ -4623,92 +3996,6 @@ impl RivuletApp {
 // --- macOS logic implementation (M5 Windows/macOS feature parity) ---
 #[cfg(target_os = "macos")]
 impl RivuletApp {
-    /// Refresh the xcap monitor/window lists used for macOS recording. Without
-    /// the Screen Recording permission both lists stay empty and the Record
-    /// view shows the permission hint instead.
-    fn refresh_macos_sources(&mut self) {
-        self.monitors = xcap::Monitor::all().unwrap_or_default();
-        if self
-            .selected_monitor_idx
-            .map_or(true, |idx| idx >= self.monitors.len())
-        {
-            self.selected_monitor_idx = None;
-        }
-        self.windows = xcap::Window::all()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|w| !w.title().unwrap_or_default().trim().is_empty())
-            .collect();
-        if self
-            .selected_window_idx
-            .map_or(true, |idx| idx >= self.windows.len())
-        {
-            self.selected_window_idx = None;
-        }
-    }
-
-    /// Start the macOS audio capture (cpal): the microphone via the default
-    /// input device and system audio via an installed loopback driver
-    /// (BlackHole/Soundflower/VB-Cable). Frames are delivered on separate
-    /// system/mic channels exactly like the Linux backend. Without a loopback
-    /// driver system audio is skipped with a warning instead of failing the
-    /// recording.
-    fn start_macos_audio(&mut self) {
-        self.stop_macos_audio();
-        let config = AudioConfig {
-            capture_system: true,
-            capture_mic: true,
-            system_volume: 0.8,
-            mic_volume: 1.0,
-            master_volume: 1.0,
-            separate_tracks: true,
-            ..Default::default()
-        };
-        let mut audio = match AudioCapture::new(config) {
-            Ok(audio) => audio,
-            Err(e) => {
-                self.audio_warning = Some(format!("{}", e));
-                return;
-            }
-        };
-        let (sys_tx, sys_rx) = std_mpsc::channel::<AudioFrame>();
-        let (mic_tx, mic_rx) = std_mpsc::channel::<AudioFrame>();
-        match audio.start_separated(
-            Box::new(move |frame: AudioFrame| {
-                let _ = sys_tx.send(frame);
-            }),
-            Box::new(move |frame: AudioFrame| {
-                let _ = mic_tx.send(frame);
-            }),
-        ) {
-            Ok(()) => {
-                // The backend note reports the resolved system source: either
-                // the found loopback device or the "install BlackHole…" hint.
-                // Empty when system capture is not requested.
-                let note = audio.system_source_note().to_string();
-                self.audio_warning = (!note.is_empty()).then_some(note);
-                self.audio = Some(audio);
-                self.audio_system_rx = Some(sys_rx);
-                self.audio_mic_rx = Some(mic_rx);
-                self.audio_preview = true;
-            }
-            Err(e) => {
-                self.audio_warning = Some(format!("{}", e));
-            }
-        }
-    }
-
-    /// Stop the macOS audio capture and drop the frame channels.
-    fn stop_macos_audio(&mut self) {
-        if let Some(mut audio) = self.audio.take() {
-            let _ = audio.stop();
-        }
-        self.audio_system_rx = None;
-        self.audio_mic_rx = None;
-        self.audio_preview = false;
-        self.audio_warning = None;
-    }
-
     /// Drain the macOS audio frame channels into the engine's separate audio
     /// tracks (system + mic). While paused or muted the frames are discarded,
     /// matching the Linux behaviour.
@@ -4737,143 +4024,6 @@ impl RivuletApp {
                 while rx.try_recv().is_ok() {}
             }
         }
-    }
-
-    /// Start a macOS recording of the selected monitor or window. Video is
-    /// captured via xcap; audio (system via loopback driver, microphone via
-    /// cpal) is started alongside and pushed into the same engine recording
-    /// pipeline as on Linux/Windows.
-    fn start_macos_recording(&mut self) {
-        if self.is_recording {
-            return;
-        }
-        enum Source {
-            Monitor(xcap::Monitor),
-            Window(xcap::Window),
-        }
-        let source = if let Some(idx) = self.selected_window_idx {
-            match self.windows.get(idx).cloned() {
-                Some(w) => Source::Window(w),
-                None => {
-                    self.record_status = Some(self.tr("invalid_window").to_string());
-                    return;
-                }
-            }
-        } else if let Some(idx) = self.selected_monitor_idx {
-            match self.monitors.get(idx).cloned() {
-                Some(m) => Source::Monitor(m),
-                None => {
-                    self.record_status = Some(self.tr("invalid_monitor").to_string());
-                    return;
-                }
-            }
-        } else {
-            self.record_status = Some(self.tr("no_source_selected").to_string());
-            return;
-        };
-
-        let ext = self.selected_container_extension();
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter("Video", &[ext])
-            .set_file_name(self.default_recording_filename())
-            .save_file()
-        else {
-            on_file_dialog_cancelled();
-            return;
-        };
-
-        self.engine.set_video_codec(self.selected_codec);
-        self.engine.set_recording_container(self.selected_container);
-        self.engine.set_auto_remux(self.auto_remux);
-        self.apply_recording_file_settings();
-        self.engine.set_preset(self.selected_preset);
-        self.apply_rate_control();
-        self.engine.set_overlay_enabled(self.show_overlay);
-        self.engine.set_video_effects(self.video_effects);
-        self.apply_replay_setting();
-        self.apply_ndi_output();
-        self.engine.set_audio_enabled(true);
-        self.engine.set_separate_audio_tracks(true);
-        self.engine.start_local_recording(path);
-        self.start_macos_audio();
-
-        let (raw_tx, raw_rx) = std_mpsc::channel::<RawFrame>();
-        let stop = Arc::new(AtomicBool::new(false));
-        self.raw_rx = Some(raw_rx);
-        self.stop_signal = Some(stop.clone());
-
-        let source_desc = match &source {
-            Source::Monitor(m) => format!(
-                "Monitor {} ({}x{})",
-                m.name().unwrap_or_default(),
-                m.width().unwrap_or(0),
-                m.height().unwrap_or(0)
-            ),
-            Source::Window(w) => format!(
-                "Window \"{}\" ({}x{})",
-                w.title().unwrap_or_default(),
-                w.width().unwrap_or(0),
-                w.height().unwrap_or(0)
-            ),
-        };
-
-        let fps = self.selected_preset.effective_fps(30) as u64;
-        let frame_duration = std::time::Duration::from_millis(1000 / fps);
-        thread::spawn(move || {
-            let mut next = Instant::now();
-            while !stop.load(Ordering::SeqCst) {
-                let result = match &source {
-                    Source::Monitor(m) => m.capture_image(),
-                    Source::Window(w) => w.capture_image(),
-                };
-                match result {
-                    Ok(image) => {
-                        let frame = RawFrame {
-                            data: image.as_raw().to_vec(),
-                            width: image.width(),
-                            height: image.height(),
-                        };
-                        if raw_tx.send(frame).is_err() {
-                            break;
-                        }
-                    }
-                    Err(e) => {
-                        tracing::error!(error = %e, "Capture error");
-                        break;
-                    }
-                }
-                next += frame_duration;
-                let now = Instant::now();
-                if next > now {
-                    std::thread::sleep(next - now);
-                }
-            }
-        });
-
-        self.is_recording = true;
-        self.record_started = Instant::now();
-        self.last_frame_at = None;
-        // A new session starts with clean feedback.
-        self.stop_finalizing = None;
-        self.record_status = None;
-        tracing::info!(source = %source_desc, "macOS recording started");
-    }
-
-    /// Stop a macOS recording: signal the capture thread and tear the engine
-    /// pipeline down on a background thread so the UI never freezes.
-    fn stop_macos_recording(&mut self) {
-        if !self.is_recording {
-            return;
-        }
-        if let Some(signal) = &self.stop_signal {
-            signal.store(true, Ordering::SeqCst);
-        }
-        self.begin_background_stop();
-        self.stop_macos_audio();
-        self.raw_rx = None;
-        self.stop_signal = None;
-        self.is_recording = false;
-        self.complete_recording_session_telemetry();
     }
 
     /// Push captured macOS frames into the engine and refresh the live preview
@@ -4909,159 +4059,9 @@ impl RivuletApp {
         }
         self.drain_macos_audio();
     }
-
-    /// Draw the macOS Record view: source selection (monitor or window),
-    /// video-only + Screen Recording permission hints, and start/stop with the
-    /// finalizing status.
-    fn draw_macos_record_view(&mut self, ui: &mut egui::Ui, colors: &theme::StatusColors) {
-        ui.add_space(10.0);
-        ui.label(egui::RichText::new(self.tr("screen_recording")).strong());
-        if self.monitors.is_empty() && self.windows.is_empty() {
-            ui.small(self.tr("mac_permission_hint"));
-        }
-        ui.small(self.tr("mac_audio_hint"));
-        if let Some(warning) = &self.audio_warning {
-            ui.colored_label(colors.warning, warning);
-        }
-
-        let monitors: Vec<(usize, String)> = self
-            .monitors
-            .iter()
-            .enumerate()
-            .map(|(idx, m)| {
-                (
-                    idx,
-                    format!(
-                        "{} ({}x{})",
-                        m.name().unwrap_or_default(),
-                        m.width().unwrap_or(0),
-                        m.height().unwrap_or(0)
-                    ),
-                )
-            })
-            .collect();
-        let monitor_selection = self.selected_monitor_idx;
-        ui.horizontal(|ui| {
-            ui.label(self.tr("mac_source_monitor"));
-            egui::ComboBox::from_id_salt("macos_monitor_select")
-                .selected_text(
-                    monitor_selection
-                        .and_then(|idx| monitors.iter().find(|(i, _)| *i == idx))
-                        .map(|(_, label)| label.clone())
-                        .unwrap_or_else(|| self.tr("mac_none").to_string()),
-                )
-                .show_ui(ui, |ui| {
-                    for (idx, label) in &monitors {
-                        if ui
-                            .selectable_label(monitor_selection == Some(*idx), label.clone())
-                            .clicked()
-                        {
-                            self.selected_monitor_idx = Some(*idx);
-                            self.selected_window_idx = None;
-                        }
-                    }
-                });
-        });
-
-        let windows: Vec<(usize, String)> =
-            windows_on_selected_monitor(&self.windows, &self.monitors, self.selected_monitor_idx)
-                .into_iter()
-                .map(|(idx, w)| (idx, w.title().unwrap_or_default()))
-                .collect();
-        let window_selection = self.selected_window_idx;
-        ui.horizontal(|ui| {
-            ui.label(self.tr("mac_source_window"));
-            egui::ComboBox::from_id_salt("macos_window_select")
-                .selected_text(
-                    window_selection
-                        .and_then(|idx| windows.iter().find(|(i, _)| *i == idx))
-                        .map(|(_, title)| title.clone())
-                        .unwrap_or_else(|| self.tr("mac_none").to_string()),
-                )
-                .show_ui(ui, |ui| {
-                    for (idx, title) in &windows {
-                        if ui
-                            .selectable_label(window_selection == Some(*idx), title.clone())
-                            .clicked()
-                        {
-                            self.selected_window_idx = Some(*idx);
-                        }
-                    }
-                });
-        });
-
-        let preset_selection = self.selected_preset;
-        ui.horizontal(|ui| {
-            ui.label(self.tr("recording_preset"));
-            egui::ComboBox::from_id_salt("macos_preset_select")
-                .selected_text(preset_selection.label)
-                .show_ui(ui, |ui| {
-                    for preset in rivulet_core::RecordingPreset::all() {
-                        if ui
-                            .selectable_label(preset_selection == *preset, preset.label)
-                            .clicked()
-                        {
-                            self.selected_preset = *preset;
-                        }
-                    }
-                });
-        });
-        let overlay_label = self.tr("overlay_toggle").to_string();
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut self.show_overlay, overlay_label);
-        });
-
-        let source_selected =
-            self.selected_monitor_idx.is_some() || self.selected_window_idx.is_some();
-        let stop_label = format!("⏹ {}", self.tr("stop_recording"));
-        let start_label = format!("⏺ {}", self.tr("start_recording"));
-        if self.is_recording {
-            let elapsed = self.record_started.elapsed().as_secs();
-            let in_progress = self.tr_fmt("recording_in_progress", &[elapsed.to_string()]);
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(in_progress).color(colors.active));
-                if ui.button(&stop_label).clicked() {
-                    self.stop_macos_recording();
-                    self.is_paused = false;
-                }
-            });
-        } else if ui
-            .add_enabled(source_selected, egui::Button::new(&start_label))
-            .clicked()
-        {
-            self.start_macos_recording();
-        }
-        if let Some(err) = &self.last_error {
-            ui.colored_label(colors.error, err);
-        }
-        if let Some(status) = &self.record_status {
-            ui.colored_label(colors.info, status);
-        }
-    }
 }
 
 impl RivuletApp {
-    /// Stop camera or game-capture recording (platform-agnostic).
-    fn stop_aux_recording(&mut self) {
-        if let Some(signal) = &self.stop_signal {
-            signal.store(true, Ordering::SeqCst);
-        }
-        // Teardown runs on a background thread so the UI never freezes for the
-        // EOS wait / auto-remux / cloud upload (see stop_recording_background).
-        self.begin_background_stop();
-        self.camera_rx = None;
-        self.camera_handle = None;
-        self.game_capture_rx = None;
-        self.game_capture_handle = None;
-        self.stop_signal = None;
-        self.is_aux_recording = false;
-        #[cfg(target_os = "windows")]
-        {
-            self.capture_backend = None;
-        }
-        self.complete_recording_session_telemetry();
-    }
-
     /// Arms the non-blocking recording stop: shows the translated
     /// "finalizing…" status and keeps the completion handle that fires once
     /// the background teardown (EOS finalization, auto-remux, cloud upload)
@@ -5427,23 +4427,6 @@ impl RivuletApp {
             .unwrap_or_else(|| "rivulet-recording.mp4".to_string())
     }
 
-    /// Resolve the label for the recording view's Source (monitor) dropdown.
-    ///
-    /// Returns the monitor name when a monitor is selected, otherwise `None`
-    /// (the caller falls back to "Select Monitor"). The selected window is
-    /// deliberately **not** considered: the Window dropdown shows the window,
-    /// and a window pick must never leak its title into the Source dropdown.
-    #[cfg(target_os = "windows")]
-    fn monitor_label(&self) -> Option<String> {
-        resolve_monitor_label(
-            self.selected_monitor_idx,
-            self.selected_monitor_idx
-                .and_then(|idx| self.monitors.get(idx))
-                .and_then(|m| m.name().ok())
-                .as_deref(),
-        )
-    }
-
     /// Scenes view: list scenes (folders first), switch the active scene,
     /// and add/rename/remove scenes. Pure state logic is testable via the
     /// `SceneManager` in rivulet-core; this method only renders and calls it.
@@ -5483,449 +4466,6 @@ impl RivuletApp {
                     }
                 }
             }
-        }
-    }
-
-    /// The live workspace (approved follow-up to #366): the picture that is on
-    /// air, the scene switcher, the mixer and the record/stream bar on one page.
-    /// OBS's main window is the reference; the detail tabs keep the per-area
-    /// configuration, and this view only composes the widgets they already own
-    /// rather than growing a second code path for any of them.
-    fn draw_live_view(&mut self, ui: &mut egui::Ui, colors: &theme::StatusColors) {
-        self.focus_scene_search_on_shortcut(ui);
-
-        // Two different questions: where a switch in the dock points (the studio
-        // preview while composing) and what the engine actually sends (the
-        // program scene). Keeping them apart is what keeps Studio Mode honest.
-        let studio = self.studio_mode.enabled();
-        let switch_target = if studio {
-            self.studio_mode.preview()
-        } else {
-            self.scenes.active()
-        };
-        let switch_name = switch_target
-            .and_then(|id| self.scenes.get(id))
-            .map(|scene| scene.name.clone())
-            .unwrap_or_else(|| self.tr("scenes_no_scenes").to_string());
-        let mut header = self.tr_fmt(
-            if studio {
-                "studio_preview_label"
-            } else {
-                "scenes_active_label"
-            },
-            std::slice::from_ref(&switch_name),
-        );
-        if studio {
-            let program_name = self
-                .studio_mode
-                .program()
-                .and_then(|id| self.scenes.get(id))
-                .map(|scene| scene.name.clone())
-                .unwrap_or_else(|| "—".to_string());
-            header.push_str(" · ");
-            header.push_str(
-                &self.tr_fmt("studio_program_label", std::slice::from_ref(&program_name)),
-            );
-        }
-        ui.label(egui::RichText::new(header).strong().color(colors.success));
-
-        // ── Broadcast bar ─────────────────────────────────────────────────
-        // Both session toggles stay reachable without scrolling, which is the
-        // point of a workspace during a running show.
-        let recording = self.any_recording_active();
-        let recording_label = if recording {
-            format!("⏹ {}", self.tr("stop_recording"))
-        } else {
-            format!(
-                "⏺ {} [{}]",
-                self.tr("start_recording"),
-                self.hotkeys.label_for("record")
-            )
-        };
-        let configured = self.stream_configured();
-        let mut toggle_recording = false;
-        let mut take = false;
-        ui.horizontal_wrapped(|ui| {
-            let response = ui.add(
-                egui::Button::new(egui::RichText::new(recording_label).strong())
-                    .min_size(egui::vec2(170.0, 42.0)),
-            );
-            theme::paint_interaction_stroke(ui, &response);
-            if response.clicked() {
-                toggle_recording = true;
-            }
-            self.draw_stream_start_stop_button(ui, configured);
-            if studio {
-                let response = theme::accent_button(ui, self.tr("studio_take"))
-                    .on_hover_text(self.tr("studio_take_hint"));
-                if response.clicked() {
-                    take = true;
-                }
-            }
-        });
-        if toggle_recording {
-            if recording {
-                self.stop_active_recording();
-            } else {
-                self.start_active_recording();
-            }
-        }
-        if take {
-            self.take_studio_preview();
-        }
-        if let Some(status) = &self.record_status {
-            ui.colored_label(colors.info, status);
-        }
-        if let Some(status) = &self.stream_status_message {
-            ui.colored_label(colors.info, status);
-        }
-        if let Some(error) = &self.last_error {
-            ui.colored_label(colors.error, error);
-        }
-
-        // ── Workspace ─────────────────────────────────────────────────────
-        // The Live workspace has to work in an 800x600 window without
-        // scrolling, so the remaining box is split instead of stacked: picture
-        // and scene dock side by side on top, the mixer as a strip below. Only
-        // the dock and the mixer scroll inside themselves, the page does not.
-        // The broadcast bar drawn above stays on screen.
-        ui.separator();
-        let spacing = ui.spacing().item_spacing.y;
-        let available = ui.available_size();
-        let workspace = egui::vec2(available.x.max(1.0), available.y.max(1.0));
-        if live_workspace_needs_scroll(available.y, spacing) {
-            // A small window or a stack of status/error lines leaves too little
-            // height for the layout, so the page's scrolling comes back instead
-            // of cutting the mixer off. The content keeps its minimum height, so
-            // the strips stay readable while the page scrolls.
-            let fallback = egui::vec2(
-                workspace.x,
-                live_workspace_min_height(spacing).max(workspace.y),
-            );
-            egui::ScrollArea::vertical()
-                .id_salt("live_workspace_fallback")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    self.draw_live_workspace(ui, colors, switch_target, fallback);
-                });
-        } else {
-            self.draw_live_workspace(ui, colors, switch_target, workspace);
-        }
-    }
-
-    /// Lay out the Live workspace (picture, scene dock, mixer) inside `size`.
-    ///
-    /// Split out of [`Self::draw_live_view`] so the small-window fallback can
-    /// draw the same layout at its minimum height inside a scroll area, instead
-    /// of growing a second code path for the same regions.
-    fn draw_live_workspace(
-        &mut self,
-        ui: &mut egui::Ui,
-        colors: &theme::StatusColors,
-        switch_target: Option<uuid::Uuid>,
-        size: egui::Vec2,
-    ) {
-        let spacing = ui.spacing().item_spacing.y;
-        let mixer_height = (size.y * 0.3).clamp(LIVE_MIXER_MIN_HEIGHT, 170.0);
-        let dock_width = (size.x * 0.32).clamp(170.0, 280.0);
-        let top_height = (size.y - mixer_height - spacing).max(80.0);
-        let picture_width = (size.x - dock_width - spacing).max(80.0);
-        // 56 px stay free for the preview's title and status line plus the
-        // composition toggle; the dock loses only its own header.
-        let picture_height = (top_height - 56.0).max(60.0);
-        let dock_height = (top_height - 30.0).max(60.0);
-
-        ui.horizontal(|ui| {
-            ui.allocate_ui_with_layout(
-                egui::vec2(picture_width, top_height),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    self.draw_recording_preview_sized(ui, picture_width, Some(picture_height));
-                    let composition_label = self.tr("scene_composition_toggle").to_owned();
-                    let composition_hint = self.tr("scene_composition_hint").to_owned();
-                    ui.checkbox(&mut self.compose_scene, composition_label)
-                        .on_hover_text(composition_hint);
-                },
-            );
-            // The same dock as the Scenes view, including multi-select, so
-            // switching and selection rules cannot drift between the places.
-            ui.allocate_ui_with_layout(
-                egui::vec2(dock_width, top_height),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    ui.separator();
-                    ui.label(egui::RichText::new(self.tr("nav_scenes")).strong());
-                    egui::ScrollArea::vertical()
-                        .id_salt("live_scene_dock")
-                        .max_height(dock_height)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            self.draw_scene_dock(ui, colors, switch_target);
-                        });
-                },
-            );
-        });
-        ui.allocate_ui_with_layout(
-            egui::vec2(size.x, mixer_height),
-            egui::Layout::top_down(egui::Align::Min),
-            |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt("live_mixer_scroll")
-                    .max_height((mixer_height - 4.0).max(40.0))
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        self.draw_inline_audio_mixer(ui);
-                    });
-            },
-        );
-    }
-
-    fn draw_scenes_view(&mut self, ui: &mut egui::Ui, colors: &theme::StatusColors) {
-        // Ctrl/Cmd+F focuses the dock's search box (issue #351); shared with the
-        // Live workspace, so the key works wherever the dock is drawn.
-        self.focus_scene_search_on_shortcut(ui);
-        if self.scene_transition.is_active() {
-            let progress = self.scene_transition.progress_at(Instant::now());
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(16));
-            if progress < 1.0 {
-                ui.add(egui::ProgressBar::new(progress).text(self.tr("transition_in_progress")));
-            } else {
-                self.scene_transition.clear();
-            }
-        }
-        let active = if self.studio_mode.enabled() {
-            self.studio_mode.preview()
-        } else {
-            self.scenes.active()
-        };
-        let active_name = active
-            .and_then(|id| self.scenes.get(id))
-            .map(|s| s.name.clone())
-            .unwrap_or_else(|| self.tr("scenes_no_scenes").to_string());
-        ui.label(
-            egui::RichText::new(self.tr_fmt(
-                if self.studio_mode.enabled() {
-                    "studio_preview_label"
-                } else {
-                    "scenes_active_label"
-                },
-                &[active_name],
-            ))
-            .strong()
-            .color(colors.success),
-        );
-
-        let mut studio_enabled = self.studio_mode.enabled();
-        if ui
-            .checkbox(&mut studio_enabled, self.tr("studio_mode"))
-            .changed()
-        {
-            self.studio_mode
-                .set_enabled(studio_enabled, self.scenes.active());
-            self.scene_status = Some(
-                self.tr(if studio_enabled {
-                    "studio_mode_enabled"
-                } else {
-                    "studio_mode_disabled"
-                })
-                .to_string(),
-            );
-        }
-        if self.studio_mode.enabled() {
-            let program_name = self
-                .studio_mode
-                .program()
-                .and_then(|id| self.scenes.get(id))
-                .map(|s| s.name.clone())
-                .unwrap_or_else(|| "—".to_string());
-            let preview_name = self
-                .studio_mode
-                .preview()
-                .and_then(|id| self.scenes.get(id))
-                .map(|s| s.name.clone())
-                .unwrap_or_else(|| "—".to_string());
-            ui.horizontal(|ui| {
-                ui.label(self.tr_fmt("studio_program_label", std::slice::from_ref(&program_name)));
-                ui.label(self.tr_fmt("studio_preview_label", std::slice::from_ref(&preview_name)));
-                let take = theme::accent_button(ui, self.tr("studio_take"))
-                    .on_hover_text(self.tr("studio_take_hint"));
-                if take.clicked() {
-                    self.take_studio_preview();
-                }
-            });
-        }
-
-        let name_hint = self.tr("scenes_name_placeholder");
-        let add_label = self.tr("scenes_add").to_owned();
-        ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut self.scene_name_input).hint_text(name_hint));
-            if theme::accent_button(ui, add_label).clicked() {
-                let name = self.scene_name_input.trim().to_string();
-                if !name.is_empty() {
-                    self.scenes.add(rivulet_core::Scene::new(name.clone()));
-                    self.scene_status = Some(self.tr_fmt("scenes_added", &[name]));
-                    self.scene_name_input.clear();
-                }
-            }
-            let switch_back_response = ui
-                .add_enabled(
-                    active.is_some() && !self.studio_mode.enabled(),
-                    egui::Button::new(self.tr("scenes_switch_back")),
-                )
-                .on_hover_text(self.tr("scenes_switch_back"));
-            theme::paint_interaction_stroke(ui, &switch_back_response);
-            let switched_back = switch_back_response.clicked();
-            if switched_back && self.switch_scene_back() {
-                self.scene_status = None;
-            }
-        });
-
-        ui.horizontal(|ui| {
-            ui.label(self.tr("transition"));
-            egui::ComboBox::from_id_salt("scene_transition_kind")
-                .selected_text(self.transition_kind.label())
-                .show_ui(ui, |ui| {
-                    for kind in rivulet_core::TransitionKind::ALL {
-                        if ui
-                            .selectable_label(self.transition_kind == kind, kind.label())
-                            .clicked()
-                        {
-                            self.transition_kind = kind;
-                        }
-                    }
-                });
-            if self.transition_kind == rivulet_core::TransitionKind::Fade {
-                let duration_label = self.tr("transition_duration").to_owned();
-                ui.add(
-                    egui::Slider::new(&mut self.transition_duration_ms, 50..=5000)
-                        .text(duration_label),
-                );
-            }
-        });
-
-        ui.horizontal(|ui| {
-            let undo_response = ui
-                .add_enabled(
-                    self.scenes.can_undo(),
-                    egui::Button::new(self.tr("scenes_undo")),
-                )
-                .on_hover_text(self.tr("scenes_undo_hint"));
-            theme::paint_interaction_stroke(ui, &undo_response);
-            if undo_response.clicked() {
-                self.scenes.undo();
-            }
-            let redo_response = ui
-                .add_enabled(
-                    self.scenes.can_redo(),
-                    egui::Button::new(self.tr("scenes_redo")),
-                )
-                .on_hover_text(self.tr("scenes_redo_hint"));
-            theme::paint_interaction_stroke(ui, &redo_response);
-            if redo_response.clicked() {
-                self.scenes.redo();
-            }
-        });
-
-        ui.separator();
-        ui.horizontal(|ui| {
-            ui.label(self.tr("scenes_collection"));
-            ui.text_edit_singleline(&mut self.scene_collection_input);
-            if theme::accent_button(ui, self.tr("scenes_collection")).clicked()
-                && !self.scene_collection_input.trim().is_empty()
-            {
-                self.scenes
-                    .set_collection(self.scene_collection_input.trim());
-            }
-            ui.label(self.tr("scenes_profile"));
-            ui.text_edit_singleline(&mut self.scene_profile_input);
-            if theme::accent_button(ui, self.tr("scenes_profile")).clicked()
-                && !self.scene_profile_input.trim().is_empty()
-            {
-                self.scenes.set_profile(self.scene_profile_input.trim());
-            }
-            if theme::accent_button(ui, self.tr("scenes_export")).clicked() {
-                self.export_scene_collection();
-            }
-            if theme::accent_button(ui, self.tr("scenes_import")).clicked() {
-                self.import_scene_collection();
-            }
-            let obs_import = theme::accent_button(ui, self.tr("scenes_import_obs"))
-                .on_hover_text(self.tr("scenes_import_obs_hint"));
-            if obs_import.clicked() {
-                self.import_obs_collection();
-            }
-        });
-        ui.label(format!(
-            "{} / {}",
-            self.scenes.collection(),
-            self.scenes.profile()
-        ));
-
-        if let Some(active_id) = self.scenes.active() {
-            let current = self
-                .hotkeys
-                .scene_hotkeys
-                .get(&active_id)
-                .copied()
-                .unwrap_or_else(|| HotkeyBinding::plain(self.scene_hotkey_key));
-            ui.horizontal(|ui| {
-                ui.label(self.tr("scenes_hotkey"));
-                egui::ComboBox::from_id_salt("scene_hotkey_key")
-                    .selected_text(key_name(current.key))
-                    .show_ui(ui, |ui| {
-                        for key in [
-                            egui::Key::F1,
-                            egui::Key::F2,
-                            egui::Key::F3,
-                            egui::Key::F4,
-                            egui::Key::F5,
-                            egui::Key::F6,
-                            egui::Key::F7,
-                            egui::Key::F8,
-                        ] {
-                            ui.selectable_value(&mut self.scene_hotkey_key, key, key_name(key));
-                        }
-                    });
-                if theme::accent_button(ui, self.tr("scenes_assign_hotkey")).clicked() {
-                    self.hotkeys
-                        .scene_hotkeys
-                        .insert(active_id, HotkeyBinding::plain(self.scene_hotkey_key));
-                    self.scene_status = Some(self.tr("scenes_hotkey_assigned").to_owned());
-                }
-            });
-        }
-        let auto_switch_label = self.tr("scenes_auto_switch").to_owned();
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut self.auto_switch_enabled, auto_switch_label);
-            ui.text_edit_singleline(&mut self.auto_switch_window_input);
-            if theme::accent_button(ui, self.tr("scenes_add_auto_switch")).clicked() {
-                if let Some(active_id) = self.scenes.active() {
-                    let title = self.auto_switch_window_input.trim().to_string();
-                    if !title.is_empty() {
-                        self.auto_switch_rules.push((title, active_id));
-                        self.auto_switch_window_input.clear();
-                    }
-                }
-            }
-        });
-
-        ui.horizontal(|ui| {
-            let snapshot_response = theme::accent_button(ui, self.tr("scenes_save_snapshot"))
-                .on_hover_text(self.tr("scenes_save_snapshot_hint"));
-            if snapshot_response.clicked() {
-                self.save_scene_snapshot();
-            }
-        });
-        let composition_label = self.tr("scene_composition_toggle").to_owned();
-        let composition_hint = self.tr("scene_composition_hint").to_owned();
-        ui.checkbox(&mut self.compose_scene, composition_label)
-            .on_hover_text(composition_hint);
-
-        self.draw_scene_dock(ui, colors, active);
-
-        if let Some(status) = &self.scene_status {
-            ui.colored_label(colors.info, status);
         }
     }
 
@@ -6700,88 +5240,6 @@ impl RivuletApp {
         });
     }
 
-    fn export_scene_collection(&mut self) {
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter("JSON", &["json"])
-            .set_file_name("rivulet-scenes.json")
-            .save_file()
-        else {
-            return;
-        };
-        match self
-            .scenes
-            .export_json()
-            .and_then(|json| std::fs::write(&path, json).map_err(serde_json::Error::io))
-        {
-            Ok(()) => {
-                self.scene_status =
-                    Some(self.tr_fmt("scenes_exported", &[path.display().to_string()]))
-            }
-            Err(error) => {
-                self.scene_status = Some(self.tr_fmt("scenes_export_failed", &[error.to_string()]))
-            }
-        }
-    }
-
-    fn import_scene_collection(&mut self) {
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter("JSON", &["json"])
-            .pick_file()
-        else {
-            return;
-        };
-        match std::fs::read_to_string(&path)
-            .map_err(|error| error.to_string())
-            .and_then(|json| {
-                rivulet_core::SceneManager::import_json(&json).map_err(|error| error.to_string())
-            }) {
-            Ok(manager) => {
-                self.scenes = manager;
-                // The selection names IDs of the previous collection, and a
-                // staged compound step would restore a collection that is no
-                // longer loaded.
-                self.scene_selection.clear();
-                self.scene_visible_ids.clear();
-                self.compound_undo.clear();
-                self.compound_redo.clear();
-                self.scene_status =
-                    Some(self.tr_fmt("scenes_imported", &[path.display().to_string()]));
-            }
-            Err(error) => self.scene_status = Some(self.tr_fmt("scenes_import_failed", &[error])),
-        }
-    }
-
-    /// Open the file dialog for an OBS Studio scene collection and stage the
-    /// import behind its report modal (#367).
-    fn import_obs_collection(&mut self) {
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter("JSON", &["json"])
-            .pick_file()
-        else {
-            return;
-        };
-        self.stage_obs_import(&path);
-    }
-
-    /// Read and map an OBS collection file without touching the live state.
-    ///
-    /// Split from `import_obs_collection` so tests can drive the staging path
-    /// without a file dialog. A broken file reports through `scene_status`
-    /// and stages nothing, mirroring the CLI's honesty rule.
-    fn stage_obs_import(&mut self, path: &std::path::Path) {
-        match rivulet_core::import_file(path) {
-            Ok(import) => {
-                self.pending_obs_import = Some(ObsImportPending {
-                    path: path.to_owned(),
-                    import,
-                });
-            }
-            Err(error) => {
-                self.scene_status = Some(self.tr_fmt("obs_import_failed", &[error.to_string()]));
-            }
-        }
-    }
-
     /// Replace the live scene collection and its sources with a staged import.
     ///
     /// The GUI persists both managers, so an OBS migration lands in the same
@@ -7151,65 +5609,6 @@ impl RivuletApp {
                 }
             })
             .collect()
-    }
-
-    /// Export the active scene (or Studio Mode Preview) as a deterministic PNG.
-    ///
-    /// The exported image represents the current scene layout. Native browser
-    /// pixels (if a frame is available) are composited into Browser layers;
-    /// the remaining source kinds fall back to their stable tile color until
-    /// their platform renderers are wired into the snapshot pipeline.
-    fn save_scene_snapshot(&mut self) {
-        let scene_id = if self.studio_mode.enabled() {
-            self.studio_mode.preview()
-        } else {
-            self.scenes.active()
-        };
-        let Some(scene_id) = scene_id else {
-            self.scene_status = Some(self.tr("scenes_snapshot_no_scene").to_owned());
-            return;
-        };
-        let Some(scene) = self.scenes.get(scene_id) else {
-            self.scene_status = Some(self.tr("scenes_snapshot_no_scene").to_owned());
-            return;
-        };
-        let scene_name = scene.name.clone();
-        let mut snapshot = rivulet_core::SceneSnapshot::from_scene(
-            scene,
-            &self.source_manager,
-            self.scenes.collection(),
-            self.scenes.profile(),
-        );
-        // Attach native browser pixels (if the browser source has produced a
-        // frame) so exported snapshots render real content for Browser layers.
-        snapshot.attach_frames(&|_source_id| {
-            self.browser_source.latest_frame().and_then(|frame| {
-                rivulet_core::SnapshotFrame::new(frame.width, frame.height, frame.rgba.clone())
-            })
-        });
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter("PNG image", &["png"])
-            .set_file_name(format!(
-                "rivulet-scene-{}.png",
-                sanitize_file_name(&scene_name)
-            ))
-            .save_file()
-        else {
-            return;
-        };
-        let image =
-            image::RgbaImage::from_raw(snapshot.width, snapshot.height, snapshot.render_rgba())
-                .expect("SceneSnapshot::render_rgba must match its dimensions");
-        match image.save_with_format(&path, image::ImageFormat::Png) {
-            Ok(()) => {
-                self.scene_status =
-                    Some(self.tr_fmt("scenes_snapshot_saved", &[path.display().to_string()]));
-            }
-            Err(error) => {
-                self.scene_status =
-                    Some(self.tr_fmt("scenes_snapshot_failed", &[error.to_string()]));
-            }
-        }
     }
 
     /// Edit the active scene's source bindings without mutating source defaults.
@@ -7789,10 +6188,6 @@ impl RivuletApp {
         }
     }
 
-    fn draw_recording_preview(&mut self, ui: &mut egui::Ui) {
-        self.draw_recording_preview_sized(ui, 480.0, None);
-    }
-
     /// The same thumbnail at a caller-chosen maximum width: the Record view
     /// keeps its 480 px panel while the Live workspace asks for the space it
     /// has. One texture and one refresh path, so a larger preview cannot spawn
@@ -7827,6 +6222,11 @@ impl RivuletApp {
                 }
             };
             let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+            // The Live workspace shows what is on air: the composed scene. The
+            // Record view keeps the raw capture thumbnail.
+            if max_height.is_some() && self.draw_program_scene(ui, rect) {
+                return;
+            }
             if let Some(preview) = &self.recording_preview.texture {
                 let alpha = theme::preview_fade_alpha(
                     ui.ctx(),
@@ -7863,10 +6263,246 @@ impl RivuletApp {
                 );
             } else if self.is_recording_active() {
                 ui.colored_label(colors.warning, self.tr("recording_preview_waiting"));
-            } else {
+            } else if self.view == AppView::Record {
+                // The source picker sits right below this preview, so here the
+                // hint is a plain instruction.
                 ui.colored_label(colors.hint, self.tr("recording_preview_select_source"));
+            } else {
+                // The Live workspace draws this same preview but owns no source
+                // picker, so the hint has to lead there instead of sitting in
+                // the picture area as dead text.
+                let hint = egui::RichText::new(self.tr("recording_preview_select_source"))
+                    .color(colors.hint);
+                let response = ui.link(hint).on_hover_text(self.tr("nav_record"));
+                if response.clicked() {
+                    self.view = AppView::Record;
+                }
             }
         });
+    }
+
+    /// Map a scene layer onto the program picture rect.
+    ///
+    /// The rectangle comes from the compositor's own placement rule
+    /// ([`rivulet_core::layer_bounds`]) instead of a local copy, so the outline
+    /// of a layer here is exactly the rectangle the encoder paints.
+    fn scene_layer_rect(transform: &rivulet_core::Transform, canvas: egui::Rect) -> egui::Rect {
+        let bounds = rivulet_core::layer_bounds(
+            transform,
+            rivulet_core::LIVE_CANVAS_WIDTH,
+            rivulet_core::LIVE_CANVAS_HEIGHT,
+        );
+        if bounds.is_empty() {
+            return egui::Rect::NOTHING;
+        }
+        let scale = egui::vec2(
+            canvas.width() / rivulet_core::LIVE_CANVAS_WIDTH as f32,
+            canvas.height() / rivulet_core::LIVE_CANVAS_HEIGHT as f32,
+        );
+        egui::Rect::from_min_max(
+            canvas.min + egui::vec2(bounds.x0 as f32 * scale.x, bounds.y0 as f32 * scale.y),
+            canvas.min + egui::vec2(bounds.x1 as f32 * scale.x, bounds.y1 as f32 * scale.y),
+        )
+    }
+
+    /// The normalized part of a source texture a layer shows.
+    ///
+    /// The compositor clamps the source frame to the layer crop and stretches
+    /// that region across the whole layer rect, so a crop changes the sampled
+    /// pixels and never the layer's place on the canvas.
+    fn layer_uv(region: rivulet_core::CropRegion, source: egui::Vec2) -> egui::Rect {
+        let width = source.x.max(1.0);
+        let height = source.y.max(1.0);
+        egui::Rect::from_min_max(
+            egui::pos2(region.left as f32 / width, region.top as f32 / height),
+            egui::pos2(
+                (region.left + region.width) as f32 / width,
+                (region.top + region.height) as f32 / height,
+            ),
+        )
+    }
+
+    /// The four corners of a layer quad, rotated about the center of its rect.
+    ///
+    /// The compositor rotates a layer about the center of the transform rect
+    /// and writes pixels only inside that (unrotated) rect, so the picture
+    /// clips a rotated layer to its own rectangle too.
+    fn program_layer_quad(rect: egui::Rect, rotation_degrees: f32) -> [egui::Pos2; 4] {
+        let corners = [
+            rect.left_top(),
+            rect.right_top(),
+            rect.right_bottom(),
+            rect.left_bottom(),
+        ];
+        if rotation_degrees == 0.0 {
+            return corners;
+        }
+        let center = rect.center();
+        let (sin, cos) = rotation_degrees.to_radians().sin_cos();
+        corners.map(|corner| {
+            let offset = corner - center;
+            egui::pos2(
+                center.x + offset.x * cos - offset.y * sin,
+                center.y + offset.x * sin + offset.y * cos,
+            )
+        })
+    }
+
+    /// Paint one layer's texture, cropped by `uv` and rotated like the composed
+    /// frame.
+    fn paint_layer_texture(
+        painter: &egui::Painter,
+        texture: &egui::TextureHandle,
+        rect: egui::Rect,
+        uv: egui::Rect,
+        rotation_degrees: f32,
+        opacity: f32,
+    ) {
+        let tint = egui::Color32::from_white_alpha((opacity * 255.0) as u8);
+        if rotation_degrees == 0.0 {
+            painter.image(texture.id(), rect, uv, tint);
+            return;
+        }
+        let quad = Self::program_layer_quad(rect, rotation_degrees);
+        let uvs = [
+            uv.left_top(),
+            uv.right_top(),
+            uv.right_bottom(),
+            uv.left_bottom(),
+        ];
+        let mut mesh = egui::Mesh::with_texture(texture.id());
+        let base = mesh.vertices.len() as u32;
+        for (pos, uv) in quad.into_iter().zip(uvs) {
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos,
+                uv,
+                color: tint,
+            });
+        }
+        mesh.indices
+            .extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+        // The clip is the layer's unrotated rect: the compositor writes only
+        // inside it, so the rotated quad is cut at the same edges.
+        painter.with_clip_rect(rect).add(egui::Shape::mesh(mesh));
+    }
+
+    /// Draw the Live workspace picture as the program: the active scene laid
+    /// out on the scene canvas.
+    ///
+    /// The Live tab is the workspace for what is on air, and the encoder gets
+    /// the composed scene (`compose_output_frame`). The picture is therefore
+    /// drawn from the same [`rivulet_core::SceneSnapshot`] the compositor builds,
+    /// with the same layer order and visibility, crops, rotation and tile
+    /// colours, so it cannot drift from the encoded frame: capture layers carry
+    /// the live capture pixels while a capture preview runs, every other layer
+    /// (and a capture layer without pixels, or one whose crop consumes the
+    /// frame) keeps the tile the compositor would paint. Browser layers keep
+    /// that tile until the preview owns a browser texture.
+    ///
+    /// Returns `false` when there is nothing to compose (composition off, no
+    /// active scene, or no picture layer), so the caller keeps the capture
+    /// preview instead of blanking the workspace.
+    fn draw_program_scene(&self, ui: &egui::Ui, rect: egui::Rect) -> bool {
+        if !self.compose_scene || !rect.is_positive() {
+            return false;
+        }
+        let scene_id = if self.studio_mode.enabled() {
+            self.studio_mode.preview()
+        } else {
+            self.scenes.active()
+        };
+        let Some(scene) = scene_id.and_then(|id| self.scenes.get(id)) else {
+            return false;
+        };
+        let snapshot = rivulet_core::SceneSnapshot::from_scene(
+            scene,
+            &self.source_manager,
+            self.scenes.collection(),
+            self.scenes.profile(),
+        );
+        // Audio layers belong to the scene but carry no picture; the encoder
+        // keeps the raw capture for an audio-only scene as well.
+        if !snapshot
+            .layers
+            .iter()
+            .any(|layer| !matches!(layer.kind, SourceKind::Audio))
+        {
+            return false;
+        }
+
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 0.0, egui::Color32::from_rgb(18, 22, 29));
+        let border = ui.visuals().widgets.noninteractive.bg_stroke.color;
+        for layer in &snapshot.layers {
+            if matches!(layer.kind, SourceKind::Audio) {
+                continue;
+            }
+            let layer_rect = Self::scene_layer_rect(&layer.transform, rect);
+            if !layer_rect.is_positive() {
+                continue;
+            }
+            let opacity = layer.transform.opacity.clamp(0.0, 1.0);
+            let capture = self
+                .recording_preview
+                .texture
+                .as_ref()
+                .filter(|_| rivulet_core::live_compositor::accepts_live_capture(&layer.kind))
+                .and_then(|texture| {
+                    let region = rivulet_core::crop_region(
+                        self.recording_preview.width,
+                        self.recording_preview.height,
+                        layer.crop,
+                    );
+                    // A crop that consumes the frame leaves no pixels, exactly
+                    // like the compositor, which then keeps the layer's tile.
+                    (region.width > 0 && region.height > 0).then(|| {
+                        let source = egui::vec2(
+                            self.recording_preview.width as f32,
+                            self.recording_preview.height as f32,
+                        );
+                        (texture, Self::layer_uv(region, source))
+                    })
+                });
+            match capture {
+                Some((texture, uv)) => Self::paint_layer_texture(
+                    &painter,
+                    texture,
+                    layer_rect,
+                    uv,
+                    layer.transform.rotation,
+                    opacity,
+                ),
+                None => {
+                    let [red, green, blue] = rivulet_core::layer_tile_color(&layer.kind);
+                    painter.rect_filled(
+                        layer_rect,
+                        2.0,
+                        egui::Color32::from_rgba_unmultiplied(
+                            red,
+                            green,
+                            blue,
+                            (opacity * 255.0) as u8,
+                        ),
+                    );
+                }
+            }
+            painter.rect_stroke(
+                layer_rect,
+                2.0,
+                egui::Stroke::new(1.0, border),
+                egui::StrokeKind::Inside,
+            );
+            if layer_rect.width() >= 56.0 && layer_rect.height() >= 18.0 {
+                painter.text(
+                    layer_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    &layer.name,
+                    egui::FontId::proportional(12.0),
+                    ui.visuals().strong_text_color(),
+                );
+            }
+        }
+        true
     }
 
     fn is_recording_active(&self) -> bool {
@@ -8046,290 +6682,6 @@ impl RivuletApp {
         self.source_preview_stop = Some(stop);
     }
 
-    /// Draw a source thumbnail above the recording controls.
-    fn draw_recording_preview_panel(&mut self, ui: &mut egui::Ui) {
-        self.draw_recording_preview(ui);
-        // Inline per-source mixer strip (issue #154 Phase 2): recording
-        // start/stop never requires a view switch. The routing matrix stays
-        // in the Mixer view; here the sources show volume/mute + badges.
-        self.draw_inline_audio_mixer(ui);
-    }
-
-    /// Live performance metrics line for the recording UI
-    /// (FPS, encoder load, output file size).
-    fn metrics_line(&mut self) -> String {
-        let m = self.engine.recording_stats();
-        let fps = format!("{:.1}", m.fps);
-        let load = format!("{:.0}%", m.encode_load_percent);
-        let size = format_bytes(m.file_size_bytes);
-        self.tr_fmt("recording_metrics", &[fps, load, size])
-    }
-
-    /// Draw transport health and delay telemetry without relying on color
-    /// alone. Queue counters are cumulative for the active stream and are
-    /// Draw the restream targets section: a collapsible list of additional
-    /// platforms to stream to simultaneously, with add/remove controls.
-    fn draw_restream_section(&mut self, ui: &mut egui::Ui) {
-        egui::CollapsingHeader::new(self.tr("restream_section"))
-            .id_salt("restream_targets")
-            .default_open(false)
-            .show(ui, |ui| {
-                ui.label(self.tr("restream_hint"));
-
-                let target_count = self.restream_targets.len();
-                // Show existing targets using index-based access to avoid
-                // borrow conflicts between iter_mut() and self.tr().
-                if target_count == 0 {
-                    ui.label(self.tr("restream_no_targets"));
-                } else {
-                    let mut remove_idx: Option<usize> = None;
-                    for idx in 0..target_count {
-                        let platform = self.restream_targets[idx].platform;
-                        ui.group(|ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.checkbox(&mut self.restream_targets[idx].enabled, "");
-                                ui.label(self.tr("restream_target_name"));
-                                ui.add(
-                                    egui::TextEdit::singleline(
-                                        &mut self.restream_targets[idx].name,
-                                    )
-                                    .desired_width(100.0),
-                                );
-                            });
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(self.tr("restream_target_platform"));
-                                egui::ComboBox::from_id_salt(format!("restream_platform_{idx}"))
-                                    .selected_text(platform.label())
-                                    .show_ui(ui, |ui| {
-                                        for p in [
-                                            StreamPlatform::Twitch,
-                                            StreamPlatform::YouTube,
-                                            StreamPlatform::Kick,
-                                            StreamPlatform::Custom,
-                                        ] {
-                                            if ui
-                                                .selectable_label(platform == p, p.label())
-                                                .clicked()
-                                            {
-                                                self.restream_targets[idx].platform = p;
-                                                if let Some(url) = p.default_ingest_url() {
-                                                    self.restream_targets[idx].ingest_url =
-                                                        url.to_owned();
-                                                }
-                                            }
-                                        }
-                                    });
-                            });
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(self.tr("restream_target_url"));
-                                ui.add_enabled(
-                                    platform.requires_manual_ingest_url(),
-                                    egui::TextEdit::singleline(
-                                        &mut self.restream_targets[idx].ingest_url,
-                                    )
-                                    .desired_width(200.0),
-                                );
-                            });
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(self.tr("restream_target_key"));
-                                ui.add(
-                                    egui::TextEdit::singleline(
-                                        &mut self.restream_targets[idx].stream_key,
-                                    )
-                                    .password(true),
-                                );
-                                if ui.button(self.tr("restream_remove_target")).clicked() {
-                                    remove_idx = Some(idx);
-                                }
-                            });
-                        });
-                    }
-                    if let Some(idx) = remove_idx {
-                        let removed = self.restream_targets.remove(idx);
-                        self.restream_status =
-                            Some(self.tr_fmt("restream_target_removed", &[removed.name]));
-                    }
-                }
-
-                // Add target button
-                if target_count < rivulet_core::MultistreamSettings::MAX_TARGETS {
-                    if ui.button(self.tr("restream_add_target")).clicked() {
-                        let n = target_count + 1;
-                        self.restream_targets.push(RestreamTargetConfig {
-                            name: format!("Target {n}"),
-                            ..Default::default()
-                        });
-                        self.restream_status =
-                            Some(self.tr_fmt("restream_target_added", &[format!("Target {n}")]));
-                    }
-                } else {
-                    ui.label(self.tr_fmt(
-                        "restream_max_targets",
-                        &[rivulet_core::MultistreamSettings::MAX_TARGETS.to_string()],
-                    ));
-                }
-
-                if let Some(status) = &self.restream_status {
-                    ui.label(status.as_str());
-                }
-            });
-    }
-
-    /// Draw the auto-clip section: toggle, threshold, command name, and
-    /// status display for chat-driven replay saves.
-    fn draw_auto_clip_section(&mut self, ui: &mut egui::Ui) {
-        // Pre-compute translated strings to avoid borrow conflicts with
-        // mutable access to auto_clip_config.
-        let section_title = self.tr("autoclip_section").to_owned();
-        let hint = self.tr("autoclip_hint").to_owned();
-        let label_enabled = self.tr("autoclip_enabled").to_owned();
-        let label_threshold = self.tr("autoclip_spike_threshold").to_owned();
-        let label_window = self.tr("autoclip_spike_window").to_owned();
-        let label_cooldown = self.tr("autoclip_cooldown").to_owned();
-        let label_command = self.tr("autoclip_command").to_owned();
-        let status = self.auto_clip_status.clone();
-
-        egui::CollapsingHeader::new(&section_title)
-            .id_salt("auto_clip")
-            .default_open(false)
-            .show(ui, |ui| {
-                ui.label(&hint);
-                ui.horizontal_wrapped(|ui| {
-                    ui.checkbox(&mut self.auto_clip_config.enabled, &label_enabled);
-                });
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(&label_threshold);
-                    ui.add(
-                        egui::DragValue::new(&mut self.auto_clip_config.spike_threshold)
-                            .range(1..=100),
-                    );
-                    ui.label(&label_window);
-                    let mut window_secs = self.auto_clip_config.window.as_secs();
-                    ui.add(
-                        egui::DragValue::new(&mut window_secs)
-                            .range(1..=300)
-                            .suffix("s"),
-                    );
-                    self.auto_clip_config.window = std::time::Duration::from_secs(window_secs);
-                });
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(&label_cooldown);
-                    let mut cooldown_secs = self.auto_clip_config.cooldown.as_secs();
-                    ui.add(
-                        egui::DragValue::new(&mut cooldown_secs)
-                            .range(1..=300)
-                            .suffix("s"),
-                    );
-                    self.auto_clip_config.cooldown = std::time::Duration::from_secs(cooldown_secs);
-                });
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(&label_command);
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.auto_clip_config.clip_command)
-                            .desired_width(80.0),
-                    );
-                });
-                // Sync detector config when user changes settings
-                self.auto_clip_detector
-                    .set_config(self.auto_clip_config.clone());
-                if let Some(s) = &status {
-                    ui.label(s.as_str());
-                }
-            });
-    }
-
-    /// intentionally shown next to their labels for screen-reader-friendly
-    /// diagnostics.
-    fn draw_stream_health_panel(&mut self, ui: &mut egui::Ui, colors: theme::StatusColors) {
-        let stats: StreamStats = self.engine.stream_stats();
-        if matches!(stats.status, StreamHealthStatus::Offline) {
-            return;
-        }
-        let status = match stats.status {
-            StreamHealthStatus::Connecting => self.tr("stream_status_connecting"),
-            StreamHealthStatus::Good => self.tr("stream_status_good"),
-            StreamHealthStatus::Warning => self.tr("stream_status_warning"),
-            StreamHealthStatus::Poor => self.tr("stream_status_poor"),
-            StreamHealthStatus::Offline => self.tr("stream_status_offline"),
-        };
-        let status_color = match stats.status {
-            StreamHealthStatus::Good => colors.success,
-            StreamHealthStatus::Warning => colors.warning,
-            StreamHealthStatus::Poor => colors.error,
-            _ => colors.hint,
-        };
-        ui.group(|ui| {
-            ui.label(egui::RichText::new(self.tr("stream_health")).strong());
-            ui.horizontal(|ui| {
-                ui.label(self.tr("stream_status"));
-                ui.colored_label(status_color, status);
-                ui.label(format!(
-                    "{} ({:.0} kbps, {:.1} FPS)",
-                    self.tr("stream_rate"),
-                    stats.kbps,
-                    stats.fps
-                ));
-            });
-            let queue = stats
-                .queue_fill_ratio
-                .map(|value| format!("{:.0}%", value * 100.0))
-                .unwrap_or_else(|| self.tr("not_available").to_string());
-            ui.label(format!("{}: {}", self.tr("stream_queue_fill"), queue));
-            ui.label(format!(
-                "{}: {}",
-                self.tr("stream_queue_underflows"),
-                stats.queue_underflows
-            ));
-            ui.label(format!(
-                "{}: {}",
-                self.tr("stream_queue_overflows"),
-                stats.queue_overflows
-            ));
-            if let Some(latency) = stats.sink_latency_ms {
-                ui.label(format!(
-                    "{}: {:.0} ms",
-                    self.tr("stream_sink_latency"),
-                    latency
-                ));
-            }
-        });
-
-        let targets = self.engine.stream_target_telemetry();
-        if targets.is_empty() {
-            return;
-        }
-        ui.separator();
-        ui.label(egui::RichText::new(self.tr("stream_targets")).strong());
-        for (name, state, fill, underflows, overflows) in targets {
-            let state_label = match state {
-                rivulet_core::StreamTargetState::Offline => self.tr("stream_status_offline"),
-                rivulet_core::StreamTargetState::Connecting => self.tr("stream_status_connecting"),
-                rivulet_core::StreamTargetState::Live => self.tr("stream_status_good"),
-                rivulet_core::StreamTargetState::Degraded => self.tr("stream_status_warning"),
-                rivulet_core::StreamTargetState::Failed => self.tr("stream_status_poor"),
-            };
-            ui.group(|ui| {
-                ui.label(egui::RichText::new(name).strong());
-                ui.label(format!("{}: {}", self.tr("stream_status"), state_label));
-                ui.label(format!(
-                    "{}: {:.0}%",
-                    self.tr("stream_queue_fill"),
-                    fill * 100.0
-                ));
-                ui.label(format!(
-                    "{}: {}",
-                    self.tr("stream_queue_underflows"),
-                    underflows
-                ));
-                ui.label(format!(
-                    "{}: {}",
-                    self.tr("stream_queue_overflows"),
-                    overflows
-                ));
-            });
-        }
-    }
-
     /// Apply the configured replay buffer setting to the engine. Called
     /// before every recording start so the capture branches are part of the
     /// pipeline, and whenever the user changes the setting (even mid-
@@ -8487,411 +6839,6 @@ impl RivuletApp {
         format!("{} | FPS {:.1}", Self::format_duration(elapsed), m.fps)
     }
 
-    /// Snapshot of the current auto-update state.
-    fn update_ui_snapshot(&self) -> UpdateUi {
-        self.update_ui
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    }
-
-    /// Check for a newer release in the background.
-    fn spawn_update_check(&self, ctx: egui::Context) {
-        let shared = std::sync::Arc::clone(&self.update_ui);
-        *shared.lock().unwrap_or_else(|e| e.into_inner()) = UpdateUi::Checking;
-        std::thread::spawn(move || {
-            let result = rivulet_updater::check_for_update(env!("CARGO_PKG_VERSION"));
-            let state = match result {
-                Ok(None) => UpdateUi::UpToDate,
-                Ok(Some(info)) => UpdateUi::Available(info),
-                Err(e) => UpdateUi::Error(e.to_string()),
-            };
-            *shared.lock().unwrap_or_else(|e| e.into_inner()) = state;
-            ctx.request_repaint();
-        });
-    }
-
-    /// Download the update asset in the background and verify its SHA-256
-    /// digest against the release's `SHA256SUMS` manifest before the file is
-    /// ever offered for installation. A failed verification surfaces as an
-    /// error and the installer is never started.
-    fn spawn_update_download(
-        &mut self,
-        ctx: egui::Context,
-        asset: rivulet_updater::Asset,
-        tag: String,
-        version: String,
-    ) {
-        let shared = std::sync::Arc::clone(&self.update_ui);
-        *shared.lock().unwrap_or_else(|e| e.into_inner()) = UpdateUi::Downloading {
-            name: asset.name.clone(),
-            version: version.clone(),
-        };
-        self.download_progress.store(0, Ordering::Relaxed);
-        self.download_total = asset.size;
-        let progress = Arc::clone(&self.download_progress);
-        std::thread::spawn(move || {
-            let dest = std::env::temp_dir().join(&asset.name);
-            let result = rivulet_updater::download_asset_with_progress(&asset, &dest, progress)
-                .and_then(|()| rivulet_updater::verify_downloaded_asset(&dest, &tag, &asset.name));
-            let state = match result {
-                Ok(()) => UpdateUi::Downloaded {
-                    path: dest,
-                    version,
-                },
-                Err(e) => UpdateUi::Error(e.to_string()),
-            };
-            *shared.lock().unwrap_or_else(|e| e.into_inner()) = state;
-            ctx.request_repaint();
-        });
-    }
-
-    /// Launch the platform installer and (on Windows/Linux) quit the app so
-    /// the running files can be replaced.
-    fn spawn_update_install(&self, ctx: egui::Context, path: std::path::PathBuf, version: String) {
-        let shared = std::sync::Arc::clone(&self.update_ui);
-        *shared.lock().unwrap_or_else(|e| e.into_inner()) = UpdateUi::Installing(version.clone());
-        // Pass our own process id to the watchdog so it waits for this process
-        // (and its launcher) to fully terminate before running msiexec. The
-        // executing files are locked by Windows while the process lives, so
-        // starting the installer earlier would leave the old files in place.
-        let our_pid = std::process::id();
-        std::thread::spawn(move || {
-            let result = rivulet_updater::install_asset_with_watch(&path, None, &[our_pid]);
-            let quit_after = result.as_ref().map(|quit| *quit).unwrap_or(false);
-            let state = match result {
-                Ok(_) => {
-                    // Clean up the downloaded installer if the application is not quitting
-                    // (e.g. macOS where DMG is opened). On Windows/Linux where the app quits,
-                    // msiexec owns the file during launch so cleanup is deferred.
-                    if !quit_after {
-                        if let Err(e) = std::fs::remove_file(&path) {
-                            tracing::warn!(path = %path.display(), error = %e, "Failed to remove downloaded installer");
-                        }
-                    }
-                    UpdateUi::Installed(version)
-                }
-                Err(e) => UpdateUi::Error(e.to_string()),
-            };
-            *shared.lock().unwrap_or_else(|e| e.into_inner()) = state;
-            ctx.request_repaint();
-
-            let _ = quit_after;
-        });
-    }
-
-    /// Render the auto-update section below the recording controls.
-    fn draw_update_status(&mut self, ui: &mut egui::Ui) {
-        let colors = theme::StatusColors::for_ui(ui);
-        match self.update_ui_snapshot() {
-            UpdateUi::Checking => {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(self.tr("update_checking"));
-                });
-            }
-            UpdateUi::UpToDate => {
-                ui.colored_label(colors.success, self.tr("update_up_to_date"));
-            }
-            UpdateUi::Available(info) => {
-                ui.colored_label(
-                    colors.warning,
-                    self.tr_fmt("update_available", &[info.version]),
-                );
-                if let Some(asset) = &info.asset {
-                    ui.label(self.tr_fmt("update_asset_size", &[format_bytes(asset.size)]));
-                }
-                ui.horizontal(|ui| {
-                    if theme::accent_button(ui, self.tr("update_download_install")).clicked() {
-                        self.update_download_clicked = true;
-                    }
-                    ui.hyperlink_to(self.tr("update_release_notes"), &info.html_url);
-                });
-            }
-            UpdateUi::Downloading { name, version } => {
-                ui.label(self.tr_fmt("update_downloading", &[name]));
-                ui.label(self.tr_fmt("updates_new_version", &[version]));
-                let downloaded = self.download_progress.load(Ordering::Relaxed);
-                let fraction = if self.download_total > 0 {
-                    (downloaded as f32 / self.download_total as f32).min(1.0)
-                } else {
-                    0.0
-                };
-                let downloaded_mb = downloaded as f64 / (1024.0 * 1024.0);
-                let total_mb = self.download_total as f64 / (1024.0 * 1024.0);
-                ui.add(
-                    egui::ProgressBar::new(fraction)
-                        .text(format!("{downloaded_mb:.1} / {total_mb:.1} MB")),
-                );
-                ui.ctx().request_repaint();
-            }
-            UpdateUi::Downloaded { version, .. } => {
-                ui.colored_label(colors.success, self.tr("update_downloaded").to_string());
-                ui.label(self.tr_fmt("updates_new_version", &[version]));
-                if theme::accent_button(ui, self.tr("update_install")).clicked() {
-                    self.update_install_clicked = true;
-                }
-            }
-            UpdateUi::Installing(version) => {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(self.tr("update_installing"));
-                });
-                ui.label(self.tr_fmt("updates_new_version", &[version]));
-            }
-            UpdateUi::Installed(version) => {
-                ui.colored_label(
-                    colors.success,
-                    self.tr("update_installed_restart").to_string(),
-                );
-                ui.label(self.tr_fmt("updates_new_version", &[version]));
-                // Closing is handled on the UI thread; egui Context is not
-                // thread-safe and must never be used by the installer worker.
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-            }
-            UpdateUi::Error(err) => {
-                ui.colored_label(colors.error, self.tr_fmt("update_error", &[err]));
-            }
-            UpdateUi::Idle => {}
-        }
-    }
-
-    /// Render one remappable hotkey row: a key ComboBox + three modifier
-    /// toggles. Any change is written straight back into `self.hotkeys` and
-    /// flagged for global re-registration.
-    fn draw_hotkey_rebind_row(&mut self, ui: &mut egui::Ui, action: &str) {
-        let keys = [
-            egui::Key::F1,
-            egui::Key::F2,
-            egui::Key::F3,
-            egui::Key::F4,
-            egui::Key::F5,
-            egui::Key::F6,
-            egui::Key::F7,
-            egui::Key::F8,
-            egui::Key::F9,
-            egui::Key::F10,
-            egui::Key::F11,
-            egui::Key::F12,
-            egui::Key::Num0,
-            egui::Key::Num1,
-            egui::Key::Space,
-        ];
-        let mut binding = self.hotkeys.binding_for_action(action).unwrap_or_default();
-        let mut changed = false;
-        ui.horizontal(|ui| {
-            ui.label(self.tr(&format!("hotkey_{action}")));
-            egui::ComboBox::from_id_salt(format!("hotkey_key_{action}"))
-                .selected_text(key_name(binding.key))
-                .show_ui(ui, |ui| {
-                    for key in keys {
-                        if ui
-                            .selectable_label(binding.key == key, key_name(key))
-                            .clicked()
-                        {
-                            binding.key = key;
-                            changed = true;
-                        }
-                    }
-                });
-            if ui.selectable_label(binding.ctrl, "Ctrl").clicked() {
-                binding.ctrl = !binding.ctrl;
-                changed = true;
-            }
-            if ui.selectable_label(binding.alt, "Alt").clicked() {
-                binding.alt = !binding.alt;
-                changed = true;
-            }
-            if ui.selectable_label(binding.shift, "Shift").clicked() {
-                binding.shift = !binding.shift;
-                changed = true;
-            }
-            ui.label(egui::RichText::new(binding.label()).weak());
-        });
-        if changed {
-            self.hotkeys.set_binding_for_action(action, binding);
-            self.global_hotkeys_dirty = true;
-        }
-    }
-
-    fn draw_stream_setup_wizard(&mut self, ui: &mut egui::Ui) {
-        if !self.setup_wizard_open {
-            return;
-        }
-        ui.group(|ui| {
-            ui.label(egui::RichText::new(self.tr("stream_setup_assistant_title")).strong());
-            ui.label(self.tr_fmt(
-                "stream_setup_step",
-                &[format!("{}", self.setup_wizard_step + 1)],
-            ));
-            match self.setup_wizard_step {
-                0 => {
-                    ui.label(self.tr("stream_setup_choose_platform"));
-                    for platform in [
-                        StreamPlatform::Twitch,
-                        StreamPlatform::YouTube,
-                        StreamPlatform::Kick,
-                        StreamPlatform::Custom,
-                    ] {
-                        if ui
-                            .selectable_label(self.stream_platform == platform, platform.label())
-                            .clicked()
-                        {
-                            self.stream_platform = platform;
-                            if let Some(url) = platform.default_ingest_url() {
-                                self.stream_ingest_url = url.to_owned();
-                            }
-                        }
-                    }
-                }
-                1 => {
-                    ui.label(self.tr("stream_setup_credentials"));
-                    ui.add(egui::TextEdit::singleline(&mut self.stream_key).password(true));
-                    ui.label(self.tr("stream_setup_key_never_logged"));
-                }
-                2 => {
-                    ui.label(self.tr("stream_setup_test_stream"));
-                    if ui.button(self.tr("stream_setup_run_test")).clicked() {
-                        self.setup_test_requested = true;
-                        self.private_test_stream.start();
-                        self.stream_status_message =
-                            Some(self.tr("stream_setup_test_prepared").to_owned());
-                    }
-                    if self.setup_test_requested {
-                        ui.label(self.tr("stream_setup_test_private_only"));
-                        ui.label(format!(
-                            "Test status: {:?}",
-                            self.private_test_stream.state()
-                        ));
-                        if ui.button(self.tr("stream_stop")).clicked() {
-                            self.private_test_stream.stop();
-                        }
-                    }
-                }
-                _ => {
-                    ui.label(self.tr("stream_setup_summary"));
-                    ui.label(format!(
-                        "{} · {}",
-                        self.stream_platform.label(),
-                        self.stream_ingest_url
-                    ));
-                }
-            }
-            ui.horizontal(|ui| {
-                if self.setup_wizard_step > 0 && ui.button(self.tr("back")).clicked() {
-                    self.setup_wizard_step -= 1;
-                }
-                if self.setup_wizard_step < 3 && ui.button(self.tr("next")).clicked() {
-                    self.setup_wizard_step += 1;
-                }
-                if self.setup_wizard_step == 3 && ui.button(self.tr("done")).clicked() {
-                    self.setup_wizard_open = false;
-                }
-                if ui.button(self.tr("cancel")).clicked() {
-                    self.setup_wizard_open = false;
-                }
-            });
-        });
-    }
-
-    /// Draw the header of a Settings group and report whether its body should
-    /// be drawn this frame. The folding state lives in the persisted
-    /// [`SettingsGroupState`], so it survives view switches and restarts;
-    /// egui's own collapsing state only mirrors it. While the Settings filter is
-    /// active (`force_open`) every visible group stays open, and clicks do not
-    /// overwrite the folded state the user chose.
-    fn settings_group_open(
-        &mut self,
-        ui: &mut egui::Ui,
-        group: SettingsGroup,
-        force_open: bool,
-    ) -> bool {
-        let mut open = force_open || self.settings_groups.is_open(group);
-        let title = self.tr(group.label_key()).to_string();
-        let response = egui::CollapsingHeader::new(egui::RichText::new(title).strong())
-            .id_salt(group.label_key())
-            .open(Some(open))
-            .show(ui, |_ui| {});
-        if !force_open {
-            if response.header_response.clicked() {
-                open = !open;
-            }
-            self.settings_groups.set_open(group, open);
-        }
-        open
-    }
-
-    /// Draw the filter field above the Settings groups, report how many groups
-    /// it keeps visible, and return the normalized query (`None` while the field
-    /// is blank).
-    fn draw_settings_filter(&mut self, ui: &mut egui::Ui) -> Option<String> {
-        let hint = self.tr("settings_search_hint");
-        let clear = self.tr("settings_search_clear");
-        ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.settings_filter)
-                    .hint_text(hint)
-                    .desired_width(220.0),
-            );
-            if !self.settings_filter.is_empty() && ui.button(clear).clicked() {
-                self.settings_filter.clear();
-            }
-        });
-
-        let query = settings_filter_query(&self.settings_filter)?;
-        let groups = SETTINGS_GROUPS
-            .iter()
-            .filter(|group| settings_group_hits(&query, **group))
-            .count();
-        if groups == 0 {
-            let shown = self.settings_filter.trim().to_owned();
-            ui.label(self.tr_fmt("settings_search_no_results", &[shown]));
-        } else {
-            ui.small(self.tr_fmt("settings_search_matches", &[groups.to_string()]));
-        }
-        Some(query)
-    }
-
-    /// Draw a Settings section header. While the filter is active and this
-    /// section's title matches it, the header is framed in the accent color so
-    /// the hit stands out inside a group that stayed visible.
-    fn settings_section_header(&self, ui: &mut egui::Ui, key: &str, label: &str) {
-        ui.separator();
-        let matched = settings_filter_query(&self.settings_filter)
-            .is_some_and(|query| settings_section_hits(&query, key));
-        let text = egui::RichText::new(label).strong();
-        if matched {
-            let accent = theme::ThemePalette::for_ui(ui).accent;
-            egui::Frame::default()
-                .fill(accent.gamma_multiply(0.15))
-                .stroke(egui::Stroke::new(1.0, accent))
-                .inner_margin(egui::Margin::symmetric(6, 2))
-                .corner_radius(egui::CornerRadius::same(4))
-                .show(ui, |ui| {
-                    ui.label(text);
-                });
-        } else {
-            ui.label(text);
-        }
-    }
-
-    fn draw_help_view(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(8.0);
-        ui.label(egui::RichText::new(self.tr("nav_help")).strong());
-        ui.separator();
-        ui.label(self.tr("help_intro"));
-        for (label, path) in help_documents() {
-            ui.horizontal(|ui| {
-                let link = egui::RichText::new(label).underline();
-                if ui.link(link).clicked() {
-                    open_help_document(path);
-                }
-                ui.hyperlink_to(path, help_document_url(path));
-            });
-        }
-        ui.small(self.tr("help_open_from_repository"));
-    }
-
     /// Render the implemented M3 streaming view.
     /// The current activity, newest-priority first: a fresh error wins over
     /// everything, then recording+streaming, paused, recording, streaming,
@@ -8950,73 +6897,6 @@ impl RivuletApp {
         None
     }
 
-    /// Reconcile the Discord adapter with the opt-out setting and push a status
-    /// update only on activity transitions. The adapter is non-blocking: this
-    /// never performs IPC on the UI thread.
-    fn sync_discord_presence(&mut self) {
-        if !self.discord_presence_enabled {
-            if let Some(mut presence) = self.discord_presence.take() {
-                presence.disconnect();
-            }
-            self.discord_presence_active_client_id = None;
-            self.discord_presence_last = None;
-            return;
-        }
-
-        // Rebuild the adapter exactly once when the user applied a new client
-        // id or clicked "Reconnect": both force a fresh worker + handshake.
-        if self.discord_client_id_dirty || self.discord_reconnect_requested {
-            self.discord_client_id_dirty = false;
-            self.discord_reconnect_requested = false;
-            self.discord_presence_active_client_id = None;
-        }
-
-        let client_id = self.discord_presence_client_id.trim().to_owned();
-        let large_image = self.discord_presence_large_image.trim().to_owned();
-        // Fallback chain (see rivulet_core::discord::effective_client_id):
-        // configured id → official default → adapter off. The official
-        // default is the retirement path for a deprecated application id: a
-        // release bumps DEFAULT_CLIENT_ID and ships the change through the
-        // updater (the release payload is the updater manifest).
-        let client_id =
-            rivulet_core::discord::effective_client_id(Some(&client_id)).unwrap_or_default();
-        let large_image = rivulet_core::discord::effective_large_image_key(Some(&large_image))
-            .unwrap_or_default();
-        let needs_create = self.discord_presence.is_none()
-            || self.discord_presence_active_client_id.as_deref() != Some(client_id.as_str());
-        if needs_create {
-            if let Some(mut presence) = self.discord_presence.take() {
-                presence.disconnect();
-            }
-            self.discord_presence_active_client_id = None;
-            if client_id.is_empty() {
-                // No real application id yet: keep the adapter off and skip the
-                // status cache so it activates cleanly once configured.
-                self.discord_presence_last = None;
-                return;
-            }
-            let cfg = DiscordPresenceConfig {
-                enabled: true,
-                client_id: client_id.clone(),
-                large_image_key: (!large_image.is_empty()).then(|| large_image.clone()),
-                large_image_text: Some("Rivulet".to_owned()),
-                ..Default::default()
-            };
-            self.discord_presence = Some(DiscordPresence::new(&cfg));
-            self.discord_presence_active_client_id = Some(client_id);
-        }
-
-        // Push only on activity transitions, never every frame.
-        let status = self.current_presence_status();
-        if self.discord_presence_last.as_ref() == Some(&status) {
-            return;
-        }
-        self.discord_presence_last = Some(status.clone());
-        if let Some(presence) = &self.discord_presence {
-            presence.set_activity(&status);
-        }
-    }
-
     /// Process pending chat-dock actions and drain the worker's message
     /// channel into the bounded list. Non-blocking: called once per frame.
     /// The worker is rebuilt for the currently selected platform (Twitch
@@ -9043,20 +6923,6 @@ impl RivuletApp {
             rivulet_core::ChatConnState::Off => {}
         }
         self.chat_state = state;
-    }
-
-    /// Ask for a crash report on the next frame.
-    ///
-    /// Both entry points — the Settings button and the *Crash reports* menu —
-    /// go through this, so neither can forget to reset the previous run's
-    /// output: a press that produced nothing must not keep showing the last
-    /// report as if it were new.
-    fn request_crash_report(&mut self) {
-        self.crash_report_pending = true;
-        self.crash_report_status = None;
-        self.crash_report_text = None;
-        self.crash_report_url = None;
-        self.crash_report_open_browser = true;
     }
 
     /// Build a redacted crash report from today's log and return the URL of
@@ -9528,35 +7394,6 @@ impl RivuletApp {
         any_ok
     }
 
-    /// Consume the pending chat input on Send/Enter: clear the text field
-    /// and arm either a threaded reply (`ChatAction::SendReply`, when a
-    /// reply target is armed) or a plain send (`ChatAction::Send`). Returns
-    /// `false` when the input was empty — in that case nothing is armed and
-    /// an armed reply target is kept (the streamer may still type). The
-    /// action is executed exactly once per frame by `reconcile_chat`.
-    fn submit_chat_input(&mut self) -> bool {
-        let text = std::mem::take(&mut self.chat_input);
-        let text = text.trim();
-        if text.is_empty() {
-            return false;
-        }
-        match self.chat_reply_target.take() {
-            Some((_, platform, parent)) => {
-                self.chat_action_pending =
-                    Some(ChatAction::SendReply(text.to_owned(), parent, platform));
-            }
-            None => self.chat_action_pending = Some(ChatAction::Send(text.to_owned())),
-        }
-        true
-    }
-
-    /// Cancel the armed threaded reply (banner ✕ button): clears the target
-    /// so the next Send is a plain chat message again. Never enqueues
-    /// anything and never touches the input text.
-    fn cancel_chat_reply(&mut self) {
-        self.chat_reply_target = None;
-    }
-
     /// Send a threaded reply through the running worker. Only Twitch
     /// supports replies (`@reply-parent-msg-id`); the worker enqueues the
     /// reply non-blocking and that platform's rate limiter applies. The
@@ -9579,83 +7416,9 @@ impl RivuletApp {
         multi.send_reply(&text, &parent_id, platform)
     }
 
-    /// Live rate-limit detail `(remaining, capacity, window_secs, platform
-    /// label)` of the running worker's shared limiter, for the budget line
-    /// and its tooltip (“20 messages per 30 s on Twitch”). `None` while no
-    /// worker is running. `remaining` is fractional (tokens refill
-    /// continuously over the window); the UI floors it.
-    fn chat_rate_limit_detail(&self) -> Option<(f64, u32, u64, &'static str)> {
-        let multi = self.chat_worker_multi.as_ref()?;
-        // The combined dock shows the tightest budget across accounts so a
-        // near-empty bucket on one platform still warns before sends drop.
-        let mut best: Option<(f64, u32, u64, &'static str)> = None;
-        let mut seen: Vec<rivulet_core::ChatPlatform> = Vec::new();
-        for (platform, _state) in multi.connection_states() {
-            if seen.contains(&platform) {
-                continue;
-            }
-            seen.push(platform);
-            let Some((remaining, capacity, window)) = multi.rate_limit_detail(platform) else {
-                continue;
-            };
-            let better = match best {
-                None => true,
-                Some((r, _, _, _)) => remaining < r,
-            };
-            if better {
-                best = Some((remaining, capacity, window, platform.label()));
-            }
-        }
-        best
-    }
-
-    /// Remaining outbound chat budget `(available, capacity)` of the running
-    /// worker's shared rate limiter. Thin wrapper over
-    /// [`Self::chat_rate_limit_detail`]; kept for tests and status lines.
-    /// Platforms that can accept an outbound message right now. Asked of the
-    /// workers rather than derived from the roster, so the send input appears
-    /// exactly when a configured account really can send — including a
-    /// YouTube account that has the official credentials and quota.
-    fn chat_sendable_platforms(&self) -> Vec<rivulet_core::ChatPlatform> {
-        self.chat_worker_multi
-            .as_ref()
-            .map(|workers| workers.sendable_platforms())
-            .unwrap_or_default()
-    }
-
     fn chat_rate_budget(&self) -> Option<(f64, f64)> {
         self.chat_rate_limit_detail()
             .map(|(remaining, capacity, _, _)| (remaining, capacity as f64))
-    }
-
-    /// Handle the Settings "Apply" action for the Discord client id: validate
-    /// the format immediately and only mark the adapter for rebuild when the
-    /// value is a plausible snowflake (or empty, which keeps the adapter off).
-    /// An invalid id shows a warning instead of silently misconfiguring.
-    fn apply_discord_client_id(&mut self) {
-        match rivulet_core::discord::validate_client_id(self.discord_presence_client_id.trim()) {
-            Ok(()) => {
-                self.discord_client_id_warning = None;
-                self.discord_client_id_dirty = true;
-            }
-            Err(error) => {
-                self.discord_client_id_warning = Some(error);
-            }
-        }
-    }
-
-    /// Validate the current SET_ACTIVITY payload (status + configured art
-    /// asset key) against Discord's rules and remember the first violation so
-    /// Settings can warn immediately on Apply — instead of Discord silently
-    /// dropping an overlong status or an implausible artwork key. Called on
-    /// every presence Apply; the client id check stays separate.
-    fn apply_discord_payload_validation(&mut self) {
-        let status = self.current_presence_status();
-        let issues = rivulet_core::discord::validate_set_activity_payload(
-            &status,
-            Some(self.discord_presence_large_image.trim()),
-        );
-        self.discord_payload_warning = issues.into_iter().next();
     }
 
     /// Build the current OS-level bindings from the hotkey config, translating
@@ -9792,26 +7555,6 @@ impl RivuletApp {
             .collect();
         for action in actions {
             self.apply_midi_action(&action, msg.value);
-        }
-    }
-
-    /// Human-readable, localized label for a mapped MIDI action (shown in the
-    /// Settings binding list).
-    fn midi_action_label(&self, action: &rivulet_core::MidiAction) -> String {
-        match action {
-            rivulet_core::MidiAction::SwitchScene(id) => {
-                let name = self
-                    .scenes
-                    .get(*id)
-                    .map(|s| s.name.clone())
-                    .unwrap_or_else(|| self.tr("midi_scene_none").to_owned());
-                format!("{} · {}", self.tr("midi_action_scene"), name)
-            }
-            rivulet_core::MidiAction::ToggleRecord => self.tr("midi_action_record").to_owned(),
-            rivulet_core::MidiAction::ToggleStream => self.tr("midi_action_stream").to_owned(),
-            rivulet_core::MidiAction::ToggleMute => self.tr("midi_action_mute").to_owned(),
-            rivulet_core::MidiAction::SetMasterVolume => self.tr("midi_action_volume").to_owned(),
-            rivulet_core::MidiAction::ToggleChromaKey => self.tr("midi_action_chroma").to_owned(),
         }
     }
 
@@ -10118,14 +7861,6 @@ impl RivuletApp {
     /// machine regardless of the bind.
     fn remote_companion_page_url(&self) -> String {
         format!("http://127.0.0.1:{}", self.remote_companion_port)
-    }
-
-    /// Open the companion page in the default browser (loopback always works
-    /// on the machine itself).
-    fn open_remote_companion_page(&self) {
-        if let Some(url) = &self.remote_companion_url {
-            let _ = open::that(url);
-        }
     }
 
     /// Refresh the shared snapshot the server reads for Get*/Status requests.
@@ -10841,71 +8576,6 @@ impl RivuletApp {
         }
     }
 
-    /// Stage an audio source removal behind the confirmation dialog.
-    fn remove_audio_source(&mut self, id: uuid::Uuid) {
-        let name = self
-            .audio_sources
-            .iter()
-            .find(|source| source.id == id)
-            .map(|source| source.name.clone())
-            .unwrap_or_default();
-        self.pending_confirmation = Some(PendingConfirmation::RemoveAudioSource { id, name });
-    }
-
-    /// Stage a chat account removal behind the confirmation dialog.
-    fn remove_chat_account(&mut self, index: usize) {
-        let Some(account) = self.chat_accounts.get(index) else {
-            return;
-        };
-        self.pending_confirmation = Some(PendingConfirmation::RemoveChatAccount {
-            index,
-            platform: account.platform,
-            channel: account.channel.clone(),
-        });
-    }
-
-    fn any_recording_active(&self) -> bool {
-        #[cfg(target_os = "linux")]
-        {
-            self.is_recording || self.is_aux_recording
-        }
-        #[cfg(target_os = "windows")]
-        {
-            self.is_windows_recording || self.is_aux_recording
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-        {
-            self.is_aux_recording
-        }
-    }
-
-    fn start_active_recording(&mut self) {
-        #[cfg(target_os = "windows")]
-        self.start_windows_recording();
-        #[cfg(target_os = "linux")]
-        self.start_linux_recording();
-    }
-
-    fn stop_active_recording(&mut self) {
-        #[cfg(target_os = "windows")]
-        self.stop_windows_recording();
-        #[cfg(target_os = "linux")]
-        self.stop_linux_recording();
-        self.is_paused = false;
-        self.is_muted = false;
-    }
-
-    /// Mirror the persisted telemetry opt-in into the runtime collector and
-    /// report the once-per-session Startup event when opted in. Called after
-    /// restore in `new()` and whenever the Settings toggle changes.
-    fn apply_telemetry_policy(&mut self) {
-        self.telemetry.set_enabled(self.telemetry_enabled);
-        if self.telemetry_enabled && !self.telemetry_startup_reported {
-            self.telemetry_startup_reported = true;
-            self.telemetry.record(rivulet_core::TelemetryEvent::Startup);
-        }
-    }
-
     // ── Plugins: Phase 3 install/permission flow (plugin-system RFC) ────────
 
     /// The plugin install root: `<local data dir>/Rivulet/plugins`, mirroring
@@ -10918,284 +8588,6 @@ impl RivuletApp {
             .join(rivulet_core::default_install_root(std::path::Path::new("")))
             .components()
             .collect::<std::path::PathBuf>()
-    }
-
-    /// Rescan the install root and update the discovered/broken lists.
-    /// Missing root is not an error: it simply yields no plugins.
-    fn rescan_plugins(&mut self) {
-        let root = Self::plugin_install_root();
-        let (found, broken) = rivulet_core::scan_install_root(&root);
-        self.plugins_discovered = found;
-        self.plugins_broken = broken;
-    }
-
-    /// The review state of one discovered plugin for the UI list.
-    fn plugin_review_state(&self, plugin: &rivulet_core::DiscoveredPlugin) -> PluginReviewState {
-        let record = self.plugin_approvals.record(plugin.id());
-        if record.is_none() || record.is_some_and(|r| !r.enabled) {
-            if self
-                .plugin_approvals
-                .fully_decided(plugin.id(), plugin.capabilities())
-            {
-                PluginReviewState::Disabled
-            } else {
-                PluginReviewState::Pending
-            }
-        } else {
-            PluginReviewState::Enabled
-        }
-    }
-
-    /// Open the permission-review dialog for a plugin (seeding the working
-    /// copy from the persisted decisions).
-    fn open_plugin_review(&mut self, plugin_id: &str) {
-        self.plugin_load_error = None;
-        self.plugin_review_draft.clear();
-        if let Some(plugin) = self.plugins_discovered.iter().find(|p| p.id() == plugin_id) {
-            for cap in plugin.capabilities().requested() {
-                let approved = self
-                    .plugin_approvals
-                    .record(plugin_id)
-                    .and_then(|r| r.capabilities.get(cap))
-                    .is_some_and(|d| *d == rivulet_core::CapabilityDecision::Approved);
-                self.plugin_review_draft.insert((*cap).to_owned(), approved);
-            }
-        }
-        self.plugin_review_open = Some(plugin_id.to_owned());
-    }
-
-    /// Apply the dialog's working copy to the persisted approval store.
-    fn apply_plugin_review(&mut self) {
-        let Some(plugin_id) = self.plugin_review_open.clone() else {
-            return;
-        };
-        // Deny everything not explicitly approved (default denial, RFC §6.1).
-        let approved: Vec<String> = self
-            .plugin_review_draft
-            .iter()
-            .filter(|(_, &ok)| ok)
-            .map(|(cap, _)| cap.clone())
-            .collect();
-        for cap in self.plugin_review_draft.keys() {
-            self.plugin_approvals.deny(&plugin_id, cap);
-        }
-        for cap in &approved {
-            self.plugin_approvals.approve(&plugin_id, cap);
-        }
-        // Enabling a plugin is only valid when every requested capability
-        // has a decision; otherwise the enable flag is reset conservatively.
-        if let Some(plugin) = self.plugins_discovered.iter().find(|p| p.id() == plugin_id) {
-            if self
-                .plugin_approvals
-                .fully_decided(plugin.id(), plugin.capabilities())
-            {
-                // Keep the previous enabled choice if it was already valid.
-            } else {
-                self.plugin_approvals.set_enabled(&plugin_id, false);
-            }
-        }
-        self.plugin_review_open = None;
-        self.plugin_review_draft.clear();
-    }
-
-    /// Toggle the enabled flag of a fully-decided plugin.
-    fn set_plugin_enabled(&mut self, plugin_id: &str, enabled: bool) {
-        if let Some(plugin) = self.plugins_discovered.iter().find(|p| p.id() == plugin_id) {
-            if self
-                .plugin_approvals
-                .fully_decided(plugin.id(), plugin.capabilities())
-            {
-                self.plugin_approvals.set_enabled(plugin_id, enabled);
-            }
-        }
-    }
-
-    /// Draw the Settings → Plugins section (list + review dialog). Returns
-    /// after drawing; the dialog is rendered on top of the settings view.
-    fn draw_plugins_section(&mut self, ui: &mut egui::Ui) {
-        let colors = theme::StatusColors::for_ui(ui);
-        self.settings_section_header(ui, "plugins_section", self.tr("plugins_section"));
-        if ui.button(self.tr("plugins_scan")).clicked() {
-            self.rescan_plugins();
-        }
-        ui.small(self.tr("plugins_install_root_hint"));
-
-        if self.plugins_discovered.is_empty() {
-            ui.label(self.tr("plugins_none"));
-        }
-        for plugin in self.plugins_discovered.clone() {
-            let state = self.plugin_review_state(&plugin);
-            let caps = plugin.capabilities();
-            ui.horizontal(|ui| {
-                let state_text = match state {
-                    PluginReviewState::Enabled => self.tr("plugins_status_enabled"),
-                    PluginReviewState::Disabled => self.tr("plugins_status_disabled"),
-                    PluginReviewState::Pending => self.tr("plugins_status_pending"),
-                };
-                let state_color = match state {
-                    PluginReviewState::Enabled => colors.success,
-                    PluginReviewState::Disabled => colors.warning,
-                    PluginReviewState::Pending => colors.info,
-                };
-                ui.label(
-                    egui::RichText::new(format!("{} v{}", plugin.name(), plugin.version()))
-                        .strong(),
-                );
-                ui.label(format!("— {}", state_text));
-                ui.colored_label(state_color, "●");
-            });
-            ui.indent(plugin.id(), |ui| {
-                egui::Grid::new(format!("plugin_details_{}", plugin.id()))
-                    .num_columns(2)
-                    .show(ui, |ui| {
-                        ui.label(self.tr("plugins_type"));
-                        ui.label(plugin.manifest.plugin.type_info.kind.as_str());
-                        ui.end_row();
-                        ui.label(self.tr("plugins_publisher"));
-                        if plugin.manifest.plugin.author.is_empty() {
-                            ui.label("—");
-                        } else {
-                            ui.label(&plugin.manifest.plugin.author);
-                        }
-                        ui.end_row();
-                        ui.label(self.tr("plugins_api"));
-                        ui.label(format!(">= {}", plugin.manifest.plugin.api_version.min));
-                        ui.end_row();
-                        ui.label(self.tr("plugins_sandbox"));
-                        ui.label(self.tr("plugins_sandbox_wasm"));
-                        ui.end_row();
-                    });
-                let caps_label = if caps.requested().is_empty() {
-                    self.tr("plugins_dialog_denied_note").to_owned()
-                } else {
-                    caps.requested().join(", ")
-                };
-                ui.label(caps_label);
-                ui.horizontal(|ui| {
-                    if ui.button(self.tr("plugins_review")).clicked() {
-                        self.open_plugin_review(plugin.id());
-                    }
-                    let review_done = self
-                        .plugin_approvals
-                        .fully_decided(plugin.id(), plugin.capabilities());
-                    let enabled_now = self
-                        .plugin_approvals
-                        .record(plugin.id())
-                        .is_some_and(|r| r.enabled);
-                    if !review_done {
-                        ui.small(self.tr("plugins_enable_blocked_hint"));
-                    } else if enabled_now && ui.button(self.tr("plugins_disable")).clicked() {
-                        self.set_plugin_enabled(plugin.id(), false);
-                    } else if !enabled_now && ui.button(self.tr("plugins_enable")).clicked() {
-                        self.set_plugin_enabled(plugin.id(), true);
-                    }
-                    if ui.button(self.tr("plugins_forget")).clicked() {
-                        self.plugin_approvals.forget(plugin.id());
-                    }
-                });
-                if let Some(err) = &self.plugin_load_error {
-                    ui.colored_label(colors.error, format!("{}: {err}", plugin.id()));
-                }
-            });
-        }
-        if !self.plugins_broken.is_empty() {
-            ui.label(egui::RichText::new(self.tr("plugins_broken")).weak());
-            for entry in &self.plugins_broken {
-                ui.small(format!("⚠ {entry}"));
-            }
-        }
-    }
-
-    /// Draw the permission-review dialog (RFC §6.2) for the plugin currently
-    /// open. Every requested capability shows its sensitive note (RFC §6.3)
-    /// and an Approve/Deny choice; the working copy lands in the store on
-    /// Done. While the dialog is open the store is untouched.
-    fn draw_plugin_review_dialog(&mut self, ctx: &egui::Context) {
-        let Some(plugin_id) = self.plugin_review_open.clone() else {
-            return;
-        };
-        let Some(plugin) = self
-            .plugins_discovered
-            .iter()
-            .find(|p| p.id() == plugin_id)
-            .cloned()
-        else {
-            self.plugin_review_open = None;
-            return;
-        };
-        let title = format!("{} — {}", self.tr("plugins_dialog_title"), plugin.name());
-        let mut done = false;
-        egui::Window::new(title)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
-                ui.label(format!(
-                    "{} v{}",
-                    plugin.name(),
-                    plugin.manifest.plugin.version
-                ));
-                ui.label(self.tr("plugins_dialog_requests"));
-                let caps = plugin.capabilities();
-                if caps.requested().is_empty() {
-                    ui.label(self.tr("plugins_none"));
-                }
-                for cap in caps.requested() {
-                    let sensitive = matches!(cap, "secrets" | "capture" | "chat");
-                    ui.horizontal(|ui| {
-                        let approved = self.plugin_review_draft.get(cap).copied().unwrap_or(false);
-                        ui.label(cap);
-                        if ui
-                            .selectable_label(approved, self.tr("plugins_dialog_approve"))
-                            .clicked()
-                        {
-                            self.plugin_review_draft.insert((*cap).to_owned(), true);
-                        }
-                        if ui
-                            .selectable_label(!approved, self.tr("plugins_dialog_deny"))
-                            .clicked()
-                        {
-                            self.plugin_review_draft.insert((*cap).to_owned(), false);
-                        }
-                        if sensitive {
-                            ui.small(format!("({})", self.tr("plugins_dialog_sensitive")));
-                        }
-                    });
-                }
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if ui.button(self.tr("plugins_dialog_approve_all")).clicked() {
-                        for cap in caps.requested() {
-                            let sensitive = matches!(cap, "secrets" | "capture" | "chat");
-                            self.plugin_review_draft
-                                .insert((*cap).to_owned(), !sensitive);
-                        }
-                    }
-                    if ui.button(self.tr("plugins_dialog_deny_all")).clicked() {
-                        for cap in caps.requested() {
-                            self.plugin_review_draft.insert((*cap).to_owned(), false);
-                        }
-                    }
-                    if ui.button(self.tr("plugins_dialog_done")).clicked() {
-                        done = true;
-                    }
-                });
-                ui.small(self.tr("plugins_dialog_denied_note"));
-            });
-        if done {
-            self.apply_plugin_review();
-        }
-    }
-
-    /// Mirror the persisted alert-ingestion toggle into the runtime queue.
-    /// Turning it off discards any pending entries (like telemetry: disabling
-    /// clears what was queued). The queue is purely local — nothing is ever
-    /// transmitted, so the default is on.
-    fn apply_alerts_policy(&mut self) {
-        if !self.alert_ingest_enabled {
-            self.alert_ingest.drain();
-        }
-        self.alert_ingest.set_enabled(self.alert_ingest_enabled);
     }
 
     /// Mirror the persisted webhook-receiver settings into the running
@@ -11236,25 +8628,6 @@ impl RivuletApp {
             }
             self.alerts_receiver_applied = rivulet_core::AlertsReceiverConfig::default();
             self.alerts_receiver_error = None;
-        }
-    }
-
-    /// Mirror the persisted EventSub settings into the running worker: start
-    /// when enabled and all credentials are filled, restart when the client
-    /// ID, token or broadcaster changed, stop otherwise. Missing credentials
-    /// never dial out (the worker stays off), matching the webhook receiver's
-    /// "empty disables" semantics. Called once per frame, cheap when nothing
-    /// changed. Connection failures are asynchronous (counters + `connected()`),
-    /// so no error is raised here.
-    /// Localized label for one raid alert direction (settings ComboBox and
-    /// selected text).
-    fn raid_direction_label(&self, direction: rivulet_core::RaidAlertDirection) -> String {
-        match direction {
-            rivulet_core::RaidAlertDirection::Out => self.tr("alert_raid_direction_out").to_owned(),
-            rivulet_core::RaidAlertDirection::In => self.tr("alert_raid_direction_in").to_owned(),
-            rivulet_core::RaidAlertDirection::Both => {
-                self.tr("alert_raid_direction_both").to_owned()
-            }
         }
     }
 
@@ -11334,1028 +8707,12 @@ impl RivuletApp {
         }
     }
 
-    /// Move back to the previous scene, reporting `SceneSwitch` like every
-    /// other scene change.
-    fn switch_scene_back(&mut self) -> bool {
-        if self.scenes.switch_back() {
-            self.telemetry
-                .record(rivulet_core::TelemetryEvent::SceneSwitch);
-            true
-        } else {
-            false
-        }
-    }
-
-    fn draw_presence_status(&mut self, ui: &mut egui::Ui) {
-        self.sync_discord_presence();
-        let status = self.current_presence_status();
-        let active_activity = self.current_presence_activity();
-        ui.group(|ui| {
-            ui.label(egui::RichText::new("Rivulet-Status").strong());
-            ui.label(status.details);
-            ui.label(status.state);
-            // Legend: one row per state with a hover tooltip that explains
-            // when the state appears and what it means. The active state is
-            // highlighted so the mapping from Discord text to meaning is
-            // always visible.
-            ui.add_space(4.0);
-            ui.label(
-                egui::RichText::new(self.tr("presence_legend"))
-                    .small()
-                    .strong(),
-            );
-            for activity in PresenceActivity::all() {
-                let label = self.tr(activity.i18n_key());
-                let tip = self.tr(activity.tooltip_i18n_key());
-                let is_active = activity == active_activity;
-                let response = ui.selectable_label(is_active, label);
-                if is_active {
-                    theme::paint_interaction_stroke(ui, &response);
-                }
-                response.on_hover_text(tip);
-            }
-            let enable_label = self.tr("discord_presence_enable");
-            let hint = self.tr("discord_presence_hint");
-            ui.checkbox(&mut self.discord_presence_enabled, enable_label)
-                .on_hover_text(hint);
-
-            // Surface the actual IPC state, not just the desired status: when
-            // Discord is not running, no client id is configured, or the
-            // handshake failed, the user otherwise only sees the plain game
-            // card ("Playing Rivulet") without the rich-presence details.
-            let conn_text = if !self.discord_presence_enabled
-                || (self.discord_presence.is_none()
-                    && self.discord_presence_client_id.trim().is_empty())
-            {
-                self.tr("discord_conn_off").to_owned()
-            } else {
-                match self
-                    .discord_presence
-                    .as_ref()
-                    .map(|p| p.connection_state())
-                    .unwrap_or(rivulet_core::discord::DiscordConnState::Connecting)
-                {
-                    rivulet_core::discord::DiscordConnState::Connected => {
-                        self.tr("discord_conn_connected").to_owned()
-                    }
-                    rivulet_core::discord::DiscordConnState::Connecting => {
-                        self.tr("discord_conn_connecting").to_owned()
-                    }
-                    rivulet_core::discord::DiscordConnState::Off => {
-                        self.tr("discord_conn_off").to_owned()
-                    }
-                }
-            };
-            let is_connected = matches!(
-                self.discord_presence.as_ref().map(|p| p.connection_state()),
-                Some(rivulet_core::discord::DiscordConnState::Connected)
-            );
-            ui.horizontal(|ui| {
-                let current_color = if is_connected {
-                    theme::StatusColors::for_ui(ui).success
-                } else {
-                    ui.visuals().weak_text_color()
-                };
-                ui.colored_label(current_color, conn_text);
-                // Offer a one-click reconnect when the handshake did not
-                // succeed (Discord was started after Rivulet, the socket
-                // died, ...): rebuilds the adapter without restarting the app.
-                if !is_connected
-                    && self.discord_presence_enabled
-                    && !self.discord_presence_client_id.trim().is_empty()
-                {
-                    let reconnect_label = self.tr("discord_reconnect");
-                    if ui.button(reconnect_label).clicked() {
-                        self.discord_reconnect_requested = true;
-                    }
-                }
-            });
-            ui.small(self.tr("discord_presence_privacy"));
-        });
-    }
-
-    /// Render the Twitch chat dock: channel + token inputs, connect/
-    /// disconnect, and the (bounded) message list with user colors.
-    /// Draw the Twitch chat dock. Used by the Stream view workspace (the
-    /// chat no longer has its own sidebar entry): the message list is bounded
-    /// by `max_list_height` so it behaves like a docked panel on the
-    /// broadcast page instead of growing the outer scroll area without end.
-    /// Apply the "add account" draft row: validate (non-empty channel, no
-    /// duplicate platform), append to the account list and reset the draft.
-    /// Extracted from the dock so the validation rules stay unit-testable.
-    fn apply_chat_add_account(&mut self) {
-        let channel = self.chat_add_channel.trim().to_owned();
-        let duplicate = self
-            .chat_accounts
-            .iter()
-            .any(|a| a.platform == self.chat_add_platform);
-        if channel.is_empty() || duplicate {
-            self.chat_add_error = Some(if duplicate {
-                self.tr("chat_account_duplicate").to_owned()
-            } else {
-                self.tr("chat_account_channel_required").to_owned()
-            });
-            return;
-        }
-        // The token stays in the add-row draft; `store_chat_account_token`
-        // moves it into the OS credential vault right after this call. The
-        // roster itself never holds a secret (CodeQL
-        // rust/cleartext-logging root fix).
-        self.chat_accounts.push(rivulet_core::ChatAccount::new(
-            self.chat_add_platform,
-            channel,
-        ));
-        self.chat_add_channel.clear();
-        self.chat_add_error = None;
-        // Changing the roster stops the running workers; the next Connect
-        // spawns one worker per account again.
-        self.chat_action_pending = Some(ChatAction::Disconnect);
-    }
-
-    /// Persist the credentials entered in the add-account row into the OS
-    /// credential vault and clear the drafts. Empty secrets skip the vault.
-    /// Failure keeps a status hint but the account stays configured — the
-    /// secret can be re-entered later.
-    fn store_chat_account_token(&mut self) {
-        let token = std::mem::take(&mut self.chat_add_token);
-        let api_key = std::mem::take(&mut self.chat_add_api_key);
-        if token.trim().is_empty() && api_key.trim().is_empty() {
-            return;
-        }
-        let Some(account) = self.chat_accounts.last() else {
-            return;
-        };
-        let platform = account.platform;
-        let channel = account.channel.clone();
-        let store = rivulet_core::ChatTokenStore::default();
-        let token_result = if token.trim().is_empty() {
-            Ok(())
-        } else {
-            store.save(platform, &channel, &token)
-        };
-        let api_key_result = if api_key.trim().is_empty() {
-            Ok(())
-        } else {
-            store.save_api_key(platform, &channel, &api_key)
-        };
-        if let Err(error) = token_result.and(api_key_result) {
-            self.chat_add_error = Some(self.tr_fmt("chat_token_store_failed", &[error]).to_owned());
-        }
-    }
-
-    /// The masked auth/scope matrix for one configured account: every
-    /// credential the platform needs before the bot may send, with presence
-    /// flags only. Presence is read from the OS vault at draw time, so no
-    /// secret ever enters the app state, a screenshot or the config file.
-    fn chat_auth_matrix(
-        &self,
-        platform: rivulet_core::ChatPlatform,
-        channel: &str,
-    ) -> Vec<rivulet_core::ChatCredentialSlot> {
-        let store = rivulet_core::ChatTokenStore::default();
-        let token = store
-            .load(platform, channel)
-            .unwrap_or(None)
-            .is_some_and(|value| !value.trim().is_empty());
-        let api_key = store
-            .load_api_key(platform, channel)
-            .unwrap_or(None)
-            .is_some_and(|value| !value.trim().is_empty());
-        rivulet_core::chat_auth_matrix(platform, api_key, token)
-    }
-
-    /// Per-platform credentials for the stream-info editor. Tokens are
-    /// read from the OS credential vault only at apply time (the roster
-    /// stays token-free); failures surface as honest per-platform
-    /// outcomes instead of leaking secrets into state or logs.
-    fn chat_info_credentials_for(
-        &self,
-        platform: rivulet_core::InfoPlatform,
-    ) -> rivulet_core::InfoCredentials {
-        let mut credentials = rivulet_core::InfoCredentials::default();
-        match platform {
-            rivulet_core::InfoPlatform::Twitch => {
-                credentials.client_id = self.alerts_eventsub_client_id.trim().to_owned();
-                credentials.broadcaster_id = self.alerts_eventsub_broadcaster_id.trim().to_owned();
-            }
-            rivulet_core::InfoPlatform::Kick => {}
-            rivulet_core::InfoPlatform::YouTube => {
-                // The YouTube chat account's channel field carries the live
-                // video id (documented in the chat setup notes).
-                if let Some(account) = self
-                    .chat_accounts
-                    .iter()
-                    .find(|a| a.platform == rivulet_core::ChatPlatform::YouTube)
-                {
-                    credentials.video_id = account.channel.trim().to_owned();
-                }
-            }
-        }
-        if let Some(account) = self
-            .chat_accounts
-            .iter()
-            .find(|a| a.platform == rivulet_core::chat_info_platform(platform))
-        {
-            if let Ok(Some(token)) =
-                rivulet_core::ChatTokenStore::default().load(account.platform, &account.channel)
-            {
-                credentials.token = token;
-            }
-        }
-        credentials
-    }
-
-    /// Apply the current title/game drafts. With `only` set, one platform
-    /// is updated; otherwise every configured platform gets the same
-    /// update (per-platform outcomes, one failure never aborts the rest).
-    /// The HTTP work runs on a background thread; the UI polls the result.
-    fn apply_chat_stream_info(&mut self, only: Option<rivulet_core::InfoPlatform>) {
-        if self.chat_info_busy {
-            return;
-        }
-        // Per-platform updates (#214): every platform carries its own
-        // title/game drafts; "apply to all" pushes each platform's own
-        // values at once. Platforms with empty drafts have nothing to
-        // apply and are skipped instead of failing with an empty update.
-        let updates: Vec<(rivulet_core::InfoPlatform, rivulet_core::StreamInfoUpdate)> =
-            rivulet_core::InfoPlatform::ALL
-                .into_iter()
-                .filter(|p| match only {
-                    Some(only) => only == *p,
-                    None => true,
-                })
-                .map(|p| {
-                    let idx = p.index();
-                    (
-                        p,
-                        rivulet_core::StreamInfoUpdate {
-                            title: Some(self.chat_info_title[idx].clone()),
-                            game: Some(self.chat_info_game[idx].clone()),
-                        },
-                    )
-                })
-                .filter(|(_, update)| update.has_changes())
-                .collect();
-        if updates.is_empty() {
-            self.chat_info_error = Some(self.tr("chat_info_nothing").to_owned());
-            return;
-        }
-        self.chat_info_error = None;
-
-        let accounts = self.chat_accounts.clone();
-        let mut platforms: Vec<rivulet_core::InfoPlatform> = accounts
-            .iter()
-            .filter_map(|a| rivulet_core::chat_info_platform_of_chat(a.platform))
-            .collect();
-        if let Some(only) = only {
-            platforms.retain(|p| *p == only);
-        }
-        // A configured platform without any draft content is not part of
-        // this batch (nothing would change on it).
-        platforms.retain(|p| updates.iter().any(|(target, _)| target == p));
-        if platforms.is_empty() {
-            self.chat_info_error = Some(self.tr("chat_info_nothing").to_owned());
-            return;
-        }
-        // Credentials are resolved *here*, on the UI thread, before any
-        // background thread exists — the vault is only touched from the
-        // main thread.
-        let targets: Vec<(
-            rivulet_core::InfoPlatform,
-            rivulet_core::InfoCredentials,
-            rivulet_core::StreamInfoUpdate,
-        )> = platforms
-            .iter()
-            .map(|p| {
-                let update = updates
-                    .iter()
-                    .find(|(target, _)| target == p)
-                    .map(|(_, update)| update.clone())
-                    .unwrap_or_default();
-                (*p, self.chat_info_credentials_for(*p), update)
-            })
-            .collect();
-
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.chat_info_rx = Some(rx);
-        self.chat_info_busy = true;
-        std::thread::spawn(move || {
-            // One call per platform with its own update (the shared
-            // `update_all_stream_info` helper applies one update to many
-            // platforms; #214 needs per-platform values).
-            let outcomes = targets
-                .iter()
-                .map(|(platform, credentials, update)| {
-                    (
-                        *platform,
-                        rivulet_core::update_platform_stream_info(
-                            *platform,
-                            update,
-                            credentials,
-                            &rivulet_core::InfoEndpoints::default(),
-                            &rivulet_core::UreqHttp,
-                        ),
-                    )
-                })
-                .collect::<Vec<_>>();
-            let _ = tx.send(outcomes);
-        });
-    }
-
-    /// Shared Chat badge label for `raw_id`: the cached channel login when
-    /// known, otherwise the raw id. Unknown ids start one batched background
-    /// Helix lookup (collapsed while in flight, released when dispatch is
-    /// impossible) — resolution never blocks rendering and runs only while a
-    /// shared-chat message is on screen.
-    fn shared_room_badge(&mut self, raw_id: &str) -> Option<String> {
-        match self.chat_room_names.step(raw_id) {
-            rivulet_core::RoomNameStep::Known(login) => Some(login),
-            // Until the lookup lands the raw id renders — same badge shape,
-            // honest fallback.
-            rivulet_core::RoomNameStep::Pending => Some(raw_id.to_owned()),
-            rivulet_core::RoomNameStep::Started(batch) => {
-                // Dispatch the lookup on a background thread only when a
-                // Twitch credential pair is actually configured; otherwise
-                // release the markers so a later frame can retry.
-                let client_id = self.alerts_eventsub_client_id.trim().to_owned();
-                let token = self
-                    .chat_accounts
-                    .iter()
-                    .find(|a| a.platform == rivulet_core::ChatPlatform::Twitch)
-                    .and_then(|account| {
-                        rivulet_core::ChatTokenStore::default()
-                            .load(rivulet_core::ChatPlatform::Twitch, &account.channel)
-                            .unwrap_or(None)
-                    });
-                match (client_id.is_empty(), token.as_deref()) {
-                    (false, Some(token)) if !token.trim().is_empty() => {
-                        use rivulet_core::RoomNameResolver as _;
-                        let (tx, rx) = std::sync::mpsc::channel();
-                        let resolver = rivulet_core::HelixRoomResolver::default();
-                        let token = token.to_owned();
-                        let batch = batch.clone();
-                        std::thread::spawn(move || {
-                            let resolved = match resolver.resolve(&batch, &client_id, &token) {
-                                Ok(body) => rivulet_core::helix_users_by_id(&body),
-                                Err(_) => Vec::new(),
-                            };
-                            let _ = tx.send(resolved);
-                        });
-                        self.chat_room_name_rx = Some(rx);
-                    }
-                    _ => {
-                        self.chat_room_names.release_in_flight();
-                    }
-                }
-                Some(raw_id.to_owned())
-            }
-        }
-    }
-
-    fn draw_chat_dock(&mut self, ui: &mut egui::Ui, max_list_height: f32) {
-        ui.add_space(8.0);
-        ui.label(egui::RichText::new(self.tr("chat_title")).strong());
-        ui.separator();
-
-        // Accounts: one row per configured platform. The combined dock
-        // connects one worker per account (see `rivulet_core::MultiChat`),
-        // so every platform appears in the same message list with its own
-        // connection state instead of a single selectable platform.
-        for (index, account) in self.chat_accounts.clone().iter().enumerate() {
-            let state = self
-                .chat_worker_multi
-                .as_ref()
-                .and_then(|multi| {
-                    multi
-                        .connection_states()
-                        .into_iter()
-                        .find(|(p, _)| *p == account.platform)
-                        .map(|(_, s)| s)
-                })
-                .unwrap_or(rivulet_core::ChatConnState::Off);
-            let colors = theme::StatusColors::for_ui(ui);
-            let (state_text, state_color) = match state {
-                rivulet_core::ChatConnState::Connected => {
-                    (self.tr("chat_state_connected"), colors.success)
-                }
-                rivulet_core::ChatConnState::Disconnected => {
-                    (self.tr("chat_state_disconnected"), colors.warning)
-                }
-                rivulet_core::ChatConnState::Off => {
-                    (self.tr("chat_state_off"), ui.visuals().weak_text_color())
-                }
-            };
-            ui.horizontal_wrapped(|ui| {
-                let platform_text = egui::RichText::new(account.platform.label()).strong();
-                let channel_text = if account.channel.trim().is_empty() {
-                    self.tr("chat_channel_empty").to_owned()
-                } else {
-                    account.channel.clone()
-                };
-                ui.label(platform_text);
-                ui.label(&channel_text);
-                ui.colored_label(state_color, state_text);
-                // Masked auth/scope matrix: presence per credential only, so
-                // a missing scope is visible without anything being exposed.
-                let colors = theme::StatusColors::for_ui(ui);
-                for slot in self.chat_auth_matrix(account.platform, &account.channel) {
-                    let mark = if slot.present { "✓ " } else { "✗ " };
-                    ui.small(egui::RichText::new(format!("{mark}{}", slot.label)).color(
-                        if slot.present {
-                            colors.success
-                        } else {
-                            colors.warning
-                        },
-                    ))
-                    .on_hover_text(slot.purpose);
-                }
-                // Removal is staged behind the confirmation dialog (a
-                // reconnect re-reads the list); a disconnected worker means
-                // the change takes effect on the next Connect.
-                if ui.small_button(self.tr("chat_account_remove")).clicked() {
-                    self.remove_chat_account(index);
-                }
-            });
-        }
-
-        // Add-account row: platform + channel + optional token, applied on
-        // "Add". Duplicates per platform are refused (MultiChat would ignore
-        // them anyway, but an explicit message beats a silent drop).
-        ui.horizontal_wrapped(|ui| {
-            egui::ComboBox::from_id_salt("chat_add_platform")
-                .selected_text(self.chat_add_platform.label())
-                .show_ui(ui, |ui| {
-                    for candidate in rivulet_core::ChatPlatform::all() {
-                        ui.selectable_value(
-                            &mut self.chat_add_platform,
-                            candidate,
-                            candidate.label(),
-                        );
-                    }
-                });
-            let channel_hint = match self.chat_add_platform {
-                rivulet_core::ChatPlatform::Twitch => self.tr("chat_channel_hint"),
-                rivulet_core::ChatPlatform::Kick => self.tr("chat_channel_hint_kick"),
-                rivulet_core::ChatPlatform::YouTube => self.tr("chat_channel_hint_youtube"),
-            };
-            ui.add(
-                egui::TextEdit::singleline(&mut self.chat_add_channel)
-                    .hint_text(channel_hint)
-                    .desired_width(140.0),
-            );
-            let oauth_hint = match self.chat_add_platform {
-                rivulet_core::ChatPlatform::Twitch => self.tr("chat_oauth_hint"),
-                rivulet_core::ChatPlatform::YouTube => self.tr("chat_oauth_hint_youtube"),
-                rivulet_core::ChatPlatform::Kick => self.tr("chat_token_hint_kick"),
-            };
-            ui.add(
-                egui::TextEdit::singleline(&mut self.chat_add_token)
-                    .password(true)
-                    .hint_text(oauth_hint)
-                    .desired_width(150.0),
-            );
-            // YouTube sends through the official Live Streaming API, which
-            // bills a Data API key separately from the OAuth token. Both are
-            // password fields and both go straight into the OS vault.
-            if self.chat_add_platform == rivulet_core::ChatPlatform::YouTube {
-                // Hints are read before the mutable borrow of the drafts, so
-                // the translation lookup does not alias the field it fills.
-                let api_key_hint = self.tr("chat_api_key_hint_youtube").to_owned();
-                let live_chat_id_hint = self.tr("chat_live_chat_id_hint").to_owned();
-                let quota_hint = self.tr("chat_youtube_quota_hint").to_owned();
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.chat_add_api_key)
-                        .password(true)
-                        .hint_text(api_key_hint)
-                        .desired_width(150.0),
-                );
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.chat_youtube_live_chat_id)
-                        .hint_text(live_chat_id_hint)
-                        .desired_width(150.0),
-                );
-                ui.small(quota_hint);
-            }
-            if ui.button(self.tr("chat_account_add")).clicked() {
-                self.apply_chat_add_account();
-                if self.chat_add_error.is_none() {
-                    self.store_chat_account_token();
-                }
-            }
-        });
-        if let Some(error) = &self.chat_add_error {
-            let colors = theme::StatusColors::for_ui(ui);
-            ui.colored_label(colors.warning, error);
-        }
-
-        // Stream-info editor: every platform keeps its own title/game draft
-        // (#214), edited through the scope tabs; "apply to all" pushes each
-        // platform's own values at once. Outcomes are per-platform (one
-        // failure never hides the others).
-        ui.add_space(4.0);
-        ui.separator();
-        ui.label(egui::RichText::new(self.tr("chat_info_title")).strong());
-        let scope = self.chat_info_scope;
-        let field_width = if scope.is_none() { 150.0 } else { 220.0 };
-        let scopes: Vec<(Option<rivulet_core::InfoPlatform>, String)> =
-            std::iter::once((None, self.tr("chat_info_scope_all").to_owned()))
-                .chain(
-                    rivulet_core::InfoPlatform::ALL
-                        .into_iter()
-                        .map(|p| (Some(p), p.label().to_owned())),
-                )
-                .collect();
-        ui.horizontal_wrapped(|ui| {
-            for (tab_scope, label) in &scopes {
-                let configured = match tab_scope {
-                    None => !self.chat_accounts.is_empty(),
-                    Some(platform) => self.chat_accounts.iter().any(|a| {
-                        rivulet_core::chat_info_platform_of_chat(a.platform) == Some(*platform)
-                    }),
-                };
-                let selected = self.chat_info_scope == *tab_scope;
-                let button = if selected {
-                    egui::Button::new(egui::RichText::new(label.clone()).strong())
-                } else {
-                    egui::Button::new(label.clone())
-                };
-                if ui.add_enabled(configured, button).clicked() {
-                    self.chat_info_scope = *tab_scope;
-                }
-            }
-        });
-        match scope {
-            None => {
-                // All-platforms view: one row per configured platform, each
-                // editing that platform's own drafts.
-                for platform in rivulet_core::InfoPlatform::ALL {
-                    let configured = self.chat_accounts.iter().any(|a| {
-                        rivulet_core::chat_info_platform_of_chat(a.platform) == Some(platform)
-                    });
-                    if !configured {
-                        continue;
-                    }
-                    let idx = platform.index();
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(egui::RichText::new(format!("{}:", platform.label())).strong());
-                        ui.label(self.tr("chat_info_field_title"));
-                        let title_hint = self.tr("chat_info_hint_title").to_owned();
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.chat_info_title[idx])
-                                .hint_text(title_hint)
-                                .desired_width(field_width),
-                        );
-                        ui.label(self.tr("chat_info_field_game"));
-                        let game_hint = self.tr("chat_info_hint_game").to_owned();
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.chat_info_game[idx])
-                                .hint_text(game_hint)
-                                .desired_width(field_width),
-                        );
-                    });
-                }
-                ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .add_enabled(
-                            !self.chat_info_busy && !self.chat_accounts.is_empty(),
-                            egui::Button::new(self.tr("chat_info_apply_all")),
-                        )
-                        .clicked()
-                    {
-                        self.apply_chat_stream_info(None);
-                    }
-                    if self.chat_info_busy {
-                        ui.spinner();
-                        ui.label(self.tr("chat_info_busy"));
-                    }
-                });
-            }
-            Some(platform) => {
-                let idx = platform.index();
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(self.tr("chat_info_field_title"));
-                    let title_hint = self.tr("chat_info_hint_title").to_owned();
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.chat_info_title[idx])
-                            .hint_text(title_hint)
-                            .desired_width(field_width),
-                    );
-                });
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(self.tr("chat_info_field_game"));
-                    let game_hint = self.tr("chat_info_hint_game").to_owned();
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.chat_info_game[idx])
-                            .hint_text(game_hint)
-                            .desired_width(field_width),
-                    );
-                });
-                ui.horizontal_wrapped(|ui| {
-                    let label =
-                        self.tr_fmt("chat_info_apply_platform", &[platform.label().to_owned()]);
-                    if ui
-                        .add_enabled(!self.chat_info_busy, egui::Button::new(label))
-                        .clicked()
-                    {
-                        self.apply_chat_stream_info(Some(platform));
-                    }
-                    if self.chat_info_busy {
-                        ui.spinner();
-                        ui.label(self.tr("chat_info_busy"));
-                    }
-                });
-            }
-        }
-        if let Some(error) = &self.chat_info_error {
-            let colors = theme::StatusColors::for_ui(ui);
-            ui.colored_label(colors.warning, error.clone());
-        }
-        if !self.chat_info_outcomes.is_empty() {
-            let colors = theme::StatusColors::for_ui(ui);
-            ui.horizontal_wrapped(|ui| {
-                for (platform, outcome) in &self.chat_info_outcomes {
-                    let (text, color) = if outcome.is_ok() {
-                        (self.tr("chat_info_updated").to_owned(), colors.success)
-                    } else {
-                        (
-                            match outcome {
-                                rivulet_core::InfoUpdateOutcome::Failed(message) => {
-                                    format!("{}: {}", platform.label(), message)
-                                }
-                                _ => platform.label().to_owned(),
-                            },
-                            colors.warning,
-                        )
-                    };
-                    ui.colored_label(color, text);
-                }
-            });
-        }
-
-        // Connect/disconnect applies to every configured account at once;
-        // the aggregate status line summarizes the multi-worker state.
-        ui.horizontal_wrapped(|ui| {
-            let state = self.chat_state;
-            let is_connected = state == rivulet_core::ChatConnState::Connected;
-            if is_connected {
-                if ui.button(self.tr("chat_disconnect")).clicked() {
-                    self.chat_action_pending = Some(ChatAction::Disconnect);
-                }
-            } else if ui.button(self.tr("chat_connect")).clicked() {
-                self.chat_action_pending = Some(ChatAction::Connect);
-            }
-            let conn_text = match state {
-                rivulet_core::ChatConnState::Connected => self.tr("chat_state_connected"),
-                rivulet_core::ChatConnState::Disconnected => self.tr("chat_state_disconnected"),
-                rivulet_core::ChatConnState::Off => self.tr("chat_state_off"),
-            };
-            ui.colored_label(
-                if is_connected {
-                    theme::StatusColors::for_ui(ui).success
-                } else {
-                    ui.visuals().weak_text_color()
-                },
-                conn_text,
-            );
-            ui.small(self.tr("chat_multi_hint"));
-        });
-        ui.add_space(4.0);
-
-        // Alerts: the local ingestion queue is surfaced as chat entries. The
-        // optional loopback webhook receiver (Settings) feeds the same queue;
-        // the preview button adds one deterministic sample per alert kind so
-        // the streamer can check the dock layout offline and GUI tests verify
-        // the wiring.
-        ui.horizontal_wrapped(|ui| {
-            if ui.button(self.tr("alert_preview_button")).clicked() {
-                self.alert_preview_dirty = true;
-            }
-            ui.small(self.tr("alert_dock_hint"));
-        });
-
-        // Twitch-only server requirement surfaced as soon as a worker sees
-        // the notice: the bot account must be phone-verified before it can
-        // send. Shown until reconnect so the streamer fixes the account.
-        if self
-            .chat_worker_multi
-            .as_ref()
-            .is_some_and(|w| w.phone_verification_required())
-        {
-            let colors = theme::StatusColors::for_ui(ui);
-            ui.colored_label(colors.warning, self.tr("chat_phone_verification"));
-        }
-
-        // A spent YouTube API budget is a budget state, not a broken setup:
-        // the reader keeps working and the notice says so.
-        if self
-            .chat_worker_multi
-            .as_ref()
-            .is_some_and(rivulet_core::MultiChat::any_quota_exhausted)
-        {
-            let colors = theme::StatusColors::for_ui(ui);
-            ui.colored_label(colors.warning, self.tr("chat_youtube_read_only"));
-        }
-
-        // Message list (newest at the bottom, autoscroll to the last
-        // message). Each line carries a platform badge from the tag the
-        // parsers set, so combined traffic stays attributable; alerts keep
-        // their platform when the ingestion source provides one.
-        let reply_arrow = "\u{21a9}";
-        let reply_tooltip = self.tr("chat_reply_tooltip").to_owned();
-        let messages = std::mem::take(&mut self.chat_messages);
-        let total = messages.len();
-        let mut scroll_to_bottom = false;
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .stick_to_bottom(true)
-            .max_height(max_list_height)
-            .show(ui, |ui| {
-                for message in &messages {
-                    let mut text = egui::RichText::new(message.user.as_str()).strong();
-                    if let Some(rgb) = message.color.as_deref().and_then(color_to_egui) {
-                        text = text.color(rgb);
-                    }
-                    if message.broadcaster {
-                        text = text.underline();
-                    }
-                    ui.horizontal_wrapped(|ui| {
-                        if let Some(platform) = message.platform {
-                            ui.small(egui::RichText::new(format!("[{}]", platform.label())));
-                        }
-                        // Twitch Shared Chat: messages duplicated from another
-                        // participating channel carry `source-room-id`; badge
-                        // them so viewers can be attributed to their origin.
-                        if let Some(source_room) = message.source_room_id.as_deref() {
-                            // Resolve the numeric room id to a channel login
-                            // in the background (cached); until the result
-                            // lands the raw id renders — same shape, honest
-                            // fallback.
-                            if let Some(label) = self.shared_room_badge(source_room) {
-                                ui.small(egui::RichText::new(format!("[\u{21aa} {label}]")))
-                                    .on_hover_text(
-                                        self.tr_fmt("chat_shared_chat_source_tooltip", &[label]),
-                                    );
-                            }
-                        }
-                        ui.label(text);
-                        if message.action {
-                            ui.label(egui::RichText::new(format!("*{}", message.text)).italics());
-                        } else {
-                            ui.label(&message.text);
-                        }
-                        // Twitch messages carry an `id=...` tag; offer a
-                        // threaded reply so the bot answers that exact line.
-                        if let Some(msg_id) = &message.id {
-                            if theme::icon_button(ui, reply_arrow)
-                                .on_hover_text(&reply_tooltip)
-                                .clicked()
-                            {
-                                self.chat_reply_target = Some((
-                                    message.user.clone(),
-                                    message
-                                        .platform
-                                        .unwrap_or(rivulet_core::ChatPlatform::Twitch),
-                                    msg_id.clone(),
-                                ));
-                            }
-                        }
-                    });
-                }
-                if total > 0 {
-                    scroll_to_bottom = true;
-                }
-            });
-        if scroll_to_bottom {
-            // Keep the newest message visible; the stick_to_bottom option
-            // already handles autoscroll while the user is at the bottom.
-        }
-        self.chat_messages = messages;
-        if self.chat_messages.is_empty() && self.chat_state != rivulet_core::ChatConnState::Off {
-            ui.small(self.tr("chat_empty"));
-        }
-
-        // Send input: a broadcast goes to every capable account at once.
-        // Enabled while any worker is connected *and* able to send right now
-        // (per-account readiness, credentials and rate limits are enforced
-        // per platform; partial failures are reported below). Capability is
-        // asked of the workers rather than guessed from the platform list, so
-        // a read-only YouTube account keeps the input hidden while a fully
-        // configured one gets it.
-        let any_capable = !self.chat_sendable_platforms().is_empty();
-        let can_send = self.chat_state == rivulet_core::ChatConnState::Connected && any_capable;
-        if can_send {
-            // When a reply target is armed, a banner names the message being
-            // answered and the Send button enqueues a threaded reply instead
-            // of a plain chat message.
-            let reply_user = self
-                .chat_reply_target
-                .as_ref()
-                .map(|(user, _, _)| user.clone());
-            if let Some(user) = reply_user {
-                let reply_label = self.tr_fmt("chat_reply_to", &[user]);
-                let reply_cancel = self.tr("chat_reply_cancel").to_owned();
-                ui.horizontal_wrapped(|ui| {
-                    ui.small(egui::RichText::new(format!("\u{21a9} {reply_label}")).italics());
-                    if theme::icon_button(ui, "\u{2715}")
-                        .on_hover_text(reply_cancel)
-                        .clicked()
-                    {
-                        self.cancel_chat_reply();
-                    }
-                });
-            }
-            // Send-budget line directly above the input: shows the tightest
-            // budget across accounts, so throttling is visible *before* a
-            // send is silently dropped on any platform. Rendered as an
-            // explicitly wrapping label so a long German notice can never be
-            // clipped at the right edge of a narrow dock column.
-            if let Some((remaining, capacity, window_secs, platform)) =
-                self.chat_rate_limit_detail()
-            {
-                let colors = theme::StatusColors::for_ui(ui);
-                let budget = remaining.floor().max(0.0) as u64;
-                let cap = capacity as u64;
-                let tooltip = self.tr_fmt(
-                    "chat_rate_window",
-                    &[
-                        capacity.to_string(),
-                        window_secs.to_string(),
-                        platform.to_owned(),
-                    ],
-                );
-                if remaining < 1.0 {
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(self.tr("chat_rate_limited"))
-                                .small()
-                                .color(colors.warning),
-                        )
-                        .wrap(),
-                    )
-                    .on_hover_text(tooltip);
-                } else {
-                    let low = budget <= cap.saturating_div(4);
-                    let color = if low {
-                        colors.warning
-                    } else {
-                        ui.visuals().weak_text_color()
-                    };
-                    let label =
-                        self.tr_fmt("chat_rate_budget", &[budget.to_string(), cap.to_string()]);
-                    ui.add(
-                        egui::Label::new(egui::RichText::new(label).small().color(color)).wrap(),
-                    )
-                    .on_hover_text(tooltip);
-                }
-            }
-            // Per-platform outcome of the last broadcast (visible until the
-            // next send): rejected legs are named so a read-only or
-            // rate-limited account never fails silently.
-            if !self.chat_last_send_outcomes.is_empty() {
-                let failed: Vec<&str> = self
-                    .chat_last_send_outcomes
-                    .iter()
-                    .filter(|(_, ok)| !ok)
-                    .map(|(p, _)| p.label())
-                    .collect();
-                if !failed.is_empty() {
-                    let colors = theme::StatusColors::for_ui(ui);
-                    let detail = self.tr_fmt("chat_send_partial", &[failed.join(", ")]);
-                    ui.add(
-                        egui::Label::new(egui::RichText::new(detail).small().color(colors.warning))
-                            .wrap(),
-                    );
-                }
-            }
-            let send_hint = self.tr("chat_send_hint");
-            let send_button = self.tr("chat_send");
-            ui.horizontal_wrapped(|ui| {
-                let input = ui.add(
-                    egui::TextEdit::singleline(&mut self.chat_input)
-                        .hint_text(send_hint)
-                        .desired_width((ui.available_width() - 70.0).max(120.0)),
-                );
-                let enter_pressed =
-                    input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if enter_pressed || theme::accent_button(ui, send_button).clicked() {
-                    self.submit_chat_input();
-                }
-            });
-        } else if !any_capable && !self.chat_accounts.is_empty() {
-            ui.small(self.tr("chat_read_only"));
-        } else {
-            ui.small(self.tr("chat_send_locked"));
-        }
-    }
-
-    /// Empty the alerts dock list and the pending ingestion queue (the
-    /// dock's Clear button; a standalone helper so tests can exercise it).
-    fn clear_alert_events(&mut self) {
-        self.alert_events.clear();
-        self.alert_ingest.drain();
-    }
-
-    /// Render the dedicated alerts dock: every drained alert event from all
-    /// ingestion sources (loopback webhook receiver, outbound EventSub,
-    /// preview) in one live, bottom-anchored list. Each line carries the
-    /// localized, provider-neutral alert text and the platform badge from
-    /// the event's origin tag, so multi-platform traffic stays attributable.
-    fn draw_alerts_dock(&mut self, ui: &mut egui::Ui, max_list_height: f32) {
-        ui.add_space(8.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.label(egui::RichText::new(self.tr("alerts_dock_title")).strong());
-            if ui.small_button(self.tr("alerts_dock_clear")).clicked() {
-                self.clear_alert_events();
-            }
-        });
-        ui.small(self.tr("alerts_dock_hint"));
-        ui.separator();
-
-        let events = std::mem::take(&mut self.alert_events);
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .stick_to_bottom(true)
-            .max_height(max_list_height)
-            .show(ui, |ui| {
-                for message in &events {
-                    let mut text = egui::RichText::new(message.user.as_str()).strong();
-                    if let Some(rgb) = message.color.as_deref().and_then(color_to_egui) {
-                        text = text.color(rgb);
-                    }
-                    ui.horizontal_wrapped(|ui| {
-                        if let Some(platform) = message.platform {
-                            ui.small(egui::RichText::new(format!("[{}]", platform.label())));
-                        }
-                        ui.label(text);
-                        ui.label(egui::RichText::new(&message.text).italics());
-                    });
-                }
-            });
-        self.alert_events = events;
-        if self.alert_events.is_empty() {
-            ui.small(self.tr("alerts_dock_empty"));
-        }
-    }
-
     /// The VodTrack derived from the Stream view's selectors (issue #78).
     /// `enabled` without `recorded` is normalized to inactive by
     /// `VodTrack::active()`, but the UI keeps both flags explicit so the
     /// leakage-safety rule stays visible instead of silently flipping bits.
     fn stream_vod_track(&self) -> VodTrack {
         VodTrack::new(self.stream_vod_enabled).with_recorded(self.stream_vod_recorded)
-    }
-
-    fn handle_stream_key_actions(&mut self) {
-        let account = self.stream_platform.label();
-        let store = rivulet_core::StreamKeyStore::default();
-        if self.stream_key_save_requested {
-            self.stream_key_save_requested = false;
-            self.stream_key_store_status = Some(match store.save(account, &self.stream_key) {
-                Ok(()) => self.tr("stream_key_saved").to_owned(),
-                Err(_) => self.tr("stream_key_store_unavailable").to_owned(),
-            });
-        }
-        if self.stream_key_delete_requested {
-            self.stream_key_delete_requested = false;
-            self.stream_key_store_status = Some(match store.delete(account) {
-                Ok(()) => self.tr("stream_key_deleted").to_owned(),
-                Err(_) => self.tr("stream_key_store_unavailable").to_owned(),
-            });
-        }
-    }
-
-    /// Platform + preset combo boxes of the Stream workspace action bar.
-    /// Extracted so the wide (right-aligned button) and the narrow (wrapped)
-    /// action-bar layouts share the same selectors.
-    fn draw_stream_platform_preset_selectors(&mut self, ui: &mut egui::Ui) {
-        let mut platform = self.stream_platform;
-        egui::ComboBox::from_id_salt("stream_platform")
-            .selected_text(platform.label())
-            .show_ui(ui, |ui| {
-                for candidate in [
-                    StreamPlatform::Twitch,
-                    StreamPlatform::YouTube,
-                    StreamPlatform::Kick,
-                    StreamPlatform::Custom,
-                ] {
-                    if ui
-                        .selectable_value(&mut platform, candidate, candidate.label())
-                        .clicked()
-                    {
-                        self.stream_platform = candidate;
-                        if let Some(url) = candidate.default_ingest_url() {
-                            self.stream_ingest_url = url.to_owned();
-                        }
-                    }
-                }
-            });
-        egui::ComboBox::from_id_salt("stream_preset")
-            .selected_text(self.stream_preset.label())
-            .show_ui(ui, |ui| {
-                for preset in StreamPreset::all() {
-                    ui.selectable_value(&mut self.stream_preset, *preset, preset.label());
-                }
-            });
     }
 
     /// Start/stop streaming button of the Stream workspace action bar.
@@ -12407,273 +8764,6 @@ impl RivuletApp {
                 self.stream_status_message = Some(self.tr("stream_status_connecting").to_owned());
             }
         }
-    }
-
-    fn draw_stream_view(&mut self, ui: &mut egui::Ui, colors: &theme::StatusColors) {
-        self.handle_stream_key_actions();
-
-        // Capture the usable viewport height before any widgets shrink the
-        // available space: the chat list is docked (bounded) on this page.
-        let chat_list_height = (ui.available_height() * 0.45).clamp(160.0, 460.0);
-
-        let configured = self.stream_configured();
-
-        // ── Action bar (Meld-style broadcast header): platform + preset on
-        //    the left, the prominent start/stop button on the right. On
-        //    narrow windows the bar wraps so the button stays reachable. ──
-        let action_bar_wraps = ui.available_width() < STREAM_WORKSPACE_NARROW_WIDTH;
-        if action_bar_wraps {
-            ui.horizontal_wrapped(|ui| {
-                self.draw_stream_platform_preset_selectors(ui);
-                self.draw_stream_start_stop_button(ui, configured);
-            });
-        } else {
-            ui.horizontal(|ui| {
-                self.draw_stream_platform_preset_selectors(ui);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    self.draw_stream_start_stop_button(ui, configured);
-                });
-            });
-        }
-        if !configured && !self.engine.is_streaming() {
-            ui.colored_label(colors.warning, self.tr("stream_configure_first"));
-        }
-        if let Some(message) = &self.stream_status_message {
-            ui.colored_label(colors.info, message);
-        }
-        if let Some(result) = &self.stream_probe_result {
-            ui.label(match result {
-                StreamProbeResult::Reachable => self.tr("stream_probe_reachable"),
-                StreamProbeResult::Rejected(_) => self.tr("stream_probe_rejected"),
-                StreamProbeResult::Unavailable(_) => self.tr("stream_probe_unavailable"),
-            });
-        }
-
-        // ── Details: ingest URL, stream key, connection test, assistant.
-        //    Hidden behind a collapsed header so the start/stop action stays
-        //    one click away (automatically open while nothing is configured).
-        egui::CollapsingHeader::new(self.tr("stream_config"))
-            .id_salt("stream_config_details")
-            .default_open(!configured)
-            .show(ui, |ui| {
-                // Wrapped rows: on narrow windows the label/input/button
-                // rows flow onto a second line instead of clipping at the
-                // right edge (controls must stay reachable).
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(self.tr("stream_ingest"));
-                    ui.add_enabled(
-                        self.stream_platform == StreamPlatform::Custom,
-                        egui::TextEdit::singleline(&mut self.stream_ingest_url),
-                    );
-                });
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(self.tr("stream_key"));
-                    ui.add(egui::TextEdit::singleline(&mut self.stream_key).password(true));
-                    if !self.stream_key.is_empty() {
-                        ui.label(format!("••••{}", self.stream_key.chars().count().min(4)));
-                    }
-                });
-                ui.horizontal_wrapped(|ui| {
-                    if theme::accent_button(ui, self.tr("stream_key_save")).clicked() {
-                        self.stream_key_save_requested = true;
-                    }
-                    if ui.button(self.tr("stream_key_delete")).clicked() {
-                        self.stream_key_delete_requested = true;
-                    }
-                    if let Some(status) = &self.stream_key_store_status {
-                        ui.small(status);
-                    }
-                });
-                ui.horizontal_wrapped(|ui| {
-                    let probe_enabled =
-                        configured && !self.stream_probe_running && !self.engine.is_streaming();
-                    if ui
-                        .add_enabled(
-                            probe_enabled,
-                            egui::Button::new(self.tr("stream_test_connection")),
-                        )
-                        .clicked()
-                    {
-                        let url = self.stream_ingest_url.clone();
-                        self.stream_probe_running = true;
-                        self.stream_probe_result = None;
-                        self.stream_status_message =
-                            Some(self.tr("stream_probe_running").to_owned());
-                        let (tx, rx) = std::sync::mpsc::channel();
-                        std::thread::spawn(move || {
-                            let result = rivulet_core::stream::probe_ingest_reachability(
-                                &url,
-                                std::time::Duration::from_secs(5),
-                            );
-                            let _ = tx.send(result);
-                        });
-                        self.stream_probe_result =
-                            rx.recv_timeout(std::time::Duration::from_millis(1)).ok();
-                        if self.stream_probe_result.is_some() {
-                            self.stream_probe_running = false;
-                        }
-                    }
-                    if ui.button(self.tr("stream_setup_assistant")).clicked() {
-                        self.setup_wizard_open = true;
-                        self.setup_wizard_step = 0;
-                    }
-                    if self.setup_wizard_open {
-                        ui.label(self.tr("stream_setup_assistant_active"));
-                    }
-                });
-            });
-        ui.small(self.tr("stream_m3_note"));
-
-        // ── VOD track (issue #78): the copyright-safe third audio branch of
-        //    the dual-output recording. Two explicit checkboxes keep the
-        //    leakage-safety contract visible: `enabled` without `recorded`
-        //    never reaches the live ingest, and the active() gate means the
-        //    recording branch only appears when both are set. ──
-        egui::CollapsingHeader::new(self.tr("stream_vod_section"))
-            .id_salt("stream_vod_track")
-            .default_open(false)
-            .show(ui, |ui| {
-                let mut vod_enabled = self.stream_vod_enabled;
-                let mut vod_recorded = self.stream_vod_recorded;
-                ui.checkbox(&mut vod_enabled, self.tr("stream_vod_enabled"));
-                ui.add_enabled_ui(vod_enabled, |ui| {
-                    ui.checkbox(&mut vod_recorded, self.tr("stream_vod_recorded"));
-                });
-                self.stream_vod_enabled = vod_enabled;
-                self.stream_vod_recorded = vod_recorded;
-                ui.small(self.tr("stream_vod_hint"));
-                if !self.stream_vod_track().active() {
-                    ui.small(self.tr("stream_vod_inactive"));
-                }
-            });
-
-        // ── Restream targets (M6): additional platforms streamed
-        //    simultaneously via the multi-target fan-out. ──
-        self.draw_restream_section(ui);
-
-        // ── Auto-clip (M6): chat-driven replay saves on spike / !clip. ──
-        self.draw_auto_clip_section(ui);
-
-        // ── Workspace: chat dock (left) | alerts dock (middle) | stream
-        //    information (right). Both lists are bounded in height so they
-        //    behave like docked panels on this page rather than growing the
-        //    scroll area without end. On narrow windows the columns stack
-        //    vertically so the chat connect/send controls never clip
-        //    off-screen. ──
-        ui.separator();
-        if ui.available_width() >= STREAM_WORKSPACE_ALERTS_WIDTH {
-            ui.columns(3, |cols| {
-                self.draw_chat_dock(&mut cols[0], chat_list_height);
-                self.draw_alerts_dock(&mut cols[1], chat_list_height);
-                self.draw_stream_information_panel(&mut cols[2], colors);
-            });
-        } else {
-            self.draw_chat_dock(ui, chat_list_height);
-            ui.separator();
-            self.draw_alerts_dock(ui, chat_list_height);
-            ui.separator();
-            self.draw_stream_information_panel(ui, colors);
-        }
-
-        // ── Compact audio: master fader + VU and monitoring; the detailed
-        //    mixer (filters, EQ, per-track capture) stays in its own view. ──
-        #[cfg(target_os = "linux")]
-        self.draw_stream_audio_compact(ui, colors);
-        #[cfg(not(target_os = "linux"))]
-        {
-            ui.separator();
-            ui.small(self.tr("mixer_unavailable"));
-        }
-        // Inline per-source mixer strip (issue #154 Phase 2): the same shared
-        // strip as the Record view, consistent per the design doc.
-        self.draw_inline_audio_mixer(ui);
-
-        self.draw_stream_setup_wizard(ui);
-    }
-
-    /// Right-hand column of the Stream workspace: stream health, target
-    /// telemetry and the Discord presence card.
-    fn draw_stream_information_panel(&mut self, ui: &mut egui::Ui, colors: &theme::StatusColors) {
-        ui.add_space(4.0);
-        ui.label(egui::RichText::new(self.tr("stream_information")).strong());
-        ui.separator();
-        self.draw_stream_health_panel(ui, *colors);
-        ui.small(self.tr("stream_health_help"));
-        self.draw_presence_status(ui);
-    }
-
-    /// Compact output/monitoring section at the bottom of the Stream
-    /// workspace: monitoring toggles, monitor volume, master fader with the
-    /// output VU meter, plus a shortcut into the full audio mixer view.
-    /// (The audio mixer — and its fields — are Linux-only; other platforms
-    /// render an "unavailable" hint instead.)
-    #[cfg(target_os = "linux")]
-    fn draw_stream_audio_compact(&mut self, ui: &mut egui::Ui, colors: &theme::StatusColors) {
-        ui.separator();
-        ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.label(egui::RichText::new(self.tr("stream_output_monitoring")).strong());
-            if ui.button(self.tr("stream_open_mixer")).clicked() {
-                self.view = AppView::Mixer;
-            }
-        });
-
-        let mut sys_mon = self.system_monitor;
-        let mut mic_mon = self.mic_monitor;
-        ui.horizontal_wrapped(|ui| {
-            ui.checkbox(&mut sys_mon, self.tr("monitoring_system"));
-            ui.checkbox(&mut mic_mon, self.tr("monitoring_microphone"));
-            let mut mon_vol = self.monitor_volume;
-            if ui
-                .add(egui::Slider::new(&mut mon_vol, 0.0..=1.0).text(self.tr("monitoring_volume")))
-                .changed()
-            {
-                self.monitor_volume = mon_vol;
-                if let Some(audio) = &self.audio {
-                    audio.set_monitor_volume(mon_vol);
-                }
-            }
-        });
-        if sys_mon != self.system_monitor || mic_mon != self.mic_monitor {
-            self.system_monitor = sys_mon;
-            self.mic_monitor = mic_mon;
-            if self.audio_preview {
-                self.start_audio_capture();
-            }
-        }
-
-        ui.horizontal_wrapped(|ui| {
-            ui.label(egui::RichText::new(self.tr("master_output")).strong());
-            let mut master_vol = self.master_volume;
-            if ui
-                .add(egui::Slider::new(&mut master_vol, 0.0..=1.0).text(self.tr("master_volume")))
-                .changed()
-            {
-                self.master_volume = master_vol;
-                if let Some(audio) = &self.audio {
-                    audio.set_master_volume(master_vol);
-                }
-            }
-            // Master output VU meter (level of the whole mix after the master
-            // volume is applied).
-            let peak = f32::from_bits(self.audio_peak.load(Ordering::SeqCst)).clamp(0.0, 1.0);
-            let db = if peak > 0.0 {
-                20.0 * peak.log10()
-            } else {
-                -96.0
-            };
-            ui.add(
-                egui::ProgressBar::new(peak)
-                    .desired_width(180.0)
-                    .text(self.tr_fmt("output_vu", &[format!("{db:.1}")])),
-            );
-            if let Some(status) = &self.audio_status {
-                ui.colored_label(colors.error, status);
-            }
-            if let Some(warning) = &self.audio_warning {
-                ui.colored_label(colors.warning, warning);
-            }
-        });
     }
 
     /// Render the region capture editor (preview with drag selection,
@@ -12838,37 +8928,6 @@ impl RivuletApp {
         };
         if !self.region_editor_open {
             self.region_preview_error = None;
-        }
-    }
-
-    /// Handle the queued update actions (check / download / install).
-    fn handle_update_actions(&mut self, ctx: egui::Context) {
-        let busy = matches!(
-            self.update_ui_snapshot(),
-            UpdateUi::Checking | UpdateUi::Downloading { .. } | UpdateUi::Installing(_)
-        );
-
-        if !self.update_auto_checked && !busy {
-            self.update_auto_checked = true;
-            self.spawn_update_check(ctx.clone());
-        }
-        if self.update_check_clicked && !busy {
-            self.update_check_clicked = false;
-            self.spawn_update_check(ctx.clone());
-        }
-        if self.update_download_clicked && !busy {
-            self.update_download_clicked = false;
-            if let UpdateUi::Available(info) = self.update_ui_snapshot() {
-                if let Some(asset) = info.asset {
-                    self.spawn_update_download(ctx.clone(), asset, info.tag, info.version);
-                }
-            }
-        }
-        if self.update_install_clicked && !busy {
-            self.update_install_clicked = false;
-            if let UpdateUi::Downloaded { path, version } = self.update_ui_snapshot() {
-                self.spawn_update_install(ctx, path, version);
-            }
         }
     }
 
@@ -13535,501 +9594,7 @@ impl eframe::App for RivuletApp {
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     // Hotkey hints (only on the Record view)
-                    if self.view == AppView::Record {
-                        self.draw_recording_preview_panel(ui);
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "Hotkeys: {} [{}] · {} [{}] · {} [{}] · {} [{}]",
-                                    self.tr("hotkey_record"),
-                                    self.hotkeys.label_for("record"),
-                                    self.tr("hotkey_pause"),
-                                    self.hotkeys.label_for("pause"),
-                                    self.tr("hotkey_mute"),
-                                    self.hotkeys.label_for("mute"),
-                                    self.tr("hotkey_save_replay"),
-                                    self.hotkeys.label_for("save_replay"),
-                                ))
-                                .small()
-                                .color(colors.hint),
-                            );
-                        });
-                        ui.add_space(4.0);
-                    }
-
-                    #[cfg(target_os = "windows")]
-                    if self.view == AppView::Record {
-                        ui.add_space(10.0);
-                        ui.label(egui::RichText::new(self.tr("windows_screen_recording")).strong());
-                        if self.is_windows_recording || self.is_aux_recording {
-                            ui.horizontal(|ui| {
-                                let stop_label = format!("⏹ {}", self.tr("stop_recording"));
-                                let stop_response = theme::accent_button(ui, stop_label);
-                                if stop_response.clicked() {
-                                    if self.is_aux_recording {
-                                        self.stop_aux_recording();
-                                    } else {
-                                        self.stop_windows_recording();
-                                    }
-                                    self.is_paused = false;
-                                    self.is_muted = false;
-                                }
-                                let pause_label = if self.is_paused {
-                                    format!("▶ {}", self.tr("resume_recording"))
-                                } else {
-                                    format!("⏸ {}", self.tr("pause_recording"))
-                                };
-                                let pause_response = theme::accent_button(ui, pause_label);
-                                if pause_response.clicked() {
-                                    self.is_paused = !self.is_paused;
-                                }
-                                let mute_label = if self.is_muted {
-                                    format!("🔊 {}", self.tr("unmute_recording"))
-                                } else {
-                                    format!("🔇 {}", self.tr("mute_recording"))
-                                };
-                                let mute_response = theme::accent_button(ui, mute_label);
-                                if mute_response.clicked() {
-                                    self.is_muted = !self.is_muted;
-                                }
-                            });
-                            if self.is_paused {
-                                ui.label(
-                                    egui::RichText::new(self.tr("paused"))
-                                        .color(colors.warning)
-                                        .strong(),
-                                );
-                            }
-                            if self.is_muted {
-                                ui.label(
-                                    egui::RichText::new(self.tr("muted"))
-                                        .color(colors.info)
-                                        .strong(),
-                                );
-                            }
-                            ui.label(self.metrics_line());
-                            // Capture backend indicator (G2): show which backend is
-                            // active and whether the recording fell back from DXGI
-                            // Desktop Duplication to Windows Graphics Capture.
-                            if let Some(status) = &self.capture_backend {
-                                let (key, reason) = status.ui_key();
-                                let label = match reason {
-                                    Some(r) if !r.is_empty() => self.tr_fmt(key, &[r.to_string()]),
-                                    _ => self.tr(key).to_string(),
-                                };
-                                let color = match status.active {
-                                    BackendKind::DesktopDuplication => colors.success,
-                                    BackendKind::VulkanLayer => colors.success,
-                                    BackendKind::OpenGLHook => colors.success,
-                                    BackendKind::PipeWirePortal => colors.success,
-                                    BackendKind::WindowsGraphicsCapture => colors.warning,
-                                    BackendKind::None => colors.hint,
-                                };
-                                ui.label(egui::RichText::new(label).color(color).strong());
-                            }
-                        } else {
-                            ui.horizontal(|ui| {
-                                ui.label(self.tr("source"));
-                                egui::ComboBox::from_id_salt("monitor_select")
-                                    .selected_text(
-                                        self.monitor_label().unwrap_or_else(|| {
-                                            self.tr("select_monitor").to_string()
-                                        }),
-                                    )
-                                    .show_ui(ui, |ui| {
-                                        for (i, monitor) in self.monitors.iter().enumerate() {
-                                            if ui
-                                                .selectable_label(
-                                                    self.selected_monitor_idx == Some(i),
-                                                    monitor.name().unwrap_or_else(|_| {
-                                                        self.tr("unknown_monitor").to_string()
-                                                    }),
-                                                )
-                                                .clicked()
-                                            {
-                                                if self.selected_monitor_idx != Some(i) {
-                                                    self.region = CaptureRegion::full(
-                                                        monitor.width().unwrap_or(0),
-                                                        monitor.height().unwrap_or(0),
-                                                    );
-                                                }
-                                                self.selected_monitor_idx = Some(i);
-                                                self.selected_window_idx = None;
-                                            }
-                                        }
-                                    });
-                                let window_entries = windows_on_selected_monitor(
-                                    &self.windows,
-                                    &self.monitors,
-                                    self.selected_monitor_idx,
-                                );
-                                egui::ComboBox::from_id_salt("window_select")
-                                    .selected_text(
-                                        self.selected_window_idx
-                                            .and_then(|idx| self.windows.get(idx))
-                                            .map(|w| w.title().unwrap_or_default())
-                                            .unwrap_or_else(|| {
-                                                self.tr("select_window").to_string()
-                                            }),
-                                    )
-                                    .show_ui(ui, |ui| {
-                                        for (i, window) in &window_entries {
-                                            if ui
-                                                .selectable_label(
-                                                    self.selected_window_idx == Some(*i),
-                                                    window.title().unwrap_or_default(),
-                                                )
-                                                .clicked()
-                                            {
-                                                self.selected_window_idx = Some(*i);
-                                                // Region capture only applies to
-                                                // monitor capture; window capture is
-                                                // always full-window.
-                                                self.region_enabled = false;
-                                            }
-                                        }
-                                    });
-                                if ui
-                                    .button("🔄")
-                                    .on_hover_text(self.tr("refresh_sources"))
-                                    .clicked()
-                                {
-                                    self.refresh_capture_sources();
-                                    self.refresh_camera_devices();
-                                    self.refresh_game_windows();
-                                    #[cfg(target_os = "windows")]
-                                    self.refresh_installed_games();
-                                }
-                            });
-                            // Camera source selection
-                            ui.horizontal(|ui| {
-                                ui.label(self.tr("camera_source"));
-                                egui::ComboBox::from_id_salt("camera_select")
-                                    .selected_text(
-                                        self.selected_camera_idx
-                                            .and_then(|idx| self.camera_devices.get(idx))
-                                            .map(|c| c.name.clone())
-                                            .unwrap_or_else(|| {
-                                                self.tr("select_camera").to_string()
-                                            }),
-                                    )
-                                    .show_ui(ui, |ui| {
-                                        for (i, device) in self.camera_devices.iter().enumerate() {
-                                            if ui
-                                                .selectable_label(
-                                                    self.selected_camera_idx == Some(i),
-                                                    &device.name,
-                                                )
-                                                .clicked()
-                                            {
-                                                self.selected_camera_idx = Some(i);
-                                                self.selected_monitor_idx = None;
-                                                self.selected_window_idx = None;
-                                                self.selected_game_window_idx = None;
-                                            }
-                                        }
-                                    });
-                            });
-                            // Game capture toggle + window selection + live preview
-                            self.update_game_preview(ui.ctx());
-                            ui.horizontal(|ui| {
-                                let gc_label = self.tr("game_capture");
-                                ui.checkbox(&mut self.use_game_capture, gc_label);
-                                if self.use_game_capture {
-                                    egui::ComboBox::from_id_salt("game_window_select")
-                                        .selected_text(
-                                            self.selected_game_window_idx
-                                                .and_then(|idx| self.game_windows.get(idx))
-                                                .map(|w| w.title.clone())
-                                                .unwrap_or_else(|| {
-                                                    self.tr("select_game_window").to_string()
-                                                }),
-                                        )
-                                        .show_ui(ui, |ui| {
-                                            for (i, window) in self.game_windows.iter().enumerate()
-                                            {
-                                                if ui
-                                                    .selectable_label(
-                                                        self.selected_game_window_idx == Some(i),
-                                                        &window.title,
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    self.selected_game_window_idx = Some(i);
-                                                    self.selected_monitor_idx = None;
-                                                    self.selected_window_idx = None;
-                                                    self.selected_camera_idx = None;
-                                                }
-                                            }
-                                        });
-                                    ui.separator();
-                                    // Manual refresh of the window list (also refreshed
-                                    // live while the picker is open).
-                                    if ui
-                                        .button("🔄")
-                                        .on_hover_text(self.tr("refresh_game_windows"))
-                                        .clicked()
-                                    {
-                                        self.refresh_game_windows();
-                                    }
-                                }
-                            });
-                            // Live thumbnail of the selected game window, so the
-                            // user can verify the correct window is targeted before
-                            // recording starts (refreshes every ~500ms).
-                            if self.use_game_capture {
-                                if let Some(preview) = &self.game_preview {
-                                    let scale = (ui.available_width().min(360.0)
-                                        / preview.width.max(1) as f32)
-                                        .min(0.5);
-                                    let size = egui::vec2(
-                                        preview.width as f32 * scale,
-                                        preview.height as f32 * scale,
-                                    );
-                                    let (rect, _) =
-                                        ui.allocate_exact_size(size, egui::Sense::hover());
-                                    let alpha = theme::preview_fade_alpha(
-                                        ui.ctx(),
-                                        egui::Id::new("game_preview_fade"),
-                                        true,
-                                    );
-                                    let tint =
-                                        egui::Color32::from_white_alpha((alpha * 255.0) as u8);
-                                    let uv = egui::Rect::from_min_max(
-                                        egui::pos2(0.0, 0.0),
-                                        egui::pos2(1.0, 1.0),
-                                    );
-                                    ui.painter().image(preview.texture.id(), rect, uv, tint);
-                                    ui.label(
-                                        egui::RichText::new(self.tr("game_preview_title"))
-                                            .small()
-                                            .color(colors.hint),
-                                    );
-                                } else if let Some(err) = &self.game_preview_error {
-                                    ui.colored_label(colors.warning, err);
-                                } else if self.selected_game_window_idx.is_some() {
-                                    ui.colored_label(colors.hint, self.tr("game_preview_loading"));
-                                }
-                            }
-                            // Region capture controls (monitor capture only)
-                            ui.horizontal(|ui| {
-                                let monitor_selected = self.selected_monitor_idx.is_some();
-                                let capture_region_label = self.tr("capture_region");
-                                ui.add_enabled(
-                                    monitor_selected,
-                                    egui::Checkbox::new(
-                                        &mut self.region_enabled,
-                                        capture_region_label,
-                                    ),
-                                );
-                                if ui
-                                    .add_enabled(
-                                        monitor_selected && self.region_enabled,
-                                        egui::Button::new(self.tr("region_select")),
-                                    )
-                                    .clicked()
-                                {
-                                    self.open_region_editor(ui.ctx());
-                                }
-                                if monitor_selected && self.region_enabled {
-                                    let r = self.region;
-                                    ui.label(self.tr_fmt(
-                                        "region_status",
-                                        &[
-                                            r.width.to_string(),
-                                            r.height.to_string(),
-                                            r.x.to_string(),
-                                            r.y.to_string(),
-                                        ],
-                                    ));
-                                }
-                            });
-                            let source_selected = self.selected_monitor_idx.is_some()
-                                || self.selected_window_idx.is_some()
-                                || self.selected_camera_idx.is_some()
-                                || (self.use_game_capture
-                                    && self.selected_game_window_idx.is_some());
-                            ui.horizontal(|ui| {
-                                ui.label(self.tr("video_codec"));
-                                egui::ComboBox::from_id_salt("windows_codec_select")
-                                    .selected_text(self.selected_codec.label())
-                                    .show_ui(ui, |ui| {
-                                        for codec in [
-                                            rivulet_core::VideoCodec::H264,
-                                            rivulet_core::VideoCodec::H265,
-                                            rivulet_core::VideoCodec::VP9,
-                                        ] {
-                                            if ui
-                                                .selectable_label(
-                                                    self.selected_codec == codec,
-                                                    codec.label(),
-                                                )
-                                                .clicked()
-                                            {
-                                                self.selected_codec = codec;
-                                            }
-                                        }
-                                    });
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label(self.tr("recording_container"));
-                                egui::ComboBox::from_id_salt("windows_container_select")
-                                    .selected_text(self.selected_container.label())
-                                    .show_ui(ui, |ui| {
-                                        for container in [
-                                            rivulet_core::RecordingContainer::Mp4,
-                                            rivulet_core::RecordingContainer::Mkv,
-                                            rivulet_core::RecordingContainer::Mov,
-                                            rivulet_core::RecordingContainer::MpegTs,
-                                        ] {
-                                            if ui
-                                                .selectable_label(
-                                                    self.selected_container == container,
-                                                    container.label(),
-                                                )
-                                                .clicked()
-                                            {
-                                                self.selected_container = container;
-                                            }
-                                        }
-                                    });
-                            });
-                            let auto_remux_label = self.tr("auto_remux");
-                            ui.horizontal(|ui| {
-                                ui.checkbox(&mut self.auto_remux, auto_remux_label);
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label(self.tr("split_after"));
-                                ui.add(
-                                    egui::DragValue::new(&mut self.split_seconds).range(0..=3600),
-                                );
-                                ui.label(self.tr("seconds"));
-                            });
-                            ui.separator();
-                            let rate_mode_label = self.tr("rate_mode");
-                            ui.horizontal(|ui| {
-                                ui.label(rate_mode_label);
-                                egui::ComboBox::from_id_salt("windows_rate_mode_select")
-                                    .selected_text(self.rate_mode.label())
-                                    .show_ui(ui, |ui| {
-                                        for mode in [
-                                            rivulet_core::RateControlMode::Cbr,
-                                            rivulet_core::RateControlMode::Vbr,
-                                            rivulet_core::RateControlMode::Cq,
-                                            rivulet_core::RateControlMode::CqVbr,
-                                        ] {
-                                            ui.selectable_value(
-                                                &mut self.rate_mode,
-                                                mode,
-                                                mode.label(),
-                                            )
-                                            .on_hover_text(mode.hint());
-                                        }
-                                    });
-                            });
-                            if matches!(
-                                self.rate_mode,
-                                rivulet_core::RateControlMode::Cq
-                                    | rivulet_core::RateControlMode::CqVbr
-                            ) {
-                                ui.horizontal(|ui| {
-                                    ui.label(self.tr("rate_quality"));
-                                    ui.add(egui::Slider::new(&mut self.rate_quality, 0..=51));
-                                });
-                            }
-                            if matches!(
-                                self.rate_mode,
-                                rivulet_core::RateControlMode::Vbr
-                                    | rivulet_core::RateControlMode::CqVbr
-                            ) {
-                                ui.horizontal(|ui| {
-                                    ui.label(self.tr("rate_max_bitrate"));
-                                    ui.add(
-                                        egui::DragValue::new(&mut self.rate_max_kbps)
-                                            .range(0..=100_000),
-                                    );
-                                });
-                            }
-                            ui.horizontal(|ui| {
-                                ui.label(self.tr("rate_custom_options"));
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.encoder_extra_options)
-                                        .hint_text("key-int-max=250"),
-                                );
-                            });
-                            ui.separator();
-                            let ve_title = self.tr("video_effects");
-                            let (vb, vc, vs, vh, vf_blur, vf_sharpen) = (
-                                self.tr("vf_brightness"),
-                                self.tr("vf_contrast"),
-                                self.tr("vf_saturation"),
-                                self.tr("vf_hue"),
-                                self.tr("vf_blur"),
-                                self.tr("vf_sharpen"),
-                            );
-                            ui.label(egui::RichText::new(ve_title).strong());
-                            let mut eff = self.video_effects;
-                            ui.horizontal_wrapped(|ui| {
-                                ui.add(egui::Slider::new(&mut eff.brightness, -1.0..=1.0).text(vb));
-                                ui.add(egui::Slider::new(&mut eff.contrast, -1.0..=1.0).text(vc));
-                                ui.add(egui::Slider::new(&mut eff.saturation, -1.0..=1.0).text(vs));
-                                ui.add(egui::Slider::new(&mut eff.hue, -1.0..=1.0).text(vh));
-                            });
-                            ui.horizontal(|ui| {
-                                ui.checkbox(&mut eff.blur, vf_blur);
-                                ui.checkbox(&mut eff.sharpen, vf_sharpen);
-                            });
-                            self.video_effects = eff;
-                            let auto_record_label = self.tr("auto_record_with_stream");
-                            ui.horizontal(|ui| {
-                                ui.checkbox(&mut self.auto_record_with_stream, auto_record_label);
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label(self.tr("recording_preset"));
-                                egui::ComboBox::from_id_salt("windows_preset_select")
-                                    .selected_text(self.selected_preset.label)
-                                    .show_ui(ui, |ui| {
-                                        for preset in rivulet_core::RecordingPreset::all() {
-                                            if ui
-                                                .selectable_label(
-                                                    self.selected_preset == *preset,
-                                                    preset.label,
-                                                )
-                                                .clicked()
-                                            {
-                                                self.selected_preset = *preset;
-                                            }
-                                        }
-                                    });
-                            });
-                            ui.horizontal(|ui| {
-                                let label = self.tr("overlay_toggle").to_string();
-                                ui.checkbox(&mut self.show_overlay, label);
-                            });
-                            if ui
-                                .add_enabled(
-                                    source_selected,
-                                    egui::Button::new(format!(
-                                        "⏺ {} [{}]",
-                                        self.tr("start_recording"),
-                                        self.hotkeys.label_for("record")
-                                    )),
-                                )
-                                .clicked()
-                            {
-                                self.start_windows_recording();
-                            };
-                        }
-                        if let Some(err) = &self.last_error {
-                            ui.colored_label(colors.error, err);
-                        }
-                        // Stop feedback ("Finalizing recording…" → "Recording
-                        // saved.") below the controls, visible in both the
-                        // recording and the idle state.
-                        if let Some(status) = &self.record_status {
-                            ui.colored_label(colors.info, status);
-                        }
-                    }
+                    self.draw_record_view(ui, &colors);
 
                     #[cfg(target_os = "linux")]
                     {
@@ -14067,630 +9632,11 @@ impl eframe::App for RivuletApp {
                             self.record_status =
                                 Some(self.tr_fmt("recording_no_frames", &[secs.to_string()]));
                         }
-
-                        if self.view == AppView::Record {
-                            ui.add_space(10.0);
-                            ui.label(egui::RichText::new(self.tr("screen_recording")).strong());
-
-                            if self.is_recording || self.is_aux_recording {
-                                ui.horizontal(|ui| {
-                                    let elapsed = self.record_started.elapsed().as_secs();
-                                    ui.label(
-                                        egui::RichText::new(self.tr_fmt(
-                                            "recording_in_progress",
-                                            &[elapsed.to_string()],
-                                        ))
-                                        .color(colors.active),
-                                    );
-                                    if ui
-                                        .button(format!("⏹ {}", self.tr("stop_recording")))
-                                        .clicked()
-                                    {
-                                        if self.is_aux_recording {
-                                            self.stop_aux_recording();
-                                        } else {
-                                            self.stop_linux_recording();
-                                        }
-                                        self.is_paused = false;
-                                        self.is_muted = false;
-                                    }
-                                    let pause_label = if self.is_paused {
-                                        format!("▶ {}", self.tr("resume_recording"))
-                                    } else {
-                                        format!("⏸ {}", self.tr("pause_recording"))
-                                    };
-                                    if ui.button(pause_label).clicked() {
-                                        self.is_paused = !self.is_paused;
-                                    }
-                                    let mute_label = if self.is_muted {
-                                        format!("🔊 {}", self.tr("unmute_recording"))
-                                    } else {
-                                        format!("🔇 {}", self.tr("mute_recording"))
-                                    };
-                                    if ui.button(mute_label).clicked() {
-                                        self.is_muted = !self.is_muted;
-                                    }
-                                });
-                                if self.is_paused {
-                                    ui.label(
-                                        egui::RichText::new(self.tr("paused"))
-                                            .color(colors.warning)
-                                            .strong(),
-                                    );
-                                }
-                                if self.is_muted {
-                                    ui.label(
-                                        egui::RichText::new(self.tr("muted"))
-                                            .color(colors.info)
-                                            .strong(),
-                                    );
-                                }
-                                ui.label(self.metrics_line());
-                            } else {
-                                ui.horizontal(|ui| {
-                                    ui.label(self.tr("source"));
-                                    egui::ComboBox::from_id_salt("linux_monitor_select")
-                                        .selected_text(
-                                            self.selected_monitor_idx
-                                                .and_then(|idx| self.monitors.get(idx))
-                                                .map(|m| {
-                                                    format!(
-                                                        "{} ({}x{})",
-                                                        m.name().unwrap_or_default(),
-                                                        m.width().unwrap_or(0),
-                                                        m.height().unwrap_or(0)
-                                                    )
-                                                })
-                                                .unwrap_or_else(|| {
-                                                    self.tr("select_monitor").to_string()
-                                                }),
-                                        )
-                                        .show_ui(ui, |ui| {
-                                            for (i, m) in self.monitors.iter().enumerate() {
-                                                if ui
-                                                    .selectable_label(
-                                                        self.selected_monitor_idx == Some(i),
-                                                        format!(
-                                                            "{} ({}x{})",
-                                                            m.name().unwrap_or_default(),
-                                                            m.width().unwrap_or(0),
-                                                            m.height().unwrap_or(0)
-                                                        ),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    if self.selected_monitor_idx != Some(i) {
-                                                        self.region = CaptureRegion::full(
-                                                            m.width().unwrap_or(0),
-                                                            m.height().unwrap_or(0),
-                                                        );
-                                                    }
-                                                    self.selected_monitor_idx = Some(i);
-                                                    self.selected_window_idx = None;
-                                                }
-                                            }
-                                        });
-                                    let window_entries = windows_on_selected_monitor(
-                                        &self.windows,
-                                        &self.monitors,
-                                        self.selected_monitor_idx,
-                                    );
-                                    egui::ComboBox::from_id_salt("linux_window_select")
-                                        .selected_text(
-                                            self.selected_window_idx
-                                                .and_then(|idx| self.windows.get(idx))
-                                                .map(|w| {
-                                                    format!(
-                                                        "\"{}\" ({}x{})",
-                                                        w.title().unwrap_or_default(),
-                                                        w.width().unwrap_or(0),
-                                                        w.height().unwrap_or(0)
-                                                    )
-                                                })
-                                                .unwrap_or_else(|| {
-                                                    self.tr("select_window").to_string()
-                                                }),
-                                        )
-                                        .show_ui(ui, |ui| {
-                                            for (i, w) in &window_entries {
-                                                if ui
-                                                    .selectable_label(
-                                                        self.selected_window_idx == Some(*i),
-                                                        format!(
-                                                            "\"{}\" ({}x{})",
-                                                            w.title().unwrap_or_default(),
-                                                            w.width().unwrap_or(0),
-                                                            w.height().unwrap_or(0)
-                                                        ),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    self.selected_window_idx = Some(*i);
-                                                    // Region capture only applies to
-                                                    // monitor capture; window capture is
-                                                    // always full-window.
-                                                    self.region_enabled = false;
-                                                }
-                                            }
-                                        });
-                                    if ui
-                                        .button("🔄")
-                                        .on_hover_text(self.tr("refresh_sources"))
-                                        .clicked()
-                                    {
-                                        self.refresh_linux_sources();
-                                        self.refresh_game_windows();
-                                    }
-                                });
-                                // Game capture toggle + window selection + live preview
-                                self.update_game_preview(ui.ctx());
-                                ui.horizontal(|ui| {
-                                    let gc_label = self.tr("game_capture");
-                                    ui.checkbox(&mut self.use_game_capture, gc_label);
-                                    if self.use_game_capture {
-                                        egui::ComboBox::from_id_salt("linux_game_window_select")
-                                            .selected_text(
-                                                self.selected_game_window_idx
-                                                    .and_then(|idx| self.game_windows.get(idx))
-                                                    .map(|w| w.title.clone())
-                                                    .unwrap_or_else(|| {
-                                                        self.tr("select_game_window").to_string()
-                                                    }),
-                                            )
-                                            .show_ui(ui, |ui| {
-                                                for (i, window) in
-                                                    self.game_windows.iter().enumerate()
-                                                {
-                                                    if ui
-                                                        .selectable_label(
-                                                            self.selected_game_window_idx
-                                                                == Some(i),
-                                                            &window.title,
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        self.selected_game_window_idx = Some(i);
-                                                        self.selected_monitor_idx = None;
-                                                        self.selected_window_idx = None;
-                                                        self.selected_camera_idx = None;
-                                                    }
-                                                }
-                                            });
-                                        ui.separator();
-                                        // Manual refresh of the window list (also
-                                        // refreshed live while the picker is open).
-                                        if ui
-                                            .button("🔄")
-                                            .on_hover_text(self.tr("refresh_game_windows"))
-                                            .clicked()
-                                        {
-                                            self.refresh_game_windows();
-                                        }
-                                    }
-                                });
-                                // Live thumbnail of the selected game window, so the
-                                // user can verify the correct window is targeted
-                                // before recording starts (refreshes every ~500ms).
-                                if self.use_game_capture {
-                                    if let Some(preview) = &self.game_preview {
-                                        let scale = (ui.available_width().min(360.0)
-                                            / preview.width.max(1) as f32)
-                                            .min(0.5);
-                                        let size = egui::vec2(
-                                            preview.width as f32 * scale,
-                                            preview.height as f32 * scale,
-                                        );
-                                        let (rect, _) =
-                                            ui.allocate_exact_size(size, egui::Sense::hover());
-                                        let alpha = theme::preview_fade_alpha(
-                                            ui.ctx(),
-                                            egui::Id::new("game_preview_fade_linux"),
-                                            true,
-                                        );
-                                        let tint =
-                                            egui::Color32::from_white_alpha((alpha * 255.0) as u8);
-                                        let uv = egui::Rect::from_min_max(
-                                            egui::pos2(0.0, 0.0),
-                                            egui::pos2(1.0, 1.0),
-                                        );
-                                        ui.painter().image(preview.texture.id(), rect, uv, tint);
-                                        ui.label(
-                                            egui::RichText::new(self.tr("game_preview_title"))
-                                                .small()
-                                                .color(colors.hint),
-                                        );
-                                    } else if let Some(err) = &self.game_preview_error {
-                                        ui.colored_label(colors.warning, err);
-                                    } else if self.selected_game_window_idx.is_some() {
-                                        ui.colored_label(
-                                            colors.hint,
-                                            self.tr("game_preview_loading"),
-                                        );
-                                    }
-                                }
-                                // Region capture controls (monitor capture only)
-                                ui.horizontal(|ui| {
-                                    let monitor_selected = self.selected_monitor_idx.is_some();
-                                    let capture_region_label = self.tr("capture_region");
-                                    ui.add_enabled(
-                                        monitor_selected,
-                                        egui::Checkbox::new(
-                                            &mut self.region_enabled,
-                                            capture_region_label,
-                                        ),
-                                    );
-                                    if ui
-                                        .add_enabled(
-                                            monitor_selected && self.region_enabled,
-                                            egui::Button::new(self.tr("region_select")),
-                                        )
-                                        .clicked()
-                                    {
-                                        self.open_region_editor(ui.ctx());
-                                    }
-                                    if monitor_selected && self.region_enabled {
-                                        let r = self.region;
-                                        ui.label(self.tr_fmt(
-                                            "region_status",
-                                            &[
-                                                r.width.to_string(),
-                                                r.height.to_string(),
-                                                r.x.to_string(),
-                                                r.y.to_string(),
-                                            ],
-                                        ));
-                                    }
-                                });
-                                let source_selected = self.selected_monitor_idx.is_some()
-                                    || self.selected_window_idx.is_some()
-                                    || self.selected_camera_idx.is_some()
-                                    || (self.use_game_capture
-                                        && self.selected_game_window_idx.is_some());
-                                ui.horizontal(|ui| {
-                                    ui.label(self.tr("video_codec"));
-                                    egui::ComboBox::from_id_salt("linux_codec_select")
-                                        .selected_text(self.selected_codec.label())
-                                        .show_ui(ui, |ui| {
-                                            for codec in [
-                                                rivulet_core::VideoCodec::H264,
-                                                rivulet_core::VideoCodec::H265,
-                                                rivulet_core::VideoCodec::VP9,
-                                            ] {
-                                                if ui
-                                                    .selectable_label(
-                                                        self.selected_codec == codec,
-                                                        codec.label(),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    self.selected_codec = codec;
-                                                }
-                                            }
-                                        });
-                                });
-                                ui.horizontal(|ui| {
-                                    ui.label(self.tr("recording_container"));
-                                    egui::ComboBox::from_id_salt("linux_container_select")
-                                        .selected_text(self.selected_container.label())
-                                        .show_ui(ui, |ui| {
-                                            for container in [
-                                                rivulet_core::RecordingContainer::Mp4,
-                                                rivulet_core::RecordingContainer::Mkv,
-                                                rivulet_core::RecordingContainer::Mov,
-                                                rivulet_core::RecordingContainer::MpegTs,
-                                            ] {
-                                                if ui
-                                                    .selectable_label(
-                                                        self.selected_container == container,
-                                                        container.label(),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    self.selected_container = container;
-                                                }
-                                            }
-                                        });
-                                });
-                                let auto_remux_label = self.tr("auto_remux");
-                                ui.horizontal(|ui| {
-                                    ui.checkbox(&mut self.auto_remux, auto_remux_label);
-                                });
-                                ui.horizontal(|ui| {
-                                    ui.label(self.tr("split_after"));
-                                    ui.add(
-                                        egui::DragValue::new(&mut self.split_seconds)
-                                            .range(0..=3600),
-                                    );
-                                    ui.label(self.tr("seconds"));
-                                });
-                                let auto_record_label = self.tr("auto_record_with_stream");
-                                ui.horizontal(|ui| {
-                                    ui.checkbox(
-                                        &mut self.auto_record_with_stream,
-                                        auto_record_label,
-                                    );
-                                });
-                                ui.horizontal(|ui| {
-                                    ui.label(self.tr("recording_preset"));
-                                    egui::ComboBox::from_id_salt("linux_preset_select")
-                                        .selected_text(self.selected_preset.label)
-                                        .show_ui(ui, |ui| {
-                                            for preset in rivulet_core::RecordingPreset::all() {
-                                                if ui
-                                                    .selectable_label(
-                                                        self.selected_preset == *preset,
-                                                        preset.label,
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    self.selected_preset = *preset;
-                                                }
-                                            }
-                                        });
-                                });
-                                ui.horizontal(|ui| {
-                                    let label = self.tr("overlay_toggle").to_string();
-                                    ui.checkbox(&mut self.show_overlay, label);
-                                });
-                                if ui
-                                    .add_enabled(
-                                        source_selected,
-                                        egui::Button::new(format!(
-                                            "⏺ {} [{}]",
-                                            self.tr("start_recording"),
-                                            self.hotkeys.label_for("record")
-                                        )),
-                                    )
-                                    .clicked()
-                                {
-                                    self.start_linux_recording();
-                                }
-                            }
-                            if let Some(status) = &self.record_status {
-                                ui.colored_label(colors.info, status);
-                            }
-                        }
-
-                        if self.view == AppView::Mixer {
-                            ui.separator();
-                            ui.label(egui::RichText::new(self.tr("audio_mixer")).strong());
-
-                            ui.horizontal(|ui| {
-                                if self.audio_preview {
-                                    if theme::accent_button(
-                                        ui,
-                                        format!("⏹ {}", self.tr("stop_audio")),
-                                    )
-                                    .clicked()
-                                    {
-                                        self.stop_audio_capture();
-                                    }
-                                    ui.label(
-                                        egui::RichText::new(format!("● {}", self.tr("running")))
-                                            .color(colors.success),
-                                    );
-                                } else if theme::accent_button(
-                                    ui,
-                                    format!("▶ {}", self.tr("start_audio")),
-                                )
-                                .clicked()
-                                {
-                                    self.start_audio_capture();
-                                }
-                            });
-
-                            let mut sys = self.capture_system;
-                            let mut mic = self.capture_mic;
-                            let mut separate = self.separate_tracks;
-                            ui.horizontal(|ui| {
-                                ui.checkbox(&mut sys, self.tr("system_audio"));
-                                ui.checkbox(&mut mic, self.tr("microphone"));
-                                ui.separator();
-                                ui.checkbox(&mut separate, self.tr("separate_tracks"));
-                            });
-                            if sys != self.capture_system || mic != self.capture_mic {
-                                self.capture_system = sys;
-                                self.capture_mic = mic;
-                                if self.audio_preview {
-                                    self.start_audio_capture();
-                                }
-                            }
-                            if separate != self.separate_tracks {
-                                self.separate_tracks = separate;
-                                if self.audio_preview {
-                                    self.start_audio_capture();
-                                }
-                            }
-
-                            if self.separate_tracks {
-                                let et_system = self.tr("export_track_system");
-                                let et_mic = self.tr("export_track_microphone");
-                                let mt_mapping = self.tr("multi_track_mapping");
-                                let mt_label = format!(
-                                    "{} · {}",
-                                    self.tr("separate_tracks"),
-                                    rivulet_core::AudioTrack::System.label()
-                                );
-                                ui.horizontal(|ui| {
-                                    ui.label(egui::RichText::new(mt_label).weak());
-                                    ui.checkbox(&mut self.export_system_track, et_system);
-                                });
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        egui::RichText::new(
-                                            rivulet_core::AudioTrack::Microphone.label(),
-                                        )
-                                        .weak(),
-                                    );
-                                    ui.checkbox(&mut self.export_mic_track, et_mic);
-                                });
-                                ui.label(egui::RichText::new(mt_mapping).small().weak());
-                            }
-
-                            let mut sys_vol = self.system_volume;
-                            let mut mic_vol = self.mic_volume;
-                            if ui
-                                .add(
-                                    egui::Slider::new(&mut sys_vol, 0.0..=1.0)
-                                        .text(self.tr("system_audio")),
-                                )
-                                .changed()
-                            {
-                                self.system_volume = sys_vol;
-                                if let Some(audio) = &self.audio {
-                                    audio.set_system_volume(sys_vol);
-                                }
-                            }
-                            if ui
-                                .add(
-                                    egui::Slider::new(&mut mic_vol, 0.0..=1.0)
-                                        .text(self.tr("microphone")),
-                                )
-                                .changed()
-                            {
-                                self.mic_volume = mic_vol;
-                                if let Some(audio) = &self.audio {
-                                    audio.set_mic_volume(mic_vol);
-                                }
-                            }
-
-                            ui.separator();
-                            ui.label(egui::RichText::new(self.tr("audio_filters")).strong());
-                            let before = self.system_filters.clone();
-                            let before_mic = self.mic_filters.clone();
-                            let gate_label = self.tr("filter_noise_gate");
-                            let expander_label = self.tr("filter_expander");
-                            ui.horizontal(|ui| {
-                                ui.checkbox(&mut self.system_filters.noise_suppression, "NS·Sys");
-                                ui.checkbox(&mut self.system_filters.noise_gate, gate_label);
-                                ui.checkbox(&mut self.system_filters.compressor, "Cmp·Sys");
-                                ui.checkbox(&mut self.system_filters.limiter, "Lim·Sys");
-                                ui.checkbox(&mut self.system_filters.expander, expander_label);
-                            });
-                            ui.horizontal(|ui| {
-                                ui.checkbox(&mut self.mic_filters.noise_suppression, "NS·Mic");
-                                ui.checkbox(&mut self.mic_filters.noise_gate, "Gate·Mic");
-                                ui.checkbox(&mut self.mic_filters.compressor, "Cmp·Mic");
-                                ui.checkbox(&mut self.mic_filters.limiter, "Lim·Mic");
-                                ui.checkbox(&mut self.mic_filters.expander, "Exp·Mic");
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label(self.tr("filter_gain"));
-                                ui.add(
-                                    egui::Slider::new(
-                                        &mut self.system_filters.gain_db,
-                                        -30.0..=30.0,
-                                    )
-                                    .text("Sys"),
-                                );
-                                ui.add(
-                                    egui::Slider::new(&mut self.mic_filters.gain_db, -30.0..=30.0)
-                                        .text("Mic"),
-                                );
-                            });
-                            egui::CollapsingHeader::new(self.tr("filter_eq"))
-                                .default_open(false)
-                                .show(ui, |ui| {
-                                    ui.label(self.tr("eq_system"));
-                                    ui.horizontal_wrapped(|ui| {
-                                        for band in self.system_filters.eq_bands.iter_mut() {
-                                            ui.add(egui::Slider::new(band, -12.0..=12.0));
-                                        }
-                                    });
-                                    ui.label(self.tr("eq_microphone"));
-                                    ui.horizontal_wrapped(|ui| {
-                                        for band in self.mic_filters.eq_bands.iter_mut() {
-                                            ui.add(egui::Slider::new(band, -12.0..=12.0));
-                                        }
-                                    });
-                                });
-                            if (self.system_filters != before || self.mic_filters != before_mic)
-                                && self.audio_preview
-                            {
-                                self.start_audio_capture();
-                            }
-
-                            ui.separator();
-                            ui.label(egui::RichText::new(self.tr("audio_monitoring")).strong());
-                            let mut sys_mon = self.system_monitor;
-                            let mut mic_mon = self.mic_monitor;
-                            ui.horizontal(|ui| {
-                                ui.checkbox(&mut sys_mon, self.tr("monitoring_system"));
-                                ui.checkbox(&mut mic_mon, self.tr("monitoring_microphone"));
-                            });
-                            if sys_mon != self.system_monitor || mic_mon != self.mic_monitor {
-                                self.system_monitor = sys_mon;
-                                self.mic_monitor = mic_mon;
-                                if self.audio_preview {
-                                    self.start_audio_capture();
-                                }
-                            }
-                            let mut mon_vol = self.monitor_volume;
-                            if ui
-                                .add(
-                                    egui::Slider::new(&mut mon_vol, 0.0..=1.0)
-                                        .text(self.tr("monitoring_volume")),
-                                )
-                                .changed()
-                            {
-                                self.monitor_volume = mon_vol;
-                                if let Some(audio) = &self.audio {
-                                    audio.set_monitor_volume(mon_vol);
-                                }
-                            }
-
-                            ui.separator();
-                            ui.label(egui::RichText::new(self.tr("master_output")).strong());
-                            let mut master_vol = self.master_volume;
-                            if ui
-                                .add(
-                                    egui::Slider::new(&mut master_vol, 0.0..=1.0)
-                                        .text(self.tr("master_volume")),
-                                )
-                                .changed()
-                            {
-                                self.master_volume = master_vol;
-                                if let Some(audio) = &self.audio {
-                                    audio.set_master_volume(master_vol);
-                                }
-                            }
-
-                            // Master output VU meter (level of the whole mix after the
-                            // master volume is applied).
-                            let peak = f32::from_bits(self.audio_peak.load(Ordering::SeqCst))
-                                .clamp(0.0, 1.0);
-                            let db = if peak > 0.0 {
-                                20.0 * peak.log10()
-                            } else {
-                                -96.0
-                            };
-                            ui.add(
-                                egui::ProgressBar::new(peak)
-                                    .desired_width(f32::INFINITY)
-                                    .text(self.tr_fmt("output_vu", &[format!("{db:.1}")])),
-                            );
-
-                            if let Some(status) = &self.audio_status {
-                                ui.colored_label(colors.error, status);
-                            }
-                            if let Some(warning) = &self.audio_warning {
-                                ui.colored_label(colors.warning, warning);
-                            }
-                        }
-                    }
-
-                    #[cfg(not(target_os = "linux"))]
-                    if self.view == AppView::Mixer {
-                        ui.add_space(20.0);
-                        ui.label(self.tr("mixer_unavailable"));
                     }
 
                     // Multi-track audio routing matrix (issue #154 Phase 2):
                     // the Mixer view is the one place with the full matrix.
-                    if self.view == AppView::Mixer {
-                        self.sync_audio_routing();
-                        self.draw_mixer_sources(ui);
-                    }
+                    self.draw_mixer_view(ui, &colors);
 
                     // Scenes: list, switching, add/rename/remove
                     if self.view == AppView::Scenes {
@@ -14701,12 +9647,6 @@ impl eframe::App for RivuletApp {
                         self.draw_scene_overlay_panel(ui);
                         self.draw_chroma_key_panel(ui);
                         self.draw_browser_source_panel(ui, &colors);
-                    }
-
-                    #[cfg(target_os = "macos")]
-                    if self.view == AppView::Record {
-                        self.refresh_macos_sources();
-                        self.draw_macos_record_view(ui, &colors);
                     }
 
                     // Streaming controls are implemented in M3 and must not render
@@ -14721,960 +9661,14 @@ impl eframe::App for RivuletApp {
                     }
 
                     // Placeholder views (still-planned milestones)
-                    if let Some(milestone) = self.view.planned_milestone() {
-                        ui.add_space(20.0);
-                        ui.label(self.tr_fmt("section_planned", &[milestone.to_string()]));
+                    if self.view == AppView::Assistant {
+                        self.draw_assistant_view(ui);
                     }
 
                     // Settings: four collapsible groups (recording, streaming,
                     // signals, then the rarely touched settings) instead of one
                     // flat column.
-                    if self.view == AppView::Settings {
-                        // Filter over the four groups: matching groups open
-                        // and highlight their sections, non-matching groups
-                        // vanish from the page.
-                        let settings_query = self.draw_settings_filter(ui);
-                        self.handle_update_actions(ui.ctx().clone());
-
-                        // Plugin permission-review dialog (drawn on top of
-                        // the settings view while a review is open).
-                        self.draw_plugin_review_dialog(ui.ctx());
-                        let recording_visible = match &settings_query {
-                            Some(query) => settings_group_hits(query, SettingsGroup::Recording),
-                            None => true,
-                        };
-                        if recording_visible
-                            && self.settings_group_open(
-                                ui,
-                                SettingsGroup::Recording,
-                                settings_query.is_some(),
-                            )
-                        {
-                            // Settings: NDI output — LAN monitor feed published
-                            // next to a recording/streaming session (M5 #77).
-                            let ndi_section = self.tr("ndi_section");
-                            let ndi_enable = self.tr("ndi_enable");
-                            let ndi_name = self.tr("ndi_name");
-                            let ndi_group = self.tr("ndi_group");
-                            let ndi_hint = self.tr("ndi_hint");
-                            let ndi_plugin_missing = self.tr("ndi_plugin_missing");
-                            self.settings_section_header(ui, "ndi_section", ndi_section);
-                            let ndi_colors = theme::StatusColors::for_ui(ui);
-                            if ui
-                                .checkbox(&mut self.ndi_output_enabled, ndi_enable)
-                                .changed()
-                            {
-                                self.apply_ndi_output();
-                            }
-                            ui.horizontal(|ui| {
-                                ui.label(ndi_name);
-                                if ui
-                                    .add(
-                                        egui::TextEdit::singleline(&mut self.ndi_output_name)
-                                            .hint_text("Rivulet")
-                                            .desired_width(180.0),
-                                    )
-                                    .changed()
-                                {
-                                    self.apply_ndi_output();
-                                }
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label(ndi_group);
-                                if ui
-                                    .add(
-                                        egui::TextEdit::singleline(&mut self.ndi_output_group)
-                                            .desired_width(180.0),
-                                    )
-                                    .changed()
-                                {
-                                    self.apply_ndi_output();
-                                }
-                            });
-                            ui.small(ndi_hint);
-                            if let Some(warning) = &self.ndi_warning {
-                                ui.colored_label(ndi_colors.error, warning);
-                            }
-                            if self.ndi_output_enabled
-                                && !rivulet_core::NdiOutput::new(self.ndi_output_name.trim(), true)
-                                    .plugin_available()
-                            {
-                                ui.colored_label(ndi_colors.warning, ndi_plugin_missing);
-                            }
-
-                            // Settings: hotkeys (per-action rebinding). In-app bindings
-                            // apply while the app is focused on every platform; on Windows
-                            // the bindings are additionally registered at the OS level so
-                            // they keep working while the app is unfocused (see
-                            // `reconcile_global_hotkeys`). See docs/hotkeys.md for the
-                            // exact platform matrix.
-                            let hotkeys_section = self.tr("hotkeys_section");
-                            let hotkeys_hint = self.tr("hotkeys_hint");
-                            let modifier_ctrl = self.tr("modifier_ctrl");
-                            let modifier_alt = self.tr("modifier_alt");
-                            let modifier_shift = self.tr("modifier_shift");
-                            self.settings_section_header(ui, "hotkeys_section", hotkeys_section);
-                            for action in
-                                ["record", "pause", "mute", "save_replay", "delete_source"]
-                            {
-                                self.draw_hotkey_rebind_row(ui, action);
-                            }
-                            ui.small(hotkeys_hint);
-                        }
-                        let streaming_visible = match &settings_query {
-                            Some(query) => settings_group_hits(query, SettingsGroup::Streaming),
-                            None => true,
-                        };
-                        if streaming_visible
-                            && self.settings_group_open(
-                                ui,
-                                SettingsGroup::Streaming,
-                                settings_query.is_some(),
-                            )
-                        {
-                            // Settings: OBS WebSocket remote control (Stream Deck /
-                            // TouchPortal). Serves the obs-websocket v5 (JSON) protocol on
-                            // 127.0.0.1 so ecosystem tools can switch scenes and control
-                            // recording/streaming (see docs/obs-websocket.md).
-                            let obs_ws_section = self.tr("obs_ws_section");
-                            let obs_ws_enable = self.tr("obs_ws_enable");
-                            let obs_ws_port = self.tr("obs_ws_port");
-                            let obs_ws_password = self.tr("obs_ws_password");
-                            let obs_ws_password_hint = self.tr("obs_ws_password_hint");
-                            let obs_ws_hint = self.tr("obs_ws_hint");
-                            self.settings_section_header(ui, "obs_ws_section", obs_ws_section);
-                            let was_enabled = self.obs_ws_enabled;
-                            ui.checkbox(&mut self.obs_ws_enabled, obs_ws_enable);
-                            let mut port_dirty = false;
-                            let old_port = self.obs_ws_port;
-                            ui.horizontal(|ui| {
-                                ui.label(obs_ws_port);
-                                port_dirty = ui
-                                    .add(
-                                        egui::DragValue::new(&mut self.obs_ws_port)
-                                            .range(1..=65535)
-                                            .speed(1),
-                                    )
-                                    .changed();
-                            });
-                            let mut password_dirty = false;
-                            let old_password = self.obs_ws_password.clone();
-                            ui.horizontal(|ui| {
-                                ui.label(obs_ws_password);
-                                password_dirty = ui
-                                    .add(
-                                        egui::TextEdit::singleline(&mut self.obs_ws_password)
-                                            .password(true),
-                                    )
-                                    .changed();
-                            });
-                            ui.small(obs_ws_password_hint);
-                            if (port_dirty && old_port != self.obs_ws_port)
-                                || (password_dirty && old_password != self.obs_ws_password)
-                            {
-                                self.obs_ws_restart = true;
-                            }
-                            if let Some(status) = &self.obs_ws_status {
-                                ui.colored_label(
-                                    if self.obs_ws_enabled {
-                                        colors.success
-                                    } else {
-                                        colors.warning
-                                    },
-                                    status,
-                                );
-                            }
-                            if !self.obs_ws_enabled && was_enabled {
-                                self.obs_ws_status = Some(self.tr("obs_ws_stopped").to_owned());
-                            }
-                            ui.small(obs_ws_hint);
-
-                            // Settings: Mobile & HTTP remote companion (M6). Serves a
-                            // phone/browser page on the LAN that switches scenes and
-                            // controls recording/streaming through the authenticated
-                            // obs-websocket server above (see docs/remote-companion.md).
-                            let companion_section = self.tr("remote_companion_section");
-                            let companion_enable = self.tr("remote_companion_enable");
-                            let companion_port = self.tr("remote_companion_port");
-                            let companion_bind_lan = self.tr("remote_companion_bind_lan");
-                            let companion_bind_lan_hint = self.tr("remote_companion_bind_lan_hint");
-                            let companion_allow_stream_control =
-                                self.tr("remote_companion_allow_stream_control");
-                            let companion_allow_stream_control_hint =
-                                self.tr("remote_companion_allow_stream_control_hint");
-                            let companion_open_page = self.tr("remote_companion_open_page");
-                            self.settings_section_header(
-                                ui,
-                                "remote_companion_section",
-                                companion_section,
-                            );
-                            let was_companion_enabled = self.remote_companion_enabled;
-                            let was_bind_lan = self.remote_companion_bind_lan;
-                            ui.checkbox(&mut self.remote_companion_enabled, companion_enable);
-                            let mut companion_port_dirty = false;
-                            let old_companion_port = self.remote_companion_port;
-                            ui.horizontal(|ui| {
-                                ui.label(companion_port);
-                                companion_port_dirty = ui
-                                    .add(
-                                        egui::DragValue::new(&mut self.remote_companion_port)
-                                            .range(1..=65535)
-                                            .speed(1),
-                                    )
-                                    .changed();
-                            });
-                            ui.checkbox(&mut self.remote_companion_bind_lan, companion_bind_lan);
-                            ui.small(companion_bind_lan_hint);
-                            // Widening the obs bind or serving the page from a new
-                            // port requires the obs server (and page) to restart.
-                            if companion_port_dirty
-                                && old_companion_port != self.remote_companion_port
-                            {
-                                self.obs_ws_restart = true;
-                            }
-                            if was_companion_enabled != self.remote_companion_enabled
-                                || was_bind_lan != self.remote_companion_bind_lan
-                            {
-                                self.obs_ws_restart = true;
-                            }
-                            if self.remote_companion_bind_lan {
-                                ui.horizontal(|ui| {
-                                    ui.checkbox(
-                                        &mut self.remote_allow_stream_control,
-                                        companion_allow_stream_control,
-                                    );
-                                    ui.small(companion_allow_stream_control_hint);
-                                });
-                            }
-                            if let Some(status) = &self.remote_companion_status {
-                                ui.colored_label(
-                                    if self.remote_companion_enabled && self.obs_ws_enabled {
-                                        colors.success
-                                    } else {
-                                        colors.warning
-                                    },
-                                    status,
-                                );
-                            }
-                            if (self.remote_companion_enabled && !was_companion_enabled)
-                                || (!self.remote_companion_enabled && was_companion_enabled)
-                            {
-                                // Flip the status line immediately on the toggle so
-                                // the section does not show a stale message.
-                                self.remote_companion_status = if self.remote_companion_enabled {
-                                    Some(self.tr("remote_companion_starting").to_owned())
-                                } else {
-                                    Some(self.tr("remote_companion_stopped").to_owned())
-                                };
-                            }
-                            if self.remote_companion_url.is_some()
-                                && ui.button(companion_open_page).clicked()
-                            {
-                                self.open_remote_companion_page();
-                            }
-                            ui.small(self.tr("remote_companion_hint"));
-                        }
-                        let signals_visible = match &settings_query {
-                            Some(query) => settings_group_hits(query, SettingsGroup::Signals),
-                            None => true,
-                        };
-                        if signals_visible
-                            && self.settings_group_open(
-                                ui,
-                                SettingsGroup::Signals,
-                                settings_query.is_some(),
-                            )
-                        {
-                            // Settings: native alert ingestion (follows/subs/
-                            // donations/raids) surfaced in the chat dock. Purely
-                            // local, never transmitted; the optional loopback
-                            // webhook receiver feeds the same queue (see
-                            // docs/alerts-ingest.md for the honest scope).
-                            let alert_section = self.tr("alert_section");
-                            let alert_enable = self.tr("alert_enable");
-                            let alert_note = self.tr("alert_note");
-                            self.settings_section_header(ui, "alert_section", alert_section);
-                            if ui
-                                .checkbox(&mut self.alert_ingest_enabled, alert_enable)
-                                .changed()
-                            {
-                                self.apply_alerts_policy();
-                            }
-                            ui.small(alert_note);
-
-                            // Settings: loopback webhook receiver feeding the
-                            // ingestion queue (Streamlabs donation + Twitch
-                            // EventSub with HMAC verification; 127.0.0.1 only).
-                            let receiver_section = self.tr("alert_receiver_section");
-                            let receiver_enable = self.tr("alert_receiver_enable");
-                            let receiver_port = self.tr("alert_receiver_port");
-                            let receiver_secret = self.tr("alert_receiver_secret");
-                            let receiver_secret_note = self.tr("alert_receiver_secret_note");
-                            let receiver_note = self.tr("alert_receiver_note");
-                            self.settings_section_header(
-                                ui,
-                                "alert_receiver_section",
-                                receiver_section,
-                            );
-                            if ui
-                                .checkbox(&mut self.alerts_receiver_enabled, receiver_enable)
-                                .changed()
-                            {
-                                self.alerts_receiver_error = None;
-                            }
-                            ui.horizontal(|ui| {
-                                ui.label(receiver_port);
-                                ui.add(
-                                    egui::DragValue::new(&mut self.alerts_receiver_port)
-                                        .range(1..=65535),
-                                );
-                            });
-                            egui::Grid::new("alerts_receiver_secret_grid")
-                                .num_columns(2)
-                                .show(ui, |ui| {
-                                    ui.label(receiver_secret);
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.alerts_twitch_secret)
-                                            .password(true)
-                                            .desired_width(220.0),
-                                    );
-                                    ui.end_row();
-                                });
-                            ui.small(receiver_secret_note);
-                            ui.small(receiver_note);
-                            if let Some(err) = &self.alerts_receiver_error {
-                                let colors = theme::StatusColors::for_ui(ui);
-                                let msg = err.clone();
-                                ui.colored_label(
-                                    colors.warning,
-                                    self.tr_fmt("alert_receiver_error", std::slice::from_ref(&msg)),
-                                );
-                            } else if let Some(rx) = &self.alerts_receiver {
-                                let addr = rx.addr().to_string();
-                                ui.small(
-                                    self.tr_fmt(
-                                        "alert_receiver_running",
-                                        std::slice::from_ref(&addr),
-                                    ),
-                                );
-                            }
-
-                            // Settings: outbound Twitch EventSub WebSocket — a
-                            // native, forwarder-free delivery path that pushes
-                            // follows/subs/gifts/raids straight into the same
-                            // ingestion queue (see docs/alerts-ingest.md).
-                            let eventsub_section = self.tr("alert_eventsub_section");
-                            let eventsub_enable = self.tr("alert_eventsub_enable");
-                            let eventsub_client_id = self.tr("alert_eventsub_client_id");
-                            let eventsub_token = self.tr("alert_eventsub_token");
-                            let eventsub_broadcaster = self.tr("alert_eventsub_broadcaster");
-                            let eventsub_raid_direction = self.tr("alert_eventsub_raid_direction");
-                            let eventsub_note = self.tr("alert_eventsub_note");
-                            self.settings_section_header(
-                                ui,
-                                "alert_eventsub_section",
-                                eventsub_section,
-                            );
-                            if ui
-                                .checkbox(&mut self.alerts_eventsub_enabled, eventsub_enable)
-                                .changed()
-                            {
-                                self.alerts_eventsub_error = None;
-                            }
-                            ui.horizontal(|ui| {
-                                let colors = theme::StatusColors::for_ui(ui);
-                                if let Some(eventsub) = &self.alerts_eventsub {
-                                    if eventsub.connected() {
-                                        let subs = eventsub.stats().2.to_string();
-                                        ui.colored_label(
-                                            colors.success,
-                                            self.tr_fmt(
-                                                "alert_eventsub_connected",
-                                                std::slice::from_ref(&subs),
-                                            ),
-                                        );
-                                    }
-                                }
-                            });
-                            egui::Grid::new("alerts_eventsub_credentials_grid")
-                                .num_columns(2)
-                                .show(ui, |ui| {
-                                    ui.label(eventsub_client_id);
-                                    ui.add(
-                                        egui::TextEdit::singleline(
-                                            &mut self.alerts_eventsub_client_id,
-                                        )
-                                        .password(true)
-                                        .desired_width(220.0),
-                                    );
-                                    ui.end_row();
-                                    ui.label(eventsub_token);
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.alerts_eventsub_token)
-                                            .password(true)
-                                            .desired_width(220.0),
-                                    );
-                                    ui.end_row();
-                                    ui.label(eventsub_broadcaster);
-                                    ui.add(
-                                        egui::TextEdit::singleline(
-                                            &mut self.alerts_eventsub_broadcaster_id,
-                                        )
-                                        .desired_width(220.0),
-                                    );
-                                    ui.end_row();
-                                    // Raid direction: selects which channel.raid
-                                    // condition the worker subscribes with
-                                    // (from_/to_, or two subscriptions for both).
-                                    // Changing it feeds the config comparison in
-                                    // `apply_alerts_eventsub`, which restarts the
-                                    // worker so the new subscriptions are created.
-                                    ui.label(eventsub_raid_direction);
-                                    // Labels are pre-resolved outside the closure
-                                    // so the mutable field borrow and the `self.tr`
-                                    // immutable borrow never overlap.
-                                    let raid_labels: Vec<(
-                                        rivulet_core::RaidAlertDirection,
-                                        String,
-                                    )> = rivulet_core::RaidAlertDirection::all()
-                                        .iter()
-                                        .map(|d| (*d, self.raid_direction_label(*d)))
-                                        .collect();
-                                    let selected_raid =
-                                        self.raid_direction_label(self.alerts_raid_direction);
-                                    egui::ComboBox::from_id_salt("alerts_raid_direction")
-                                        .selected_text(selected_raid)
-                                        .show_ui(ui, |ui| {
-                                            for (direction, label) in &raid_labels {
-                                                ui.selectable_value(
-                                                    &mut self.alerts_raid_direction,
-                                                    *direction,
-                                                    label.clone(),
-                                                );
-                                            }
-                                        });
-                                    ui.end_row();
-                                });
-                            if let Some(err) = &self.alerts_eventsub_error {
-                                let colors = theme::StatusColors::for_ui(ui);
-                                let msg = err.clone();
-                                ui.colored_label(
-                                    colors.warning,
-                                    self.tr_fmt("alert_eventsub_error", std::slice::from_ref(&msg)),
-                                );
-                            }
-                            ui.small(eventsub_note);
-                        }
-                        let advanced_visible = match &settings_query {
-                            Some(query) => settings_group_hits(query, SettingsGroup::Advanced),
-                            None => true,
-                        };
-                        if advanced_visible
-                            && self.settings_group_open(
-                                ui,
-                                SettingsGroup::Advanced,
-                                settings_query.is_some(),
-                            )
-                        {
-                            // Settings: Plugins — discovered bundles, permission
-                            // review and enable/disable (plugin-system RFC Phase 3).
-                            self.draw_plugins_section(ui);
-
-                            // Settings: MIDI controller mapping (Korg NanoKontrol etc.).
-                            // Maps MIDI messages (note/CC on a channel) to actions such as
-                            // scene switches, master volume, and chroma-key toggles.
-                            let midi_section = self.tr("midi_section");
-                            let midi_enable = self.tr("midi_enable");
-                            let midi_device = self.tr("midi_device");
-                            let midi_no_devices = self.tr("midi_no_devices");
-                            let midi_hint = self.tr("midi_hint");
-                            let midi_channel = self.tr("midi_channel");
-                            let midi_kind = self.tr("midi_kind");
-                            let midi_number = self.tr("midi_number");
-                            let midi_action = self.tr("midi_action");
-                            let midi_remove = self.tr("midi_remove");
-                            let midi_add = self.tr("midi_add");
-                            let midi_scene = self.tr("midi_scene");
-                            self.settings_section_header(ui, "midi_section", midi_section);
-                            if ui.checkbox(&mut self.midi_enabled, midi_enable).changed() {
-                                self.midi_dirty = true;
-                            }
-                            // Device picker: refresh the list whenever the user opens the
-                            // dropdown so hot-plugged devices appear.
-                            ui.horizontal(|ui| {
-                                ui.label(midi_device);
-                                if self.midi_devices.is_empty() {
-                                    self.midi_devices = list_devices();
-                                }
-                                if self.midi_devices.is_empty() {
-                                    ui.weak(midi_no_devices);
-                                } else {
-                                    let selected = self
-                                        .midi_devices
-                                        .get(self.midi_device_index)
-                                        .cloned()
-                                        .unwrap_or_default();
-                                    let before = self.midi_device_index;
-                                    egui::ComboBox::from_id_salt("midi_device")
-                                        .selected_text(selected)
-                                        .show_ui(ui, |ui| {
-                                            for (idx, name) in self.midi_devices.iter().enumerate()
-                                            {
-                                                ui.selectable_value(
-                                                    &mut self.midi_device_index,
-                                                    idx,
-                                                    name,
-                                                );
-                                            }
-                                        });
-                                    if self.midi_device_index != before {
-                                        // Drop the cached list so it is re-enumerated (and
-                                        // the index re-validated) on the next open.
-                                        self.midi_devices = Vec::new();
-                                        self.midi_dirty = true;
-                                    }
-                                }
-                            });
-                            if let Some(status) = &self.midi_status {
-                                ui.colored_label(colors.warning, status);
-                            }
-                            // Binding list with a remove button per row.
-                            let mut remove: Option<usize> = None;
-                            for (idx, binding) in self.midi_mapping.bindings.iter().enumerate() {
-                                ui.horizontal(|ui| {
-                                    ui.label(format!(
-                                        "{} {} · ch {}",
-                                        binding.kind.label(),
-                                        binding.number,
-                                        binding.channel + 1
-                                    ));
-                                    ui.label(self.midi_action_label(&binding.action));
-                                    if ui.small_button(midi_remove).clicked() {
-                                        remove = Some(idx);
-                                    }
-                                });
-                            }
-                            if let Some(idx) = remove {
-                                self.midi_mapping.bindings.remove(idx);
-                                self.midi_dirty = true;
-                            }
-                            // "Add binding" row.
-                            ui.horizontal(|ui| {
-                                ui.label(midi_kind);
-                                for kind in [
-                                    rivulet_core::MidiKind::NoteOn,
-                                    rivulet_core::MidiKind::NoteOff,
-                                    rivulet_core::MidiKind::ControlChange,
-                                ] {
-                                    ui.selectable_value(
-                                        &mut self.midi_new_kind,
-                                        kind,
-                                        kind.label(),
-                                    );
-                                }
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label(midi_channel);
-                                let mut channel_ui = self.midi_new_channel + 1;
-                                if ui
-                                    .add(egui::DragValue::new(&mut channel_ui).range(1..=16))
-                                    .changed()
-                                {
-                                    self.midi_new_channel = channel_ui - 1;
-                                }
-                                ui.label(midi_number);
-                                ui.add(
-                                    egui::DragValue::new(&mut self.midi_new_number).range(0..=127),
-                                );
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label(midi_action);
-                                let actions = [
-                                    ("ToggleRecord", self.tr("midi_action_record")),
-                                    ("ToggleStream", self.tr("midi_action_stream")),
-                                    ("ToggleMute", self.tr("midi_action_mute")),
-                                    ("SetMasterVolume", self.tr("midi_action_volume")),
-                                    ("ToggleChromaKey", self.tr("midi_action_chroma")),
-                                    ("SwitchScene", self.tr("midi_action_scene")),
-                                ];
-                                let selected = actions
-                                    .iter()
-                                    .find(|(name, _)| *name == self.midi_new_action)
-                                    .map(|(_, label)| *label)
-                                    .unwrap_or_else(|| self.midi_new_action.as_str());
-                                egui::ComboBox::from_id_salt("midi_action")
-                                    .selected_text(selected)
-                                    .show_ui(ui, |ui| {
-                                        for (name, label) in actions {
-                                            ui.selectable_value(
-                                                &mut self.midi_new_action,
-                                                name.to_owned(),
-                                                label,
-                                            );
-                                        }
-                                    });
-                                if self.midi_new_action == "SwitchScene" {
-                                    ui.label(midi_scene);
-                                    let names: Vec<(uuid::Uuid, String)> = self
-                                        .scenes
-                                        .scenes()
-                                        .iter()
-                                        .map(|s| (s.id, s.name.clone()))
-                                        .collect();
-                                    let selected_name = self
-                                        .midi_new_scene
-                                        .and_then(|id| names.iter().find(|(sid, _)| *sid == id))
-                                        .map(|(_, name)| name.clone())
-                                        .unwrap_or_else(|| self.tr("midi_scene_none").to_owned());
-                                    egui::ComboBox::from_id_salt("midi_scene_pick")
-                                        .selected_text(selected_name)
-                                        .show_ui(ui, |ui| {
-                                            for (id, name) in &names {
-                                                if ui
-                                                    .selectable_label(
-                                                        self.midi_new_scene == Some(*id),
-                                                        name,
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    self.midi_new_scene = Some(*id);
-                                                }
-                                            }
-                                        });
-                                }
-                                if ui.button(midi_add).clicked() {
-                                    let action = match self.midi_new_action.as_str() {
-                                        "ToggleStream" => rivulet_core::MidiAction::ToggleStream,
-                                        "ToggleMute" => rivulet_core::MidiAction::ToggleMute,
-                                        "SetMasterVolume" => {
-                                            rivulet_core::MidiAction::SetMasterVolume
-                                        }
-                                        "ToggleChromaKey" => {
-                                            rivulet_core::MidiAction::ToggleChromaKey
-                                        }
-                                        "SwitchScene" => {
-                                            if let Some(id) = self.midi_new_scene {
-                                                rivulet_core::MidiAction::SwitchScene(id)
-                                            } else {
-                                                rivulet_core::MidiAction::ToggleRecord
-                                            }
-                                        }
-                                        _ => rivulet_core::MidiAction::ToggleRecord,
-                                    };
-                                    self.midi_mapping.bindings.push(
-                                        rivulet_core::MidiBinding::new(
-                                            self.midi_new_channel,
-                                            self.midi_new_kind,
-                                            self.midi_new_number,
-                                            action,
-                                        ),
-                                    );
-                                    self.midi_dirty = true;
-                                }
-                            });
-                            // Learn mode: capture the next moved control into the row.
-                            ui.horizontal(|ui| {
-                                let learn_label = if self.midi_learn {
-                                    self.tr("midi_learn_waiting")
-                                } else {
-                                    self.tr("midi_learn")
-                                };
-                                let mut learn = self.midi_learn;
-                                if ui.selectable_label(self.midi_learn, learn_label).clicked() {
-                                    learn = !self.midi_learn;
-                                    if learn {
-                                        // Start fresh: clear any earlier capture.
-                                        self.midi_learn_captured = None;
-                                    }
-                                }
-                                self.midi_learn = learn;
-                                if let Some(captured) = &self.midi_learn_captured {
-                                    ui.label(format!(
-                                        "{}: {} {} · ch {}",
-                                        self.tr("midi_learn_captured"),
-                                        captured.kind.label(),
-                                        captured.number,
-                                        captured.channel + 1
-                                    ));
-                                    if ui.small_button(self.tr("midi_learn_clear")).clicked() {
-                                        self.midi_learn_captured = None;
-                                    }
-                                }
-                            });
-                            // Per-device presets: save the whole mapping under a name for
-                            // the currently selected device, load it back, or delete it.
-                            let midi_presets_label = self.tr("midi_presets");
-                            let midi_preset_name_hint = self.tr("midi_preset_name_hint");
-                            let midi_preset_save = self.tr("midi_preset_save");
-                            ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new(midi_presets_label).strong());
-                                if ui
-                                    .add_enabled(
-                                        self.midi_devices.get(self.midi_device_index).is_some(),
-                                        egui::TextEdit::singleline(&mut self.midi_preset_name)
-                                            .hint_text(midi_preset_name_hint),
-                                    )
-                                    .changed()
-                                {
-                                    // Keep the dropdown in sync with the typed name.
-                                    self.midi_selected_preset = Some(self.midi_preset_name.clone());
-                                }
-                                if ui
-                                    .add_enabled(
-                                        !self.midi_preset_name.trim().is_empty()
-                                            && self
-                                                .midi_devices
-                                                .get(self.midi_device_index)
-                                                .is_some(),
-                                        egui::Button::new(midi_preset_save),
-                                    )
-                                    .clicked()
-                                {
-                                    if let Some(device) =
-                                        self.midi_devices.get(self.midi_device_index).cloned()
-                                    {
-                                        self.midi_presets.save(
-                                            &device,
-                                            self.midi_preset_name.trim(),
-                                            self.midi_mapping.clone(),
-                                        );
-                                        self.midi_selected_preset =
-                                            Some(self.midi_preset_name.clone());
-                                    }
-                                }
-                            });
-                            let midi_preset_load = self.tr("midi_preset_load");
-                            let midi_preset_apply = self.tr("midi_preset_apply");
-                            let midi_preset_apply_hint = self.tr("midi_preset_apply_hint");
-                            let midi_preset_delete = self.tr("midi_preset_delete");
-                            let midi_preset_delete_hint = self.tr("midi_preset_delete_hint");
-                            if let Some(device) =
-                                self.midi_devices.get(self.midi_device_index).cloned()
-                            {
-                                // Clone the names: they are only used to drive the dropdown
-                                // and the borrow would otherwise fight the mutable `self`
-                                // captures below.
-                                let names: Vec<String> = self
-                                    .midi_presets
-                                    .names_for(&device)
-                                    .into_iter()
-                                    .map(str::to_owned)
-                                    .collect();
-                                if !names.is_empty() {
-                                    ui.horizontal(|ui| {
-                                        ui.label(midi_preset_load);
-                                        egui::ComboBox::from_id_salt("midi_preset_pick")
-                                            .selected_text(
-                                                self.midi_selected_preset
-                                                    .as_deref()
-                                                    .filter(|n| names.iter().any(|c| c == n))
-                                                    .unwrap_or_default(),
-                                            )
-                                            .show_ui(ui, |ui| {
-                                                for name in &names {
-                                                    ui.selectable_value(
-                                                        &mut self.midi_selected_preset,
-                                                        Some(name.clone()),
-                                                        name,
-                                                    );
-                                                }
-                                            });
-                                        if ui
-                                            .add_enabled(
-                                                self.midi_selected_preset.is_some(),
-                                                egui::Button::new(midi_preset_apply),
-                                            )
-                                            .on_hover_text(midi_preset_apply_hint)
-                                            .clicked()
-                                        {
-                                            if let Some(name) = self.midi_selected_preset.clone() {
-                                                if let Some(mapping) =
-                                                    self.midi_presets.load(&device, &name)
-                                                {
-                                                    self.midi_mapping = mapping.clone();
-                                                    self.midi_dirty = true;
-                                                }
-                                            }
-                                        }
-                                        if ui
-                                            .add_enabled(
-                                                self.midi_selected_preset.is_some(),
-                                                egui::Button::new(midi_preset_delete),
-                                            )
-                                            .on_hover_text(midi_preset_delete_hint)
-                                            .clicked()
-                                        {
-                                            if let Some(name) = self.midi_selected_preset.clone() {
-                                                self.midi_presets.delete(&device, &name);
-                                                self.midi_selected_preset = None;
-                                            }
-                                        }
-                                    });
-                                }
-                            }
-                            ui.small(midi_hint);
-                            self.settings_section_header(ui, "updates", self.tr("updates"));
-                            ui.horizontal(|ui| {
-                                ui.label(self.tr_fmt(
-                                    "updates_current_version",
-                                    &[env!("CARGO_PKG_VERSION").to_string()],
-                                ));
-                                if theme::accent_button(ui, self.tr("check_for_updates")).clicked()
-                                {
-                                    self.update_check_clicked = true;
-                                }
-                            });
-                            self.draw_update_status(ui);
-
-                            // Settings: appearance (color scheme)
-                            self.settings_section_header(ui, "theme", self.tr("theme"));
-                            ui.horizontal(|ui| {
-                                for preference in theme::ThemePreference::all() {
-                                    if ui
-                                        .selectable_label(
-                                            self.theme == *preference,
-                                            self.tr(preference.key()),
-                                        )
-                                        .clicked()
-                                    {
-                                        self.theme = *preference;
-                                    }
-                                }
-                            });
-
-                            // Settings: motion (ui-005, WCAG 2.3.3)
-                            self.settings_section_header(ui, "motion", self.tr("motion"));
-                            ui.horizontal(|ui| {
-                                for preference in theme::MotionPreference::all() {
-                                    if ui
-                                        .selectable_label(
-                                            self.motion_preference == *preference,
-                                            self.tr(preference.key()),
-                                        )
-                                        .clicked()
-                                    {
-                                        self.motion_preference = *preference;
-                                    }
-                                }
-                            });
-                            ui.label(egui::RichText::new(self.tr("motion_hint")).small().weak());
-
-                            // Settings: Discord Rich Presence (client id + opt-out)
-                            let discord_section = self.tr("discord_section");
-                            let discord_enable = self.tr("discord_presence_enable");
-                            let discord_client_id_label = self.tr("discord_client_id");
-                            let discord_client_id_hint = self.tr("discord_client_id_hint");
-                            let discord_client_id_apply = self.tr("discord_client_id_apply");
-                            let discord_client_id_note = self.tr("discord_client_id_note");
-                            let discord_large_image_label = self.tr("discord_large_image");
-                            let discord_large_image_hint = self.tr("discord_large_image_hint");
-                            self.settings_section_header(ui, "discord_section", discord_section);
-                            ui.checkbox(&mut self.discord_presence_enabled, discord_enable);
-                            let mut apply_client_id = false;
-                            ui.horizontal(|ui| {
-                                ui.label(discord_client_id_label);
-                                apply_client_id = ui
-                                    .add(
-                                        egui::TextEdit::singleline(
-                                            &mut self.discord_presence_client_id,
-                                        )
-                                        .hint_text(discord_client_id_hint)
-                                        .desired_width(220.0),
-                                    )
-                                    .lost_focus()
-                                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                            });
-                            if ui.button(discord_client_id_apply).clicked() {
-                                apply_client_id = true;
-                            }
-                            // Optional artwork asset: the key of an image uploaded
-                            // in the Discord Developer Portal (Rich Presence → Art
-                            // Assets). Rendered as the card artwork like OBS shows
-                            // its logo instead of the generic placeholder icon.
-                            ui.horizontal(|ui| {
-                                ui.label(discord_large_image_label);
-                                ui.add(
-                                    egui::TextEdit::singleline(
-                                        &mut self.discord_presence_large_image,
-                                    )
-                                    .hint_text(discord_large_image_hint)
-                                    .desired_width(180.0),
-                                );
-                                if ui.button(self.tr("discord_client_id_apply")).clicked() {
-                                    // Force a rebuild so the new artwork applies
-                                    // without restarting the app, and validate the
-                                    // resulting payload immediately (overlong
-                                    // status text / implausible asset key).
-                                    apply_client_id = true;
-                                }
-                            });
-                            ui.small(self.tr("discord_large_image_note"));
-                            if apply_client_id {
-                                self.apply_discord_client_id();
-                                self.apply_discord_payload_validation();
-                            }
-                            if let Some(warning) = self.discord_client_id_warning {
-                                let text = match warning {
-                                    rivulet_core::discord::ClientIdError::NotNumeric => {
-                                        self.tr("discord_client_id_error_not_numeric")
-                                    }
-                                    rivulet_core::discord::ClientIdError::Length => {
-                                        self.tr("discord_client_id_error_length")
-                                    }
-                                };
-                                ui.colored_label(theme::StatusColors::for_ui(ui).error, text);
-                            }
-                            if let Some(issue) = self.discord_payload_warning {
-                                let text = match issue {
-                                    rivulet_core::discord::PayloadIssue::FieldTooLong {
-                                        field,
-                                        len,
-                                    } => self.tr_fmt(
-                                        "discord_payload_error_field_too_long",
-                                        &[field.to_owned(), len.to_string()],
-                                    ),
-                                    rivulet_core::discord::PayloadIssue::InvalidAssetKey => {
-                                        self.tr("discord_payload_error_asset_key").to_string()
-                                    }
-                                };
-                                ui.colored_label(theme::StatusColors::for_ui(ui).error, text);
-                            }
-                            ui.small(discord_client_id_note);
-
-                            // Settings: opt-in usage telemetry (off by default,
-                            // privacy-first; see docs/telemetry.md).
-                            let telemetry_section = self.tr("telemetry_section");
-                            let telemetry_enable = self.tr("telemetry_enable");
-                            let telemetry_note = self.tr("telemetry_note");
-                            self.settings_section_header(
-                                ui,
-                                "telemetry_section",
-                                telemetry_section,
-                            );
-                            if ui
-                                .checkbox(&mut self.telemetry_enabled, telemetry_enable)
-                                .changed()
-                            {
-                                self.apply_telemetry_policy();
-                            }
-                            ui.small(telemetry_note);
-
-                            // Settings: build a redacted crash report for the
-                            // clipboard and open a prefilled GitHub issue. Local
-                            // only — nothing is transmitted (see docs/logging.md).
-                            let crash_section = self.tr("crash_report_section");
-                            let crash_button = self.tr("crash_report_button");
-                            let crash_note = self.tr("crash_report_note");
-                            self.settings_section_header(ui, "crash_report_section", crash_section);
-                            if ui.button(crash_button).clicked() {
-                                self.request_crash_report();
-                            }
-                            ui.small(crash_note);
-                            if let Some(status) = self.crash_report_status.clone() {
-                                ui.small(status);
-                            }
-                        }
-                    }
+                    self.draw_settings_view(ui, &colors);
 
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 0.0;
@@ -16416,6 +10410,35 @@ fn on_file_dialog_cancelled() {
 
 #[cfg(test)]
 mod tests {
+    /// The GUI sources as one text: the per-view modules first (sorted by name),
+    /// then `src/app.rs`. The drawing code now lives in `src/app/views`, so the
+    /// source contracts below read all of it; the order is fixed so
+    /// `split_once` stays deterministic.
+    fn gui_source() -> String {
+        let mut sources = Vec::new();
+        let mut views: Vec<std::path::PathBuf> =
+            std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src/app/views"))
+                .expect("the per-view modules must be readable")
+                .map(|entry| entry.expect("directory entry").path())
+                .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("rs"))
+                .collect();
+        views.sort();
+        for path in views {
+            sources
+                .push(std::fs::read_to_string(&path).unwrap_or_else(|error| {
+                    panic!("{} must be readable: {error}", path.display())
+                }));
+        }
+        sources.push(
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/app.rs"))
+                .expect("GUI source must be readable"),
+        );
+        sources.join(
+            "
+",
+        )
+    }
+
     /// The Settings button must build a report, hand it to the clipboard and
     /// open a prefilled issue — and the report itself must be redacted
     /// *before* it reaches either. The clipboard is the real deliverable, so
@@ -17119,7 +11142,7 @@ mod tests {
         // Text-pins the M5 telemetry wiring: every platform recording stop
         // (Windows/Linux/macOS/aux) must classify the finished session, and the
         // opt-in policy must be applied on startup and from the Settings toggle.
-        let source = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/app.rs"));
+        let source = gui_source();
         let stops = [
             "fn stop_windows_recording",
             "fn stop_linux_recording",
@@ -17233,7 +11256,7 @@ mod tests {
         // honest local-only ingestion path draining into the bounded chat
         // list, a preview path for testing/settus without a live stream, and
         // the startup policy mirror.
-        let source = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/app.rs"));
+        let source = gui_source();
         for required in [
             "fn queue_alert_preview",
             "fn alert_event_to_chat_message",
@@ -17348,7 +11371,7 @@ mod tests {
         // workspace as the middle column (stacking on narrow windows), is
         // bounded by its own constant, badges platforms and exposes a Clear
         // affordance through the testable helper.
-        let source = std::fs::read_to_string("src/app.rs").expect("GUI source readable");
+        let source = gui_source();
         for marker in [
             "fn draw_alerts_dock",
             "fn clear_alert_events",
@@ -17931,7 +11954,7 @@ mod tests {
         // alongside the client id check and renders both warnings with the
         // error palette; both locales translate the new keys (parity test
         // enforces agreement).
-        let source = std::fs::read_to_string("src/app.rs").expect("GUI source readable");
+        let source = gui_source();
         assert!(source.contains("fn apply_discord_payload_validation"));
         assert!(source.contains("validate_set_activity_payload"));
         assert!(source.contains("discord_payload_warning"));
@@ -17965,7 +11988,7 @@ mod tests {
     fn discord_client_id_validation_is_wired_into_settings() {
         // Source contract: the Settings Apply path calls the core validator
         // and renders the warning with the error palette.
-        let source = std::fs::read_to_string("src/app.rs").expect("GUI source readable");
+        let source = gui_source();
         assert!(source.contains("rivulet_core::discord::validate_client_id"));
         assert!(source.contains("discord_client_id_warning"));
         assert!(source.contains("discord_client_id_error_not_numeric"));
@@ -17988,7 +12011,7 @@ mod tests {
         // Source contract: both stream-start paths (button and OBS command)
         // attach the VodTrack derived from the selectors, so an active VOD
         // track actually reaches the dual-output recording branch.
-        let source = std::fs::read_to_string("src/app.rs").expect("GUI source readable");
+        let source = gui_source();
         // Built at runtime so this test's own source text does not count as a
         // match site (self-reference would inflate the count by one).
         let needle = format!(".{}", "with_vod_track(self.stream_vod_track())");
@@ -18009,7 +12032,7 @@ mod tests {
     fn stream_vod_fields_are_runtime_only() {
         // Runtime-only convention: the selectors are not persisted (like the
         // other stream fields); serde skip keeps old configs loadable.
-        let source = std::fs::read_to_string("src/app.rs").expect("GUI source readable");
+        let source = gui_source();
         let field_pos = source
             .find("stream_vod_enabled: bool,")
             .expect("field declaration exists");
@@ -18059,7 +12082,7 @@ mod tests {
         // Source contract: the reconnect affordance lives in draw_presence_status,
         // only appears while not connected and a client id is configured, and
         // sets the flag that the reconcile consumes.
-        let source = std::fs::read_to_string("src/app.rs").expect("GUI source readable");
+        let source = gui_source();
         let draw = source
             .split_once("fn draw_presence_status")
             .map(|(_, rest)| rest)
@@ -18724,7 +12747,7 @@ mod tests {
         // and GUI stream button) clears last_error. Only inspect the part of
         // the file before this test module so the assertions below (which use
         // the same strings) cannot satisfy the counts.
-        let source = std::fs::read_to_string("src/app.rs").expect("GUI source readable");
+        let source = gui_source();
         let production = source
             .split_once("#[cfg(test)]")
             .map(|(head, _)| head)
@@ -18750,7 +12773,7 @@ mod tests {
         // GUI stop handler must go through the non-blocking
         // begin_background_stop() (which arms the engine's background stop
         // plus the visible "finalizing…" status).
-        let source = std::fs::read_to_string("src/app.rs").expect("GUI source readable");
+        let source = gui_source();
         let production = source
             .split_once("#[cfg(test)]")
             .map(|(head, _)| head)
@@ -18927,7 +12950,7 @@ mod tests {
 
     #[test]
     fn ndi_output_is_applied_before_every_session_start() {
-        let source = std::fs::read_to_string("src/app.rs").expect("GUI source readable");
+        let source = gui_source();
         let production = source
             .split_once("#[cfg(test)]")
             .map(|(head, _)| head)
@@ -19055,7 +13078,7 @@ mod tests {
 
     #[test]
     fn macos_record_view_is_wired_into_the_app() {
-        let source = std::fs::read_to_string("src/app.rs").expect("GUI source readable");
+        let source = gui_source();
         let production = source
             .split_once("#[cfg(test)]")
             .map(|(head, _)| head)
@@ -19112,7 +13135,7 @@ mod tests {
     fn presence_legend_is_wired_into_the_stream_view_with_tooltips() {
         // The Stream view must render the status legend: one row per state
         // with an explanatory tooltip, highlighting the active state.
-        let source = std::fs::read_to_string("src/app.rs").expect("GUI source readable");
+        let source = gui_source();
         let draw = source
             .split_once("fn draw_presence_status")
             .map(|(_, rest)| rest)
@@ -19155,7 +13178,7 @@ mod tests {
         // sees Discord's plain "Playing Rivulet" game card with no rich-
         // presence lines and no explanation. The Stream view must expose the
         // adapter's real connection state.
-        let source = std::fs::read_to_string("src/app.rs").expect("GUI source readable");
+        let source = gui_source();
         let draw = source
             .split_once("fn draw_presence_status")
             .map(|(_, rest)| rest)
@@ -19181,7 +13204,7 @@ mod tests {
         // draw code, so toggling recording from the Record view never pushed
         // an update. The per-frame reconcile call must live next to the other
         // reconcilers in the global ui() entry, outside any view branch.
-        let source = std::fs::read_to_string("src/app.rs").expect("GUI source readable");
+        let source = gui_source();
         let sync_line = source
             .lines()
             .find(|l| l.contains("self.sync_discord_presence();"))
@@ -20491,7 +14514,7 @@ mod tests {
         // The action must be rebindable through the Settings hotkey list, live
         // in the shared dispatch, and fire only outside the text-input guard so
         // Delete keeps working for ordinary text editing.
-        let source = std::fs::read_to_string("src/app.rs").expect("GUI source readable");
+        let source = gui_source();
         assert!(
             source.contains("\"record\", \"pause\", \"mute\", \"save_replay\", \"delete_source\"]")
         );
@@ -21532,7 +15555,7 @@ mod tests {
         // Source-pin the platform drain so the combined dock keeps consuming
         // the chat workers' engagement receivers alongside EventSub/Streamlabs,
         // attributed per platform for the per-source rate limiter.
-        let source = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/app.rs"));
+        let source = gui_source();
         for required in [
             "multi.alert_receivers_by_platform()",
             "while let Ok(event) = rx.try_recv()",
@@ -22485,7 +16508,7 @@ mod tests {
         // Source contract for the combined dock: the account list drives the
         // workers, the message list badges platforms, the broadcast reports
         // per-platform outcomes and the migration keeps old configs working.
-        let source = std::fs::read_to_string("src/app.rs").expect("GUI source readable");
+        let source = gui_source();
         let draw = source
             .split_once("fn draw_chat_dock")
             .map(|(_, rest)| rest)
@@ -22536,7 +16559,7 @@ mod tests {
         // ✕ button must disarm through `cancel_chat_reply()`, so the cancel
         // path stays testable and the banner cannot silently lose its
         // translated label or its cancel affordance.
-        let source = std::fs::read_to_string("src/app.rs").expect("GUI source readable");
+        let source = gui_source();
         let draw = source
             .split_once("fn draw_chat_dock")
             .map(|(_, rest)| rest)
@@ -22586,7 +16609,7 @@ mod tests {
         // badge for messages carrying `source_room_id` (Twitch Shared Chat),
         // before the user name, with the translated hover explanation. Plain
         // messages (no source room) must not hit the badge branch.
-        let source = std::fs::read_to_string("src/app.rs").expect("GUI source readable");
+        let source = gui_source();
         let draw = source
             .split_once("fn draw_chat_dock")
             .map(|(_, rest)| rest)
@@ -22637,7 +16660,7 @@ mod tests {
         // Source contract: the badge helper drives the cached Helix lookup
         // (collapsed in-flight, background dispatch, raw-id fallback) and the
         // reconcile loop drains the finished lookup into the cache.
-        let source = std::fs::read_to_string("src/app.rs").expect("GUI source readable");
+        let source = gui_source();
         assert!(
             source.contains("fn shared_room_badge"),
             "the badge helper must exist"
@@ -22685,7 +16708,7 @@ mod tests {
         // (horizontal_wrapped) and the chat/info columns stack instead of
         // clipping, so start/stop, connect, send and mixer controls are
         // never pushed off-screen.
-        let source = std::fs::read_to_string("src/app.rs").expect("GUI source readable");
+        let source = gui_source();
         let stream = source
             .split_once("fn draw_stream_view")
             .map(|(_, rest)| rest)
@@ -22725,7 +16748,7 @@ mod tests {
         // a token is configured; otherwise a lock hint is shown (YouTube shows
         // a read-only hint instead). This keeps the UI from offering an input
         // that Twitch/Kick would reject or YouTube cannot accept.
-        let source = std::fs::read_to_string("src/app.rs").expect("GUI source readable");
+        let source = gui_source();
         let draw = source
             .split_once("fn draw_chat_dock")
             .map(|(_, rest)| rest)
@@ -23439,7 +17462,7 @@ type = {{ kind = "ui_panel", entry_point = "plugin.wasm" }}
         // The Mixer view hosts the full matrix; the Record, Stream and Live
         // views embed the same shared strip (single implementation, four
         // placements - the design-doc contract).
-        let source = fs::read_to_string("src/app.rs").expect("GUI source must be readable");
+        let source = gui_source();
         assert!(source.contains("fn draw_mixer_sources"));
         assert!(source.contains("fn draw_audio_source_strip"));
         assert!(source.contains("fn draw_inline_audio_mixer"));
@@ -23763,7 +17786,7 @@ type = {{ kind = "ui_panel", entry_point = "plugin.wasm" }}
         // The Mixer's Input/Output rows show the device picker; the selected
         // endpoint becomes the source's `wasapi-out:`/`wasapi-in:` device id
         // on add, and routed device sources get capture threads + drains.
-        let source = fs::read_to_string("src/app.rs").expect("GUI source must be readable");
+        let source = gui_source();
         for needle in [
             "audio_mixer_new_source_device_id",
             "audio_device_list",
@@ -23793,7 +17816,7 @@ type = {{ kind = "ui_panel", entry_point = "plugin.wasm" }}
     fn app_audio_process_picker_ui_is_wired() {
         // The Mixer's Application-kind row shows the process picker; the
         // selected pid becomes the source's `pid:<n>` device id on add.
-        let source = fs::read_to_string("src/app.rs").expect("GUI source must be readable");
+        let source = gui_source();
         assert!(source.contains("fn list_audio_processes"));
         assert!(source.contains("audio_mixer_new_source_pid"));
         assert!(source.contains("fn sync_app_audio_captures"));
@@ -23883,7 +17906,7 @@ type = {{ kind = "ui_panel", entry_point = "plugin.wasm" }}
         // on the picker/lifecycle/drain surface must name all three, so a
         // new backend cannot silently regress to Windows-only (the Phase-4
         // field-gating CI failure).
-        let source = fs::read_to_string("src/app.rs").expect("GUI source must be readable");
+        let source = gui_source();
         let triple = "any(target_os = \"windows\", target_os = \"linux\", target_os = \"macos\")";
         let wiring_markers = [
             "fn sync_app_audio_captures(&mut self)",
@@ -24263,6 +18286,148 @@ type = {{ kind = "ui_panel", entry_point = "plugin.wasm" }}
             Some(&serde_json::Value::Bool(true)),
             "the toggle is an output preference and must persist"
         );
+    }
+
+    #[test]
+    fn scene_layer_rect_scales_the_canvas_transform_into_the_preview() {
+        // The Live workspace draws the program scene directly in egui, so a
+        // layer transform has to map from the 1920x1080 scene canvas onto the
+        // picture rect instead of assuming the canvas size.
+        let canvas = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(480.0, 270.0));
+        let transform = rivulet_core::Transform {
+            x: 960.0,
+            y: 540.0,
+            width: 960.0,
+            height: 540.0,
+            ..Default::default()
+        };
+        let rect = RivuletApp::scene_layer_rect(&transform, canvas);
+        assert!((rect.min.x - 250.0).abs() < 0.01, "x: {}", rect.min.x);
+        assert!((rect.min.y - 155.0).abs() < 0.01, "y: {}", rect.min.y);
+        assert!((rect.width() - 240.0).abs() < 0.01, "w: {}", rect.width());
+        assert!((rect.height() - 135.0).abs() < 0.01, "h: {}", rect.height());
+
+        // A layer outside the preview canvas is clipped to it instead of
+        // painting over the workspace.
+        let outside = rivulet_core::Transform {
+            x: 4000.0,
+            y: 0.0,
+            ..Default::default()
+        };
+        assert!(!RivuletApp::scene_layer_rect(&outside, canvas).is_positive());
+    }
+
+    #[test]
+    fn program_scene_rects_are_the_encoded_layer_rects() {
+        // The Live picture must not be a second layout engine: every layer is
+        // mapped with the compositor's own `layer_bounds`, so a layer sits on
+        // screen exactly where the encoder paints it - including a layer that
+        // hangs over the canvas edge and is clipped to it.
+        let mut app = RivuletApp::default();
+        let scene = rivulet_core::Scene::new("Live".to_string());
+        let scene_id = scene.id;
+        app.scenes.add(scene);
+        app.scenes.switch_to(scene_id);
+        for (name, kind, transform) in [
+            (
+                "Screen",
+                rivulet_core::SourceKind::ScreenCapture,
+                rivulet_core::Transform::new(0.0, 0.0, 1920.0, 1080.0),
+            ),
+            (
+                "Cam",
+                rivulet_core::SourceKind::Webcam,
+                rivulet_core::Transform::new(1280.0, 720.0, 640.0, 360.0),
+            ),
+            (
+                "Off canvas",
+                rivulet_core::SourceKind::GameCapture,
+                rivulet_core::Transform::new(-200.0, 900.0, 480.0, 270.0),
+            ),
+        ] {
+            let id = app
+                .source_manager
+                .add_source(rivulet_core::Source::new(name.to_string(), kind));
+            app.source_manager
+                .bind_source(id, scene_id, Some(transform));
+        }
+        let snapshot = rivulet_core::SceneSnapshot::from_scene(
+            app.scenes.get(scene_id).expect("scene"),
+            &app.source_manager,
+            app.scenes.collection(),
+            app.scenes.profile(),
+        );
+        assert_eq!(snapshot.layers.len(), 3);
+
+        let canvas = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(960.0, 540.0));
+        let scale = egui::vec2(
+            canvas.width() / rivulet_core::LIVE_CANVAS_WIDTH as f32,
+            canvas.height() / rivulet_core::LIVE_CANVAS_HEIGHT as f32,
+        );
+        for layer in &snapshot.layers {
+            let bounds = rivulet_core::layer_bounds(
+                &layer.transform,
+                rivulet_core::LIVE_CANVAS_WIDTH,
+                rivulet_core::LIVE_CANVAS_HEIGHT,
+            );
+            let rect = RivuletApp::scene_layer_rect(&layer.transform, canvas);
+            let expected = egui::Rect::from_min_max(
+                canvas.min + egui::vec2(bounds.x0 as f32 * scale.x, bounds.y0 as f32 * scale.y),
+                canvas.min + egui::vec2(bounds.x1 as f32 * scale.x, bounds.y1 as f32 * scale.y),
+            );
+            assert!(
+                (rect.min - expected.min).length() < 0.01
+                    && (rect.max - expected.max).length() < 0.01,
+                "layer {:?} must sit on the encoded rectangle: {rect:?} != {expected:?}",
+                layer.name
+            );
+        }
+    }
+
+    #[test]
+    fn program_layer_quad_rotates_about_the_rect_center() {
+        let rect = egui::Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(40.0, 20.0));
+        assert_eq!(
+            RivuletApp::program_layer_quad(rect, 0.0),
+            [
+                rect.left_top(),
+                rect.right_top(),
+                rect.right_bottom(),
+                rect.left_bottom(),
+            ]
+        );
+        // 90 degrees clockwise on screen (y down) about the center (120, 60):
+        // the wide rect becomes tall, and every corner keeps its distance.
+        let rotated = RivuletApp::program_layer_quad(rect, 90.0);
+        let expected = [
+            egui::pos2(130.0, 40.0),
+            egui::pos2(130.0, 80.0),
+            egui::pos2(110.0, 80.0),
+            egui::pos2(110.0, 40.0),
+        ];
+        for (corner, target) in rotated.into_iter().zip(expected) {
+            assert!(
+                (corner - target).length() < 0.01,
+                "rotated corner {corner:?} != {target:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn program_layer_uv_follows_the_layer_crop() {
+        // A crop is a source-pixel region (`crop_region`), drawn as the
+        // texture's UV rectangle: cropping never moves the layer.
+        let region = rivulet_core::crop_region(100, 50, rivulet_core::Crop::new(10, 5, 20, 5));
+        let uv = RivuletApp::layer_uv(region, egui::vec2(100.0, 50.0));
+        assert!((uv.min.x - 0.1).abs() < 1e-6, "uv.min.x {}", uv.min.x);
+        assert!((uv.min.y - 0.1).abs() < 1e-6, "uv.min.y {}", uv.min.y);
+        assert!((uv.max.x - 0.8).abs() < 1e-6, "uv.max.x {}", uv.max.x);
+        assert!((uv.max.y - 0.9).abs() < 1e-6, "uv.max.y {}", uv.max.y);
+
+        // A crop that consumes the frame leaves no pixels, so the caller keeps
+        // the layer's tile - the same fallback the compositor uses.
+        let consumed = rivulet_core::crop_region(100, 50, rivulet_core::Crop::new(50, 0, 50, 0));
+        assert_eq!(consumed.width, 0);
     }
 
     #[test]

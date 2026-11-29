@@ -622,3 +622,137 @@ fn known_obs_types_map_to_the_matching_rivulet_kind() {
         );
     }
 }
+
+/// The `scene_sources` binding of `name` in `scene`, so a test can read the
+/// transform and crop the mapper produced.
+fn binding<'a>(
+    imported: &'a ObsImport,
+    scene: uuid::Uuid,
+    name: &str,
+) -> &'a rivulet_core::SceneSource {
+    let id = source_id(imported, name);
+    imported
+        .sources
+        .scene_sources(scene)
+        .into_iter()
+        .find(|binding| binding.source_id == id)
+        .expect("the item must be bound in its scene")
+}
+
+#[test]
+fn a_collection_on_another_canvas_is_scaled_to_the_program_canvas() {
+    // OBS 31+ stores the base canvas a collection was authored on. A 1280x720
+    // collection must land where it did in OBS instead of in the top-left
+    // corner of Rivulet's 1920x1080 program canvas.
+    let imported = import(
+        r#"{
+          "name": "Small canvas",
+          "resolution": {"x": 1280, "y": 720},
+          "scene_order": [{"name": "Scene"}],
+          "sources": [
+            {
+              "name": "Scene",
+              "id": "scene",
+              "settings": {"items": [
+                {
+                  "name": "Game",
+                  "pos": {"x": 640.0, "y": 360.0, "alignment": 4},
+                  "bounds_type": 2,
+                  "bounds": {"x": 400.0, "y": 200.0},
+                  "rot": 15.0,
+                  "crop_left": 4,
+                  "crop_bottom": 8
+                },
+                {"name": "Full", "pos": {"x": 0.0, "y": 0.0}}
+              ]}
+            },
+            {"name": "Game", "id": "monitor_capture", "settings": {}},
+            {"name": "Full", "id": "color_source", "settings": {}}
+          ]
+        }"#,
+    );
+    let scene = scene_id(&imported, "Scene");
+
+    // 1280x720 -> 1920x1080 is a factor of 1.5 on both axes.
+    let game = binding(&imported, scene, "Game");
+    let transform = game.transform_override.clone().expect("transform");
+    assert_eq!((transform.width, transform.height), (600.0, 300.0));
+    // Centre anchor: the top-left corner lands half a size before (960, 540).
+    assert_eq!((transform.x, transform.y), (660.0, 390.0));
+    assert_eq!(
+        transform.rotation, 15.0,
+        "an angle is canvas-independent and must not be scaled"
+    );
+    assert_eq!(
+        game.crop,
+        rivulet_core::Crop::new(4, 0, 0, 8),
+        "a crop counts source pixels, not canvas pixels"
+    );
+
+    // An item without `bounds` keeps the canvas-sized default frame.
+    let full = binding(&imported, scene, "Full");
+    let transform = full.transform_override.clone().expect("transform");
+    assert_eq!((transform.width, transform.height), (1920.0, 1080.0));
+
+    assert!(
+        imported.report.notes.iter().any(|note| matches!(
+            note,
+            ObsImportNote::CanvasRescaled {
+                from_width: 1280,
+                from_height: 720
+            }
+        )),
+        "the report must say the layout was scaled: {:?}",
+        imported.report.notes
+    );
+    assert!(
+        imported.report.describe().contains("1280x720 canvas"),
+        "{}",
+        imported.report.describe()
+    );
+}
+
+#[test]
+fn a_collection_on_the_program_canvas_is_not_rescaled() {
+    let imported = import(
+        r#"{
+          "name": "Full HD",
+          "resolution": {"x": 1920, "y": 1080},
+          "scene_order": [{"name": "Scene"}],
+          "sources": [
+            {
+              "name": "Scene",
+              "id": "scene",
+              "settings": {"items": [
+                {
+                  "name": "Game",
+                  "pos": {"x": 100.0, "y": 50.0},
+                  "bounds_type": 2,
+                  "bounds": {"x": 200.0, "y": 100.0}
+                }
+              ]}
+            },
+            {"name": "Game", "id": "monitor_capture", "settings": {}}
+          ]
+        }"#,
+    );
+    let scene = scene_id(&imported, "Scene");
+    let transform = binding(&imported, scene, "Game")
+        .transform_override
+        .clone()
+        .expect("transform");
+    assert_eq!(
+        (transform.x, transform.y, transform.width, transform.height),
+        (100.0, 50.0, 200.0, 100.0),
+        "a collection already on the program canvas keeps its pixels"
+    );
+    assert!(
+        !imported
+            .report
+            .notes
+            .iter()
+            .any(|note| matches!(note, ObsImportNote::CanvasRescaled { .. })),
+        "no scaling, no note: {:?}",
+        imported.report.notes
+    );
+}

@@ -20,6 +20,16 @@
 //! | Source type | [`crate::SourceKind`] for the types in [`source_kind`] |
 //! | `device_id` / `window` / `monitor` | [`crate::Source::device_id`] |
 //!
+//! OBS stores the base canvas a collection was authored on (OBS 31+ writes it
+//! into the collection; older files leave it out). Rivulet composes on the fixed
+//! [`crate::LIVE_CANVAS_WIDTH`] x [`crate::LIVE_CANVAS_HEIGHT`] program canvas, so
+//! a collection from a different base is rescaled: every position and size is
+//! multiplied by the canvas ratio instead of landing at the wrong place, and the
+//! report says so ([`ObsImportNote::CanvasRescaled`]). A collection without a
+//! stored resolution is taken to be 1920x1080 - the OBS default - and nothing is
+//! scaled. Crop and rotation keep their values: a crop counts source pixels and
+//! an angle is canvas-independent.
+//!
 //! Deliberately **not** carried, each reported as an [`ObsImportNote`]:
 //!
 //! - the payload of a source (`url`, `file`, `text`, ...): [`crate::Source`]
@@ -74,6 +84,14 @@ pub enum ObsImportNote {
         /// The settings key that held the payload (`url`, `file`, `text`, ...).
         field: String,
     },
+    /// The collection was authored on a different base canvas than Rivulet's
+    /// 1920x1080 program canvas, so every position and size was scaled.
+    CanvasRescaled {
+        /// Base canvas width the collection was authored on, in pixels.
+        from_width: u32,
+        /// Base canvas height the collection was authored on, in pixels.
+        from_height: u32,
+    },
     /// An item whose OBS `scale` could not be converted because the collection
     /// does not contain the source's native size and the item has no `bounds`.
     ScaleNotConverted {
@@ -126,6 +144,13 @@ impl ObsImportNote {
             }
             Self::PayloadNotCarried { source, field } => format!(
                 "{source:?}: OBS setting {field:?} has no counterpart in a Rivulet source (not carried)"
+            ),
+            Self::CanvasRescaled {
+                from_width,
+                from_height,
+            } => format!(
+                "the collection was authored on a {from_width}x{from_height} canvas; positions and sizes \
+                 were scaled to the 1920x1080 program canvas (crop and rotation keep their values)"
             ),
             Self::ScaleNotConverted { scene, source } => format!(
                 "{scene:?}/{source:?}: OBS scale is relative to the source size, which the collection \
@@ -294,6 +319,11 @@ struct RawCollection {
     sources: Vec<RawSource>,
     #[serde(default)]
     groups: Vec<RawGroup>,
+    /// Base canvas the collection was authored on. OBS 31+ writes it with the
+    /// collection so relative coordinates stay interpretable after a canvas
+    /// change; older collections omit it.
+    #[serde(default)]
+    resolution: Option<RawResolution>,
     #[serde(default)]
     transition: Option<String>,
     #[serde(default)]
@@ -395,6 +425,54 @@ struct RawPos {
     /// the centre.
     #[serde(default)]
     alignment: u32,
+}
+
+/// The collection's base canvas, as OBS writes it (`"resolution": {"x": .., "y": ..}`).
+#[derive(Debug, Default, Deserialize)]
+struct RawResolution {
+    #[serde(default)]
+    x: f32,
+    #[serde(default)]
+    y: f32,
+}
+
+/// How a collection's canvas pixels map onto Rivulet's program canvas.
+///
+/// Each axis scales on its own, the way OBS rescales a collection when its
+/// canvas changes: a layer keeps its relative place and size. A collection with
+/// a different aspect ratio is therefore stretched onto the 16:9 program canvas
+/// instead of leaving part of it unused, which is what the report's note says.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct CanvasScale {
+    x: f32,
+    y: f32,
+}
+
+impl CanvasScale {
+    /// No scaling: the collection already is on the program canvas.
+    const IDENTITY: Self = Self { x: 1.0, y: 1.0 };
+
+    /// Scale from a collection authored on `width` x `height` pixels.
+    fn new(width: f32, height: f32) -> Self {
+        Self {
+            x: crate::live_compositor::LIVE_CANVAS_WIDTH as f32 / width,
+            y: crate::live_compositor::LIVE_CANVAS_HEIGHT as f32 / height,
+        }
+    }
+
+    fn is_identity(self) -> bool {
+        (self.x - 1.0).abs() < f32::EPSILON && (self.y - 1.0).abs() < f32::EPSILON
+    }
+
+    /// Scale a position or offset.
+    fn point(self, x: f32, y: f32) -> (f32, f32) {
+        (x * self.x, y * self.y)
+    }
+
+    /// Scale a size.
+    fn size(self, width: f32, height: f32) -> (f32, f32) {
+        (width * self.x, height * self.y)
+    }
 }
 
 fn default_true() -> bool {
@@ -521,6 +599,26 @@ fn build(raw: RawCollection) -> ObsImport {
         skipped: 0,
         notes: Vec::new(),
     };
+
+    // The canvas the collection was authored on. A different base means every
+    // `pos`/`bounds` in the file refers to that canvas, not to Rivulet's
+    // 1920x1080 program canvas.
+    let base_canvas = raw
+        .resolution
+        .as_ref()
+        .filter(|resolution| resolution.x > 0.0 && resolution.y > 0.0)
+        .map(|resolution| CanvasScale::new(resolution.x, resolution.y));
+    let scale = base_canvas.unwrap_or(CanvasScale::IDENTITY);
+    if !scale.is_identity() {
+        let base = raw
+            .resolution
+            .as_ref()
+            .expect("a scaling needs the resolution it came from");
+        report.notes.push(ObsImportNote::CanvasRescaled {
+            from_width: base.x.round() as u32,
+            from_height: base.y.round() as u32,
+        });
+    }
 
     // Containers (scenes + groups) and their membership, as OBS names them.
     let scene_names: Vec<String> = raw
@@ -666,7 +764,7 @@ fn build(raw: RawCollection) -> ObsImport {
                 });
                 continue;
             };
-            let (transform, scale_known) = transform_for(item);
+            let (transform, scale_known) = transform_for(item, scale);
             if !scale_known {
                 report.notes.push(ObsImportNote::ScaleNotConverted {
                     scene: raw_source.name.clone(),
@@ -772,20 +870,26 @@ fn device_id(settings: &RawSettings) -> Option<String> {
 /// collection does not contain. `bounds` (when `bounds_type` is set) is absolute
 /// pixels, so it is the one size we can carry; otherwise the item keeps
 /// Rivulet's default frame size and `false` tells the caller to report it.
-fn transform_for(item: &RawItem) -> (Transform, bool) {
+///
+/// Position and size are converted through `scale` into program-canvas pixels;
+/// the rotation angle and the crop (source pixels) are canvas-independent and
+/// stay as they are.
+fn transform_for(item: &RawItem, scale: CanvasScale) -> (Transform, bool) {
     let mut transform = Transform::default();
     let bounds_usable = item.bounds_type != 0 && item.bounds.x > 0.0 && item.bounds.y > 0.0;
     if bounds_usable {
-        transform.width = item.bounds.x;
-        transform.height = item.bounds.y;
+        let (width, height) = scale.size(item.bounds.x, item.bounds.y);
+        transform.width = width;
+        transform.height = height;
     }
     transform.rotation = item.rot;
     // OBS positions an item by its alignment anchor; Rivulet's transform is
     // the top-left corner, so the anchor offset is subtracted. An anchor of 0
     // (top-left) leaves the position untouched.
     let (fx, fy) = alignment_factors(item.pos.alignment);
-    transform.x = item.pos.x - fx * transform.width;
-    transform.y = item.pos.y - fy * transform.height;
+    let (x, y) = scale.point(item.pos.x, item.pos.y);
+    transform.x = x - fx * transform.width;
+    transform.y = y - fy * transform.height;
     (transform, bounds_usable)
 }
 

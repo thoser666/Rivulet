@@ -3,6 +3,29 @@
 //! These tests complement the semantic UI snapshots. They intentionally avoid
 //! pixel comparisons, which are unstable across OS font rasterizers.
 
+use std::fs;
+use std::path::PathBuf;
+
+/// The GUI sources as one text: the per-view modules first (sorted by name),
+/// then `src/app.rs` with the shared drawing code and the state.
+fn gui_source() -> String {
+    let mut sources = Vec::new();
+    let mut views: Vec<PathBuf> = fs::read_dir("src/app/views")
+        .expect("the per-view modules must be readable")
+        .map(|entry| entry.expect("directory entry").path())
+        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("rs"))
+        .collect();
+    views.sort();
+    for path in views {
+        sources.push(
+            fs::read_to_string(&path)
+                .unwrap_or_else(|error| panic!("{} must be readable: {error}", path.display())),
+        );
+    }
+    sources.push(fs::read_to_string("src/app.rs").expect("GUI source must be readable"));
+    sources.join("\n")
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct AccessibilityReport {
     primary_actions_labeled: bool,
@@ -43,7 +66,7 @@ fn accessibility_report_is_stable() {
 /// threshold, so the start/stop, connect and send controls are never
 /// clipped off-screen.
 fn narrow_layout_is_responsive() -> bool {
-    let source = std::fs::read_to_string("src/app.rs").expect("GUI source must be readable");
+    let source = gui_source();
     let main = std::fs::read_to_string("src/main.rs").expect("GUI main must be readable");
     let stream = source
         .split_once("fn draw_stream_view")
@@ -105,7 +128,7 @@ fn accessibility_report() -> AccessibilityReport {
 /// and `paint_interaction_stroke` draws the visible focus ring on `has_focus`),
 /// so keyboard users can reach all views in document order.
 fn navigation_has_focus_order() -> bool {
-    let source = std::fs::read_to_string("src/app.rs").expect("GUI source must be readable");
+    let source = gui_source();
     let nav = source
         .split_once("fn ui(&mut self, ui: &mut egui::Ui")
         .map(|(_, rest)| rest)
