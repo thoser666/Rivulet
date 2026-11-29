@@ -22991,6 +22991,24 @@ type = {{ kind = "ui_panel", entry_point = "plugin.wasm" }}
     }
 
     #[test]
+    fn record_view_transport_labels_are_translated() {
+        use rivulet_core::Locale;
+        // The record view's transport buttons once rendered hard-coded English
+        // text; the keys must exist in both locales and carry a translation
+        // rather than falling back to the key name.
+        assert_eq!(Locale::En.tr("pause_recording"), "Pause");
+        assert_eq!(Locale::De.tr("pause_recording"), "Pausieren");
+        assert_eq!(Locale::En.tr("resume_recording"), "Resume");
+        assert_eq!(Locale::De.tr("resume_recording"), "Fortsetzen");
+        assert_eq!(Locale::En.tr("mute_recording"), "Mute");
+        assert_eq!(Locale::De.tr("mute_recording"), "Stummschalten");
+        assert_eq!(Locale::En.tr("unmute_recording"), "Unmute");
+        assert_eq!(Locale::De.tr("unmute_recording"), "Ton einschalten");
+        assert_ne!(Locale::En.tr("stop_recording"), "stop_recording");
+        assert_ne!(Locale::De.tr("stop_recording"), "stop_recording");
+    }
+
+    #[test]
     fn audio_mixer_i18n_keys_translate_in_both_locales() {
         use rivulet_core::Locale;
         for key in [
