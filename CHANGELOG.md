@@ -1,5 +1,24 @@
 ## [Unreleased]
 
+- feat(gui): **the Live workspace is laid out for an 800x600 window.** The view
+  used to stack picture, scene dock and mixer in the page's scroll area, so the
+  dock started below the fold and the preview was scaled by width only
+  (clamped to 50 %) and could overrun the viewport height. The picture and the
+  scene dock now share the top row (dock on the right), the mixer is a strip
+  below, and the preview fits the remaining width *and* height
+  (`fit_preview_size`). The page's scroll area is skipped for this view (every
+  other view keeps it), so the heading, the record/stream bar and the whole
+  workspace stay on screen at 800x600 without scrolling; only the dock and the
+  mixer scroll inside themselves. When the remaining height drops below what the
+  layout needs (small window, several status/error lines), the view falls back
+  to a scroll area at its minimum height instead of clipping the mixer
+  (`live_workspace_needs_scroll` / `live_workspace_min_height`, unit-tested). The preview also reserves its box before the
+  first frame — the last frame's aspect ratio, 16:9 while none has arrived — and
+  keeps the outline while empty, so the workspace no longer jumps when a frame
+  stream starts late or stalls; the Record view keeps its width-only sizing.
+  New unit test
+  `live_preview_fits_both_dimensions_and_reserves_before_the_first_frame`.
+
 - ci(deps): **`cargo-deny-action` moves to v2.1.5.** Upstream published
   v2.1.4 and then v2.1.5 after the v2.1.3 pin, and the blocking
   `Stale Action Pins (gate)` check fails an open PR on any same-major release
