@@ -137,10 +137,14 @@ fn navigation_has_focus_order() -> bool {
         .split_once("fn draw_region_editor")
         .map(|(head, _)| head)
         .unwrap_or(nav);
-    nav.contains("for view in AppView::all()")
-        && nav.contains("ui.selectable_label(self.view == *view, self.tr(view.nav_key()))")
-        && nav.contains("theme::paint_interaction_stroke(ui, &response)")
-        && nav.contains("if response.clicked()")
+    // Whitespace is stripped so the contract pins the widget calls and their
+    // arguments rather than the rustfmt line breaking (the entry carries a
+    // shortcut hint now, so the call can wrap differently).
+    let nav = nav.split_whitespace().collect::<String>();
+    nav.contains("forviewinAppView::all()")
+        && nav.contains(".selectable_label(self.view==*view,self.tr(view.nav_key()))")
+        && nav.contains("theme::paint_interaction_stroke(ui,&response)")
+        && nav.contains("ifresponse.clicked()")
 }
 
 /// AccessKit (native AT bridge: Windows UIA/Narrator, macOS AX/VoiceOver) must

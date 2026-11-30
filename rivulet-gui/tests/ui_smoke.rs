@@ -291,6 +291,70 @@ fn scene_multi_select_contract_exposes_selection_and_bulk_actions() {
 }
 
 #[test]
+fn view_shortcuts_bind_ctrl_digits_without_colliding_with_scene_keys() {
+    // Every view is reachable from the keyboard, and the shortcut cannot steal
+    // a key from text input or from the scene hotkeys.
+    let source = fs::read_to_string("src/app.rs").expect("GUI source must be readable");
+    let mapping = source
+        .split_once("fn shortcut_key(self) -> egui::Key")
+        .map(|(_, rest)| rest)
+        .expect("AppView must expose a view shortcut");
+    let body = mapping
+        .split_once("fn shortcut_hint(self) -> String")
+        .map(|(body, _)| body)
+        .expect("the shortcut hint must follow the key mapping");
+    for digit in 1..=8 {
+        assert_eq!(
+            body.matches(&format!("egui::Key::Num{digit}")).count(),
+            1,
+            "Ctrl/Cmd+{digit} must be bound to exactly one view"
+        );
+    }
+    assert!(
+        !body.contains("egui::Key::F"),
+        "view shortcuts must not reuse the scene F-keys"
+    );
+    // The scenes' keys stay unmodified, so no scene binding equals a
+    // command-modified digit. The scenes view lives in its own module since the
+    // view split, so the binding is looked up across the GUI sources.
+    assert!(gui_source().contains("HotkeyBinding::plain(self.scene_hotkey_key)"));
+
+    // Dispatch: behind the same text-input guard as the scene shortcuts, and
+    // gated on the platform command modifier without Alt/Shift.
+    let guard = source
+        .find("if i.modifiers.command && !i.modifiers.alt && !i.modifiers.shift {")
+        .expect("view switching must require Ctrl/Cmd and ignore Alt/Shift");
+    let dispatch = source
+        .find("i.key_pressed(view.shortcut_key())")
+        .expect("the view shortcuts must be dispatched");
+    assert!(
+        guard < dispatch && dispatch - guard < 300,
+        "the command guard must enclose the view dispatch"
+    );
+    let text_input_guard = source
+        .find("if !wants_keyboard_input {")
+        .expect("global shortcuts must be guarded against text input");
+    assert!(
+        text_input_guard < guard,
+        "view switching must not fire while a text field is focused"
+    );
+
+    // The hint is shown in the sidebar entry, not only in a tooltip.
+    let nav = source
+        .split_once("egui::Panel::left(\"nav_panel\")")
+        .map(|(_, rest)| rest)
+        .expect("the navigation sidebar must exist");
+    let nav = nav
+        .split_once("egui::CentralPanel")
+        .map(|(body, _)| body)
+        .expect("the sidebar must precede the central panel");
+    assert!(
+        nav.contains("view.shortcut_hint()"),
+        "every sidebar entry must show its shortcut hint"
+    );
+}
+
+#[test]
 fn accessibility_contract_requires_labels_focus_and_contrast() {
     let source = gui_source();
     let theme = fs::read_to_string("src/theme.rs").expect("theme source must be readable");

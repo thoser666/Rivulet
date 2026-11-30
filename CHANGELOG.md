@@ -111,6 +111,18 @@
   `settings_group_streaming`, `settings_group_signals`,
   `settings_group_advanced`).
 
+- feat(gui): **the sidebar views have `Ctrl/Cmd+1..8` shortcuts.** The eight
+  `AppView`s in `AppView::all()` order (Live, Record, Mixer, Scenes, Stream,
+  Assistant, Settings, Help) switch on the platform command modifier plus their
+  position, and each sidebar entry shows its combo as a dimmed hint
+  (`Ctrl+1`…`Ctrl+8`, `Cmd+1`… on macOS, matching the modifier that is actually
+  dispatched). The digits are modified on purpose: plain `1`..`8` stay with text
+  input and the unmodified `F1`..`F8` scene hotkeys keep their keys, so nothing
+  is shadowed. Dispatch shares the scene shortcuts' text-input guard, so typing
+  in the chat or a rename field never changes the view; the `ui_smoke` contract
+  test `view_shortcuts_bind_ctrl_digits_without_colliding_with_scene_keys` pins
+  the mapping, the modifier guard, the sidebar hint and the F-key separation.
+
 - fix(gui): **the record view's transport buttons are translated.** Stop, pause
   and mute were hard-coded English ("⏹ Stop Recording", "⏸ Pause", "▶ Resume",
   "🔇 Mute", "🔊 Unmute") while every other label in the same panel went through
