@@ -20,15 +20,23 @@
 //! | Source type | [`crate::SourceKind`] for the types in [`source_kind`] |
 //! | `device_id` / `window` / `monitor` | [`crate::Source::device_id`] |
 //!
-//! OBS stores the base canvas a collection was authored on (OBS 31+ writes it
-//! into the collection; older files leave it out). Rivulet composes on the fixed
-//! [`crate::LIVE_CANVAS_WIDTH`] x [`crate::LIVE_CANVAS_HEIGHT`] program canvas, so
-//! a collection from a different base is rescaled: every position and size is
-//! multiplied by the canvas ratio instead of landing at the wrong place, and the
-//! report says so ([`ObsImportNote::CanvasRescaled`]). A collection without a
-//! stored resolution is taken to be 1920x1080 - the OBS default - and nothing is
-//! scaled. Crop and rotation keep their values: a crop counts source pixels and
-//! an angle is canvas-independent.
+//! OBS stores the base canvas a collection was authored on: OBS 31+ writes it as
+//! the top-level `resolution`, the canvas every saved `pos` and `bounds` is in
+//! (checked against real 31+ collections: an item at `pos: 0,0` carries
+//! `pos_rel: -1.7778,-1.0`, the normalized position on 1920x1080). A collection
+//! migrated to relative coordinates also records the canvas it was migrated
+//! from as `migration_resolution`; older files leave both out. Rivulet composes
+//! on the fixed [`crate::LIVE_CANVAS_WIDTH`] x [`crate::LIVE_CANVAS_HEIGHT`]
+//! program canvas, so a collection from a different base is rescaled: every
+//! position and size is multiplied by the canvas ratio instead of landing at
+//! the wrong place, and the report says so
+//! ([`ObsImportNote::CanvasRescaled`]). `migration_resolution` is the fallback
+//! when `resolution` is missing. The `canvases` array is deliberately not read:
+//! OBS stores only `{"info": {"name", "uuid", "private", "flags"}}` per
+//! canvas, so it names extra canvases without carrying a resolution. A
+//! collection that names no canvas is taken to be 1920x1080 - the OBS default -
+//! and nothing is scaled. Crop and rotation keep their values: a crop counts
+//! source pixels and an angle is canvas-independent.
 //!
 //! Deliberately **not** carried, each reported as an [`ObsImportNote`]:
 //!
@@ -324,6 +332,11 @@ struct RawCollection {
     /// change; older collections omit it.
     #[serde(default)]
     resolution: Option<RawResolution>,
+    /// Canvas a version-2 collection was migrated from when it switched to
+    /// relative coordinates. The fallback for a file the frontend saved without
+    /// `resolution`.
+    #[serde(default)]
+    migration_resolution: Option<RawResolution>,
     #[serde(default)]
     transition: Option<String>,
     #[serde(default)]
@@ -434,6 +447,21 @@ struct RawResolution {
     x: f32,
     #[serde(default)]
     y: f32,
+}
+
+impl RawCollection {
+    /// The canvas the collection's absolute `pos` and `bounds` are in.
+    ///
+    /// `resolution` is what OBS writes on every save; `migration_resolution`
+    /// is the second canvas a version-2 file names, used when the frontend had
+    /// no last-used resolution to store. A zero or negative edge is not a
+    /// canvas, so it is skipped instead of dividing by zero.
+    fn base_resolution(&self) -> Option<&RawResolution> {
+        [self.resolution.as_ref(), self.migration_resolution.as_ref()]
+            .into_iter()
+            .flatten()
+            .find(|resolution| resolution.x > 0.0 && resolution.y > 0.0)
+    }
 }
 
 /// How a collection's canvas pixels map onto Rivulet's program canvas.
@@ -603,17 +631,11 @@ fn build(raw: RawCollection) -> ObsImport {
     // The canvas the collection was authored on. A different base means every
     // `pos`/`bounds` in the file refers to that canvas, not to Rivulet's
     // 1920x1080 program canvas.
-    let base_canvas = raw
-        .resolution
-        .as_ref()
-        .filter(|resolution| resolution.x > 0.0 && resolution.y > 0.0)
-        .map(|resolution| CanvasScale::new(resolution.x, resolution.y));
-    let scale = base_canvas.unwrap_or(CanvasScale::IDENTITY);
-    if !scale.is_identity() {
-        let base = raw
-            .resolution
-            .as_ref()
-            .expect("a scaling needs the resolution it came from");
+    let base_canvas = raw.base_resolution();
+    let scale = base_canvas
+        .map(|base| CanvasScale::new(base.x, base.y))
+        .unwrap_or(CanvasScale::IDENTITY);
+    if let Some(base) = base_canvas.filter(|_| !scale.is_identity()) {
         report.notes.push(ObsImportNote::CanvasRescaled {
             from_width: base.x.round() as u32,
             from_height: base.y.round() as u32,

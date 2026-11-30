@@ -229,11 +229,12 @@ rivulet import-obs Stream.json --out rivulet-scenes.json
   OBS-Quellentypen ohne Rivulet-Gegenstück, die globale Transition der
   Sammlung und OBS-`scale` ohne `bounds` (die Sammlung enthält die native
   Quellgröße nicht). Nichts wird stillschweigend verworfen.
-- Eine Sammlung mit anderer Basisauflösung (OBS 31+ speichert sie in der
-  Sammlung) wird beim Import auf den 1920×1080-Canvas des Programms
-  umgerechnet: Positionen und Größen sind skaliert, damit die Szene dort sitzt
-  wie in OBS; Crop (Quellpixel) und Drehwinkel bleiben unverändert, und der
-  Bericht nennt die Ausgangsauflösung.
+- Eine Sammlung mit anderer Basisauflösung (OBS 31+ speichert sie als
+  `resolution`; fehlt die, gilt `migration_resolution` — `canvases` enthält nur
+  Canvas-Namen, keine Größe) wird beim Import auf den 1920×1080-Canvas des
+  Programms umgerechnet: Positionen und Größen sind skaliert, damit die Szene
+  dort sitzt wie in OBS; Crop (Quellpixel) und Drehwinkel bleiben unverändert,
+  und der Bericht nennt die Ausgangsauflösung.
 - `--out` schreibt den Szenenbaum atomar im Format, das die GUI unter
   *Szenen → Szenensammlung importieren* liest. Quell-Bindungen stehen im
   Bericht und im Modell; die GUI-Szenensammlung speichert bisher nur Szenen,

@@ -756,3 +756,155 @@ fn a_collection_on_the_program_canvas_is_not_rescaled() {
         imported.report.notes
     );
 }
+
+#[test]
+fn a_collection_without_a_resolution_uses_its_migration_resolution() {
+    // A version-2 collection records the canvas it was migrated from as
+    // `migration_resolution`. When the frontend saved no `resolution`, that is
+    // the only canvas the file names, so it decides the scale.
+    let imported = import(
+        r#"{
+          "name": "Migrated",
+          "migration_resolution": {"x": 1280, "y": 720},
+          "scene_order": [{"name": "Scene"}],
+          "sources": [
+            {
+              "name": "Scene",
+              "id": "scene",
+              "settings": {"items": [
+                {
+                  "name": "Game",
+                  "pos": {"x": 640.0, "y": 360.0, "alignment": 4},
+                  "bounds_type": 2,
+                  "bounds": {"x": 400.0, "y": 200.0}
+                }
+              ]}
+            },
+            {"name": "Game", "id": "monitor_capture", "settings": {}}
+          ]
+        }"#,
+    );
+    let scene = scene_id(&imported, "Scene");
+    let transform = binding(&imported, scene, "Game")
+        .transform_override
+        .clone()
+        .expect("transform");
+    assert_eq!(
+        (transform.width, transform.height),
+        (600.0, 300.0),
+        "1280x720 coordinates scale by 1.5"
+    );
+    assert_eq!((transform.x, transform.y), (660.0, 390.0));
+    assert!(
+        imported.report.notes.iter().any(|note| matches!(
+            note,
+            ObsImportNote::CanvasRescaled {
+                from_width: 1280,
+                from_height: 720
+            }
+        )),
+        "the report must name the canvas the file recorded: {:?}",
+        imported.report.notes
+    );
+}
+
+#[test]
+fn the_saved_resolution_wins_over_the_migration_resolution() {
+    // A real 31+ collection can name both: `resolution` is the canvas its
+    // coordinates are in, `migration_resolution` the one it was migrated from.
+    let imported = import(
+        r#"{
+          "name": "Migrated then resized",
+          "resolution": {"x": 1280, "y": 720},
+          "migration_resolution": {"x": 2560, "y": 1440},
+          "scene_order": [{"name": "Scene"}],
+          "sources": [
+            {
+              "name": "Scene",
+              "id": "scene",
+              "settings": {"items": [
+                {
+                  "name": "Game",
+                  "pos": {"x": 640.0, "y": 360.0, "alignment": 4},
+                  "bounds_type": 2,
+                  "bounds": {"x": 400.0, "y": 200.0}
+                }
+              ]}
+            },
+            {"name": "Game", "id": "monitor_capture", "settings": {}}
+          ]
+        }"#,
+    );
+    let scene = scene_id(&imported, "Scene");
+    let transform = binding(&imported, scene, "Game")
+        .transform_override
+        .clone()
+        .expect("transform");
+    assert_eq!(
+        (transform.width, transform.height),
+        (600.0, 300.0),
+        "1280x720 coordinates scale by 1.5; the 2560x1440 history does not apply"
+    );
+    assert!(
+        imported.report.notes.iter().any(|note| matches!(
+            note,
+            ObsImportNote::CanvasRescaled {
+                from_width: 1280,
+                from_height: 720
+            }
+        )),
+        "{:?}",
+        imported.report.notes
+    );
+}
+
+#[test]
+fn canvases_name_a_canvas_without_carrying_its_resolution() {
+    // `canvases` in a real 31+ collection is metadata only - `{"info": {"name",
+    // "uuid", "private", "flags"}}` - so it cannot scale a collection and must
+    // not be mistaken for a resolution.
+    let imported = import(
+        r#"{
+          "name": "Vertical canvas",
+          "version": 1,
+          "canvases": [
+            {"info": {"name": "Vertical", "uuid": "dda7fc5e-9b14-4378-b892-5220b82491fe", "private": false, "flags": 14}}
+          ],
+          "scene_order": [{"name": "Scene"}],
+          "sources": [
+            {
+              "name": "Scene",
+              "id": "scene",
+              "settings": {"items": [
+                {
+                  "name": "Game",
+                  "pos": {"x": 100.0, "y": 50.0},
+                  "bounds_type": 2,
+                  "bounds": {"x": 200.0, "y": 100.0}
+                }
+              ]}
+            },
+            {"name": "Game", "id": "monitor_capture", "settings": {}}
+          ]
+        }"#,
+    );
+    let scene = scene_id(&imported, "Scene");
+    let transform = binding(&imported, scene, "Game")
+        .transform_override
+        .clone()
+        .expect("transform");
+    assert_eq!(
+        (transform.x, transform.y, transform.width, transform.height),
+        (100.0, 50.0, 200.0, 100.0),
+        "a canvas name is not a resolution"
+    );
+    assert!(
+        !imported
+            .report
+            .notes
+            .iter()
+            .any(|note| matches!(note, ObsImportNote::CanvasRescaled { .. })),
+        "no resolution, no scaling: {:?}",
+        imported.report.notes
+    );
+}

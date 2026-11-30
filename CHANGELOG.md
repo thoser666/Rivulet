@@ -14,6 +14,19 @@
   `a_rotated_tile_paints_the_rotated_rect_not_its_box` (core),
   `program_scene_rect_is_the_rotated_bounding_box` (GUI).
 
+- feat(core): **an OBS collection without `resolution` falls back to
+  `migration_resolution`.** Checked against real OBS 31+ collections: the base
+  canvas is the top-level `resolution` (an item at `pos: 0,0` carries
+  `pos_rel: -1.7778,-1.0`, the position normalized on 1920x1080), while
+  `migration_resolution` records the canvas a version-2 collection was migrated
+  from. A file that names only the latter is now scaled from it instead of
+  being taken as 1920x1080. The `canvases` array is not read: OBS stores only
+  `{"info": {"name", "uuid", "private", "flags"}}` per canvas, so it names
+  canvases without carrying a resolution. Tests:
+  `a_collection_without_a_resolution_uses_its_migration_resolution`,
+  `the_saved_resolution_wins_over_the_migration_resolution` and
+  `canvases_name_a_canvas_without_carrying_its_resolution`.
+
 - fix(gui): **the Live picture shows crop and rotation of the encoded picture.**
   The program picture ignored a layer's crop and drew a rotated layer
   unrotated, so a scene could look different on screen than in the recording
