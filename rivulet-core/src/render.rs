@@ -28,7 +28,7 @@
 
 use crate::clock::{frame_interval_ns, VirtualClock};
 use crate::inspect::NondeterminismReport;
-use crate::source::{Source, SourceKind, SourceManager, TestVideoSource};
+use crate::source::{Crop, Source, SourceKind, SourceManager, TestVideoSource};
 use crate::test_helpers::GoldenFrame;
 use crate::{
     RecordingContainer, RivuletEngine, Scene, SceneSnapshot, SnapshotFrame, Transform, VideoEncoder,
@@ -70,6 +70,14 @@ pub struct RenderLayerConfig {
     /// Placement on the canvas.
     #[serde(default)]
     pub transform: Transform,
+    /// Source-pixel region the layer shows, exactly like a scene layer's crop:
+    /// the cropped region is scaled into the transform rect, so a crop never
+    /// moves the layer. A rendered layer's content is generated at its
+    /// transform size, so these values are relative to that. Defaults to the
+    /// whole source, which is what every config written before the field
+    /// existed means.
+    #[serde(default)]
+    pub crop: Crop,
     /// Paint order; higher is on top. Ties break on layer index, so a config
     /// that leaves `z_order` at its default is still fully determined.
     #[serde(default)]
@@ -240,6 +248,7 @@ impl SceneRenderConfig {
             let id = sources.add_source(source);
             sources.bind_source(id, scene.id, Some(layer.transform.clone()));
             sources.set_visibility(id, scene.id, layer.visible);
+            sources.set_crop(id, scene.id, layer.crop);
             placed.push(PlacedLayer {
                 source_id: id,
                 layer,
@@ -579,6 +588,7 @@ mod tests {
                     name: "Backdrop".to_string(),
                     kind: SourceKind::Color,
                     transform: Transform::new(0.0, 0.0, 64.0, 48.0),
+                    crop: Crop::default(),
                     z_order: 0,
                     visible: true,
                     animated: false,
@@ -587,6 +597,7 @@ mod tests {
                     name: "Motion".to_string(),
                     kind: SourceKind::GameCapture,
                     transform: Transform::new(8.0, 8.0, 32.0, 24.0),
+                    crop: Crop::default(),
                     z_order: 1,
                     visible: true,
                     animated: true,
@@ -685,6 +696,64 @@ mod tests {
     }
 
     #[test]
+    fn a_configured_crop_reaches_the_composed_layer() {
+        // A cropped reference frame could only be produced in the GUI until
+        // now: render configs carried a transform but no crop. The field has
+        // to land on the scene binding, because that is what the compositor
+        // reads, and the layer must keep its placement.
+        let mut config = demo_config();
+        config.layers[1].crop = Crop::new(4, 2, 4, 2);
+        let (scene, sources) = config.build_scene();
+        let binding = sources
+            .scene_sources(scene.id)
+            .into_iter()
+            .find(|binding| {
+                sources
+                    .get_source(binding.source_id)
+                    .is_some_and(|source| source.name == "Motion")
+            })
+            .expect("the configured layer became a scene item");
+        assert_eq!(binding.crop, Crop::new(4, 2, 4, 2));
+
+        let cropped = config.render_frame(5);
+        let mut uncropped = config.clone();
+        uncropped.layers[1].crop = Crop::default();
+        let whole = uncropped.render_frame(5);
+        let pixel = |frame: &GoldenFrame, x: u32, y: u32| {
+            let offset = ((y * frame.width + x) * 4) as usize;
+            frame.rgba[offset..offset + 4].to_vec()
+        };
+        assert!(
+            (8..40).any(|x| (8..32).any(|y| pixel(&cropped, x, y) != pixel(&whole, x, y))),
+            "the crop must change the pixels inside the layer"
+        );
+        // The layer sits at 8,8 with a 32x24 transform; the backdrop pixel at
+        // 2,2 is outside it either way, so cropping must not move the layer.
+        assert_eq!(
+            pixel(&cropped, 2, 2),
+            pixel(&whole, 2, 2),
+            "a crop must not move the layer"
+        );
+    }
+
+    #[test]
+    fn a_layer_without_a_crop_keeps_the_whole_source() {
+        // Configs written before the field existed must keep rendering: a
+        // missing `crop` means no crop, not a config error.
+        let config = demo_config();
+        let mut value = serde_json::to_value(&config).expect("serialize");
+        for layer in value["layers"].as_array_mut().expect("layers array") {
+            layer.as_object_mut().expect("layer object").remove("crop");
+        }
+        let parsed: SceneRenderConfig = serde_json::from_value(value).expect("deserialize");
+        assert!(parsed
+            .layers
+            .iter()
+            .all(|layer| layer.crop == Crop::default()));
+        assert_eq!(parsed, config);
+    }
+
+    #[test]
     fn validation_names_the_offending_key() {
         let mut config = demo_config();
         config.canvas.width = 0;
@@ -713,6 +782,7 @@ mod tests {
             name: "  ".to_string(),
             kind: SourceKind::Color,
             transform: Transform::default(),
+            crop: Crop::default(),
             z_order: 0,
             visible: true,
             animated: true,
@@ -768,6 +838,7 @@ mod tests {
                 name: format!("Layer{index}"),
                 kind: SourceKind::Color,
                 transform: Transform::default(),
+                crop: Crop::default(),
                 z_order: 0,
                 visible: true,
                 animated: false,

@@ -7,6 +7,16 @@
   has no part in. The pin moves `8a0cd65` -> `88b7839` in `ci.yml` and
   `release.yml`; `docs/ci-action-pins.md` is regenerated and the
   `PINNED_ACTIONS` table in `rivulet-core/tests/ci_pinning.rs` matches.
+- feat(core): **a `rivulet render` layer can carry a crop.** A cropped reference
+  frame required the GUI, because `RenderLayerConfig` had a transform but no
+  crop, so a headless render of a cropped scene drew the whole source. The new
+  `crop` field is written onto the scene binding the config builds, which is
+  the same field the compositor reads, so the rendered frame crops exactly like
+  the editor's layer: the region is scaled into the transform rect and the
+  layer does not move. Omitting the key keeps the whole source, so existing
+  configs render unchanged. Tests:
+  `a_configured_crop_reaches_the_composed_layer` and
+  `a_layer_without_a_crop_keeps_the_whole_source`.
 
 - fix(gui): **a browser layer in the Live picture shows its webview frame, not
   a colour tile.** The compositor already had the browser frames, so the

@@ -365,7 +365,7 @@ the process side:
 | Item | Purpose |
 | --- | --- |
 | `SceneRenderConfig` | One render job: canvas, fps, layers, collection/profile. |
-| `CanvasConfig`, `RenderLayerConfig` | Geometry plus per-layer kind, transform, visibility, z-order, `animated`. |
+| `CanvasConfig`, `RenderLayerConfig` | Geometry plus per-layer kind, transform, `crop`, visibility, z-order, `animated`. |
 | `SceneRenderConfig::snapshot` / `render_frame` | Composites frame N into a `SceneSnapshot`, then a `GoldenFrame`. |
 | `SceneRenderConfig::write_frame_png` | Deterministic PNG for frame N (`GoldenFrame::to_png_bytes`). |
 | `SceneRenderConfig::dominant_source_kind` | The kind that decides the run's reproducibility claim. |
