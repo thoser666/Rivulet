@@ -2,6 +2,7 @@
 
 // The drawing code of each sidebar view lives in its own module; the state and
 // the shared helpers stay in this file.
+mod program_picture;
 mod views;
 
 use crate::launcher_icons::{self, LauncherGlyph};
@@ -6300,7 +6301,7 @@ impl RivuletApp {
             let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
             // The Live workspace shows what is on air: the composed scene. The
             // Record view keeps the raw capture thumbnail.
-            if max_height.is_some() && self.draw_program_scene(ui, rect) {
+            if max_height.is_some() && self.draw_program_scene(ui, rect, true) {
                 return;
             }
             if let Some(preview) = &self.recording_preview.texture {
@@ -6519,10 +6520,15 @@ impl RivuletApp {
     /// the newest browser frame the backend produced, which is the frame the
     /// encoder composites; without one they keep their tile.
     ///
+    /// `chrome` draws the editor overlay - layer outline and name label - on top
+    /// of the program. The interactive workspace wants it; the headless picture
+    /// (`program_picture::render`) turns it off, because an outline is not part
+    /// of the encoded frame and would make a pixel comparison meaningless.
+    ///
     /// Returns `false` when there is nothing to compose (composition off, no
     /// active scene, or no picture layer), so the caller keeps the capture
     /// preview instead of blanking the workspace.
-    fn draw_program_scene(&self, ui: &egui::Ui, rect: egui::Rect) -> bool {
+    fn draw_program_scene(&self, ui: &egui::Ui, rect: egui::Rect, chrome: bool) -> bool {
         if !self.compose_scene || !rect.is_positive() {
             return false;
         }
@@ -6578,7 +6584,9 @@ impl RivuletApp {
                     // its bounding box, minus the corners the rotation leaves
                     // empty.
                     if layer.transform.rotation == 0.0 {
-                        painter.rect_filled(layer_rect, 2.0, fill);
+                        // Square corners, like the rasterizer: rounding them
+                        // would show a cut corner the encoded frame never has.
+                        painter.rect_filled(layer_rect, 0.0, fill);
                     } else {
                         let quad = Self::program_layer_quad(layer_rect, layer.transform.rotation);
                         painter
@@ -6591,20 +6599,22 @@ impl RivuletApp {
                     }
                 }
             }
-            painter.rect_stroke(
-                layer_rect,
-                2.0,
-                egui::Stroke::new(1.0, border),
-                egui::StrokeKind::Inside,
-            );
-            if layer_rect.width() >= 56.0 && layer_rect.height() >= 18.0 {
-                painter.text(
-                    layer_rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    &layer.name,
-                    egui::FontId::proportional(12.0),
-                    ui.visuals().strong_text_color(),
+            if chrome {
+                painter.rect_stroke(
+                    layer_rect,
+                    2.0,
+                    egui::Stroke::new(1.0, border),
+                    egui::StrokeKind::Inside,
                 );
+                if layer_rect.width() >= 56.0 && layer_rect.height() >= 18.0 {
+                    painter.text(
+                        layer_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        &layer.name,
+                        egui::FontId::proportional(12.0),
+                        ui.visuals().strong_text_color(),
+                    );
+                }
             }
         }
         true

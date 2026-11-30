@@ -147,6 +147,12 @@ The top bar and navigation use the shared translucent `theme::glass_frame()`.
     (`program_layer_quad`) clipped to the bounding box of the rotated rect,
     which is where the rasterizer writes it, so a rotation reads the same on
     screen and in the file.
+  - *Headless picture*: `app/program_picture.rs` runs the picture's own drawing
+    code on an offscreen `egui::Context`, tessellates the shapes and rasterizes
+    them in software, so a CI job can write the picture as a PNG and compare it
+    pixel for pixel with `SceneSnapshot::render_rgba`. It draws the program
+    without editor chrome (layer outlines and names), because chrome is not part
+    of the encoded frame.
   - *Tiles*: `rivulet_core::layer_tile_color` is the one colour table for layers
     without live pixels. Screen, game and webcam layers carry the capture
     texture, browser layers the newest `BrowserFrame` (uploaded once per

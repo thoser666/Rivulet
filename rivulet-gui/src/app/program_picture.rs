@@ -1,0 +1,481 @@
+//! Headless rendering of the Live picture, for comparing the preview with the
+//! encoded program frame.
+//!
+//! The Live tab paints the program with egui (`draw_program_scene`), so the
+//! only way to prove that the preview and the composed frame agree is to render
+//! the preview's own drawing code instead of re-deriving its geometry. This
+//! module runs that code on an offscreen [`egui::Context`], tessellates the
+//! result and rasterizes the triangles into an RGBA buffer with a small
+//! software rasterizer: no window, GPU or display is involved, so the same
+//! picture can be produced on a CI runner and written out as a PNG.
+//!
+//! The editor chrome (layer outline and name label) is part of the interactive
+//! workspace, not of the program, so the headless picture leaves it out and a
+//! caller can compare every pixel with
+//! [`rivulet_core::SceneSnapshot::render_rgba`].
+
+use super::RivuletApp;
+use eframe::egui;
+use egui::epaint::{ClippedPrimitive, ImageData, Primitive};
+use std::collections::HashMap;
+
+/// One rendered program picture, RGBA8 and row-major.
+pub(crate) struct ProgramPicture {
+    /// Picture width in pixels.
+    pub(crate) width: u32,
+    /// Picture height in pixels.
+    pub(crate) height: u32,
+    /// Packed RGBA pixels, four bytes per pixel.
+    pub(crate) rgba: Vec<u8>,
+}
+
+impl ProgramPicture {
+    /// Encode the picture as PNG - the reference-frame format a comparison
+    /// writes to disk.
+    pub(crate) fn to_png_bytes(&self) -> Option<Vec<u8>> {
+        let image = image::RgbaImage::from_raw(self.width, self.height, self.rgba.clone())?;
+        let mut bytes = Vec::new();
+        image
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
+            .ok()?;
+        Some(bytes)
+    }
+}
+
+/// Render the Live picture of `app` at `width` x `height`, without chrome.
+///
+/// `ctx` must be the context the app's preview textures were uploaded into
+/// (`TextureId`s are context-local), so a headless caller creates one context,
+/// hands the capture and browser frames to the app with it, and renders with
+/// the same one.
+///
+/// Returns `None` when the picture has nothing to compose - composition off, no
+/// active scene, or no picture layer - which is the same condition
+/// [`RivuletApp::draw_program_scene`] reports, so a caller can tell "no
+/// program" apart from a black frame.
+pub(crate) fn render(
+    app: &RivuletApp,
+    ctx: &egui::Context,
+    width: u32,
+    height: u32,
+) -> Option<ProgramPicture> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let screen =
+        egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width as f32, height as f32));
+    let mut composed = false;
+    let mut output = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ui| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| {
+                    composed = app.draw_program_scene(ui, ui.max_rect(), false);
+                });
+        },
+    );
+    let textures = collect_textures(&output.textures_delta);
+    // Dropping a `TexturesDelta` with unapplied uploads panics by design; the
+    // software rasterizer owns the pixels now, so the deltas are done.
+    output.textures_delta.clear();
+    if !composed {
+        return None;
+    }
+    let primitives = ctx.tessellate(std::mem::take(&mut output.shapes), output.pixels_per_point);
+    let rgba = rasterize(&primitives, &textures, width as usize, height as usize);
+    Some(ProgramPicture {
+        width,
+        height,
+        rgba,
+    })
+}
+
+/// One uploaded egui texture, in the form the software rasterizer samples.
+struct Texture {
+    size: [usize; 2],
+    pixels: Vec<egui::Color32>,
+    linear: bool,
+}
+
+fn collect_textures(delta: &egui::TexturesDelta) -> HashMap<egui::TextureId, Texture> {
+    let mut textures = HashMap::new();
+    for (id, deltas) in &delta.set {
+        // The picture uploads its textures whole; a patch-only update would
+        // need the previous image to merge into and cannot be drawn.
+        let Some(image) = deltas.iter().rev().find(|image| image.pos.is_none()) else {
+            continue;
+        };
+        // A font atlas is only uploaded when text is drawn, and the picture
+        // has no text once its chrome is off.
+        let ImageData::Color(color) = &image.image;
+        textures.insert(
+            *id,
+            Texture {
+                size: color.size,
+                pixels: color.pixels.clone(),
+                linear: matches!(image.options.magnification, egui::TextureFilter::Linear),
+            },
+        );
+    }
+    textures
+}
+
+fn rasterize(
+    primitives: &[ClippedPrimitive],
+    textures: &HashMap<egui::TextureId, Texture>,
+    width: usize,
+    height: usize,
+) -> Vec<u8> {
+    let mut pixels = vec![0u8; width * height * 4];
+    let canvas =
+        egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width as f32, height as f32));
+    for primitive in primitives {
+        let Primitive::Mesh(mesh) = &primitive.primitive else {
+            continue;
+        };
+        let Some(texture) = textures.get(&mesh.texture_id) else {
+            continue;
+        };
+        let clip = primitive.clip_rect.intersect(canvas);
+        if !clip.is_positive() {
+            continue;
+        }
+        for triangle in mesh.indices.chunks_exact(3) {
+            let vertices = [
+                mesh.vertices[triangle[0] as usize],
+                mesh.vertices[triangle[1] as usize],
+                mesh.vertices[triangle[2] as usize],
+            ];
+            rasterize_triangle(&mut pixels, width, height, clip, texture, vertices);
+        }
+    }
+    pixels
+}
+
+fn edge(from: egui::Pos2, to: egui::Pos2, point: egui::Pos2) -> f32 {
+    (point.x - from.x) * (to.y - from.y) - (point.y - from.y) * (to.x - from.x)
+}
+
+fn rasterize_triangle(
+    pixels: &mut [u8],
+    width: usize,
+    height: usize,
+    clip: egui::Rect,
+    texture: &Texture,
+    vertices: [egui::epaint::Vertex; 3],
+) {
+    let [a, mut b, mut c] = vertices;
+    let mut area = edge(a.pos, b.pos, c.pos);
+    if area.abs() < f32::EPSILON {
+        return;
+    }
+    if area < 0.0 {
+        std::mem::swap(&mut b, &mut c);
+        area = -area;
+    }
+    let min_x = a
+        .pos
+        .x
+        .min(b.pos.x)
+        .min(c.pos.x)
+        .floor()
+        .max(clip.min.x)
+        .max(0.0) as usize;
+    let max_x = a
+        .pos
+        .x
+        .max(b.pos.x)
+        .max(c.pos.x)
+        .ceil()
+        .min(clip.max.x)
+        .min(width as f32) as usize;
+    let min_y = a
+        .pos
+        .y
+        .min(b.pos.y)
+        .min(c.pos.y)
+        .floor()
+        .max(clip.min.y)
+        .max(0.0) as usize;
+    let max_y = a
+        .pos
+        .y
+        .max(b.pos.y)
+        .max(c.pos.y)
+        .ceil()
+        .min(clip.max.y)
+        .min(height as f32) as usize;
+    for y in min_y..max_y.min(height) {
+        for x in min_x..max_x.min(width) {
+            let point = egui::pos2(x as f32 + 0.5, y as f32 + 0.5);
+            let w0 = edge(b.pos, c.pos, point) / area;
+            let w1 = edge(c.pos, a.pos, point) / area;
+            let w2 = edge(a.pos, b.pos, point) / area;
+            if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
+                continue;
+            }
+            let uv = egui::pos2(
+                w0 * a.uv.x + w1 * b.uv.x + w2 * c.uv.x,
+                w0 * a.uv.y + w1 * b.uv.y + w2 * c.uv.y,
+            );
+            let tint = [
+                w0 * a.color.r() as f32 + w1 * b.color.r() as f32 + w2 * c.color.r() as f32,
+                w0 * a.color.g() as f32 + w1 * b.color.g() as f32 + w2 * c.color.g() as f32,
+                w0 * a.color.b() as f32 + w1 * b.color.b() as f32 + w2 * c.color.b() as f32,
+                w0 * a.color.a() as f32 + w1 * b.color.a() as f32 + w2 * c.color.a() as f32,
+            ];
+            let texel = sample(texture, uv);
+            let source = [
+                texel[0] as f32 * tint[0] / 255.0,
+                texel[1] as f32 * tint[1] / 255.0,
+                texel[2] as f32 * tint[2] / 255.0,
+                texel[3] as f32 * tint[3] / 255.0,
+            ];
+            let offset = (y * width + x) * 4;
+            blend(&mut pixels[offset..offset + 4], source);
+        }
+    }
+}
+
+/// Sample a texture the way egui asked for it (nearest or bilinear).
+///
+/// `Color32` holds premultiplied colour, so interpolating it directly is also
+/// what a GPU filter does.
+fn sample(texture: &Texture, uv: egui::Pos2) -> [u8; 4] {
+    let (width, height) = (texture.size[0], texture.size[1]);
+    if width == 0 || height == 0 {
+        return [0, 0, 0, 0];
+    }
+    let texel = |x: f32, y: f32| {
+        let x = x.clamp(0.0, width as f32 - 1.0) as usize;
+        let y = y.clamp(0.0, height as f32 - 1.0) as usize;
+        texture.pixels[y * width + x].to_array()
+    };
+    if !texture.linear {
+        return texel(
+            (uv.x * width as f32).floor(),
+            (uv.y * height as f32).floor(),
+        );
+    }
+    let x = uv.x * width as f32 - 0.5;
+    let y = uv.y * height as f32 - 0.5;
+    let x0 = x.floor();
+    let y0 = y.floor();
+    let fx = x - x0;
+    let fy = y - y0;
+    let corners = [
+        texel(x0, y0),
+        texel(x0 + 1.0, y0),
+        texel(x0, y0 + 1.0),
+        texel(x0 + 1.0, y0 + 1.0),
+    ];
+    let mut out = [0u8; 4];
+    for channel in 0..4 {
+        let top = corners[0][channel] as f32 * (1.0 - fx) + corners[1][channel] as f32 * fx;
+        let bottom = corners[2][channel] as f32 * (1.0 - fx) + corners[3][channel] as f32 * fx;
+        out[channel] = (top * (1.0 - fy) + bottom * fy).round() as u8;
+    }
+    out
+}
+
+/// Blend one premultiplied source pixel over the destination, like egui's own
+/// `src + dst * (1 - src.a)` pipeline.
+fn blend(destination: &mut [u8], source: [f32; 4]) {
+    let alpha = source[3].clamp(0.0, 255.0);
+    let inverse = 255.0 - alpha;
+    for channel in 0..4 {
+        let value = source[channel] + destination[channel] as f32 * inverse / 255.0;
+        destination[channel] = value.round().clamp(0.0, 255.0) as u8;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::RivuletApp;
+
+    /// A 1920x1080 frame with four solid quadrants, so a shifted crop or a
+    /// swapped layer shows up as a different colour rather than as a rounding
+    /// difference.
+    fn capture_frame() -> (Vec<u8>, u32, u32) {
+        let width = rivulet_core::LIVE_CANVAS_WIDTH;
+        let height = rivulet_core::LIVE_CANVAS_HEIGHT;
+        let mut data = Vec::with_capacity((width * height * 4) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                let color = match (x < width / 2, y < height / 2) {
+                    (true, true) => [220, 40, 40, 255],
+                    (false, true) => [40, 220, 40, 255],
+                    (true, false) => [40, 40, 220, 255],
+                    (false, false) => [240, 240, 240, 255],
+                };
+                data.extend_from_slice(&color);
+            }
+        }
+        (data, width, height)
+    }
+
+    /// A scene whose three layers exercise every preview path the encoded frame
+    /// has: a 1:1 capture covering the canvas, a cropped 1:1 capture, and a
+    /// layout tile for a kind without pixels.
+    fn app_with_program(
+        ctx: &egui::Context,
+        data: &[u8],
+        width: u32,
+        height: u32,
+    ) -> (RivuletApp, uuid::Uuid) {
+        let mut app = RivuletApp::default();
+        let scene = rivulet_core::Scene::new("Headless".to_string());
+        let scene_id = scene.id;
+        app.scenes.add(scene);
+        app.scenes.switch_to(scene_id);
+
+        let screen = app.source_manager.add_source(rivulet_core::Source::new(
+            "Screen".to_string(),
+            rivulet_core::SourceKind::ScreenCapture,
+        ));
+        let cropped = app.source_manager.add_source(rivulet_core::Source::new(
+            "Cropped".to_string(),
+            rivulet_core::SourceKind::ScreenCapture,
+        ));
+        let tile = app.source_manager.add_source(rivulet_core::Source::new(
+            "Tile".to_string(),
+            rivulet_core::SourceKind::Color,
+        ));
+        for source in [screen, cropped, tile] {
+            app.source_manager.bind_source(source, scene_id, None);
+        }
+        if let Some(source) = app.source_manager.get_source_mut(screen) {
+            source.transform = rivulet_core::Transform::new(0.0, 0.0, width as f32, height as f32);
+        }
+        if let Some(source) = app.source_manager.get_source_mut(cropped) {
+            source.transform = rivulet_core::Transform::new(400.0, 300.0, 400.0, 300.0);
+        }
+        if let Some(source) = app.source_manager.get_source_mut(tile) {
+            source.transform = rivulet_core::Transform::new(1200.0, 700.0, 300.0, 200.0);
+        }
+        // 400x300 source pixels map 1:1 onto the 400x300 rect, so a correct
+        // preview and a correct rasterizer agree exactly instead of differing on
+        // interpolation.
+        app.source_manager.set_crop(
+            cropped,
+            scene_id,
+            rivulet_core::Crop::new(200, 200, width - 600, height - 500),
+        );
+        // The preview owns the capture texture the same way the Record view
+        // hands it over.
+        app.recording_preview.update(ctx, data, width, height);
+        (app, scene_id)
+    }
+
+    fn encoded_frame(app: &RivuletApp, scene_id: uuid::Uuid, data: &[u8]) -> Vec<u8> {
+        let width = rivulet_core::LIVE_CANVAS_WIDTH;
+        let height = rivulet_core::LIVE_CANVAS_HEIGHT;
+        let mut snapshot = rivulet_core::SceneSnapshot::from_scene(
+            app.scenes.get(scene_id).expect("the scene exists"),
+            &app.source_manager,
+            app.scenes.collection(),
+            app.scenes.profile(),
+        )
+        .with_size(width, height);
+        let frame = rivulet_core::SnapshotFrame::new(width, height, data.to_vec())
+            .expect("the capture frame has RGBA layout");
+        // The live capture only feeds the capture kinds, exactly like
+        // `live_compositor::compose_scene`; a colour layer keeps its tile.
+        let capture_layers: Vec<uuid::Uuid> = snapshot
+            .layers
+            .iter()
+            .filter(|layer| rivulet_core::live_compositor::accepts_live_capture(&layer.kind))
+            .map(|layer| layer.source_id)
+            .collect();
+        snapshot.attach_frames(&|id| capture_layers.contains(&id).then(|| frame.clone()));
+        snapshot.render_rgba()
+    }
+
+    #[test]
+    fn the_headless_program_picture_matches_the_encoded_frame() {
+        // The guarantee behind the headless renderer: what the Live picture
+        // paints is the composed program, pixel for pixel, so a difference
+        // between the preview PNG and the encoded frame is a real drift.
+        let (data, width, height) = capture_frame();
+        let ctx = egui::Context::default();
+        let (app, scene_id) = app_with_program(&ctx, &data, width, height);
+        let picture = render(&app, &ctx, width, height).expect("the scene has a picture");
+        assert_eq!(picture.width, width);
+        assert_eq!(picture.height, height);
+        let encoded = encoded_frame(&app, scene_id, &data);
+
+        let differing: Vec<usize> = picture
+            .rgba
+            .chunks_exact(4)
+            .zip(encoded.chunks_exact(4))
+            .enumerate()
+            .filter(|(_, (preview, encoded))| preview != encoded)
+            .map(|(index, _)| index)
+            .collect();
+        let first = differing.first().map(|index| {
+            let offset = index * 4;
+            (
+                index % width as usize,
+                index / width as usize,
+                &picture.rgba[offset..offset + 4],
+                &encoded[offset..offset + 4],
+            )
+        });
+        assert!(
+            differing.is_empty(),
+            "{} of {} pixels differ between the preview and the encoded frame; first at {:?}",
+            differing.len(),
+            picture.rgba.len() / 4,
+            first
+        );
+    }
+
+    #[test]
+    fn the_headless_program_picture_is_written_as_a_png() {
+        let (data, width, height) = capture_frame();
+        let ctx = egui::Context::default();
+        let (app, _) = app_with_program(&ctx, &data, width, height);
+        let picture = render(&app, &ctx, width, height).expect("the scene has a picture");
+        let png = picture.to_png_bytes().expect("the picture encodes as PNG");
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        let decoded = image::load_from_memory(&png).expect("the PNG decodes");
+        assert_eq!((decoded.width(), decoded.height()), (width, height));
+    }
+
+    #[test]
+    #[ignore = "writes a PNG artifact for manual inspection"]
+    fn writes_the_program_picture_for_manual_inspection() {
+        // `cargo test -p rivulet-gui writes_the_program_picture -- --ignored`
+        // leaves the headless picture next to the build output, so it can be
+        // opened beside a recording without a display.
+        let (data, width, height) = capture_frame();
+        let ctx = egui::Context::default();
+        let (app, _) = app_with_program(&ctx, &data, width, height);
+        let picture = render(&app, &ctx, width, height).expect("the scene has a picture");
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/headless-program-picture.png");
+        std::fs::write(&path, picture.to_png_bytes().expect("PNG"))
+            .expect("writing the picture must succeed");
+        assert!(path.exists(), "{} was not written", path.display());
+    }
+
+    #[test]
+    fn a_scene_without_a_picture_renders_nothing() {
+        // The renderer must not invent a black program for a scene the Live tab
+        // would fall back out of.
+        let ctx = egui::Context::default();
+        let app = RivuletApp {
+            compose_scene: false,
+            ..RivuletApp::default()
+        };
+        assert!(render(&app, &ctx, 64, 48).is_none());
+    }
+}

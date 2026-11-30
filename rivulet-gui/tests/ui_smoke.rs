@@ -19,6 +19,12 @@ fn gui_source() -> String {
         );
     }
     sources.push(fs::read_to_string("src/app.rs").expect("GUI source must be readable"));
+    // The headless picture renders the program picture's own drawing path, so
+    // the contracts about that path must scan it too.
+    sources.push(
+        fs::read_to_string("src/app/program_picture.rs")
+            .expect("the headless picture source must be readable"),
+    );
     sources.join("\n")
 }
 
@@ -78,7 +84,10 @@ fn live_workspace_contract_keeps_session_and_switcher_on_one_page() {
     // The picture area is the program: the shared preview widget draws the
     // composed active scene before falling back to the capture preview, so an
     // imported collection shows its layers instead of an empty box.
-    assert!(source.contains("self.draw_program_scene(ui, rect)"));
+    assert!(source.contains("self.draw_program_scene(ui, rect, true)"));
+    // The headless picture renders the same code path for the pixel comparison,
+    // with the editor chrome off.
+    assert!(source.contains("draw_program_scene(ui, ui.max_rect(), false)"));
     // The picture is built from the same snapshot the compositor builds, so
     // crops, rotation and tile colours cannot drift from the encoded frame.
     assert!(source.contains("SceneSnapshot::from_scene"));

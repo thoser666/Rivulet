@@ -7,6 +7,22 @@
   has no part in. The pin moves `8a0cd65` -> `88b7839` in `ci.yml` and
   `release.yml`; `docs/ci-action-pins.md` is regenerated and the
   `PINNED_ACTIONS` table in `rivulet-core/tests/ci_pinning.rs` matches.
+
+- feat(gui): **the Live picture has a headless renderer, so the preview can be
+  compared with the encoded frame automatically.** `app/program_picture.rs`
+  runs `draw_program_scene` on an offscreen `egui::Context`, tessellates the
+  result and rasterizes the triangles with a small software rasterizer: no
+  window, GPU or display, so the same picture is produced on a CI runner.
+  `ProgramPicture::to_png_bytes` writes it as a PNG. The picture is drawn
+  without editor chrome (layer outlines and names), which is not program
+  content, and the tile fallback no longer rounds its corners, a shape the
+  encoded frame never had. Tests:
+  `the_headless_program_picture_matches_the_encoded_frame` compares every pixel
+  of a composed scene (1:1 capture, cropped capture, colour tile) with
+  `SceneSnapshot::render_rgba`,
+  `the_headless_program_picture_is_written_as_a_png` round-trips the PNG, and
+  `a_scene_without_a_picture_renders_nothing` pins the "no program" answer.
+
 - feat(core): **a `rivulet render` layer can carry a crop.** A cropped reference
   frame required the GUI, because `RenderLayerConfig` had a transform but no
   crop, so a headless render of a cropped scene drew the whole source. The new
