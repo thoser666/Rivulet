@@ -1,5 +1,13 @@
 ## [Unreleased]
 
+- ci(deps): **`softprops/action-gh-release` moves to v3.0.5.** Upstream
+  published v3.0.5 after the v3.0.4 pin, and the blocking
+  `Stale Action Pins (gate)` check fails an open PR on any same-major release
+  it has not taken, so the gate would redden this PR for a reason its change
+  has no part in. The pin moves `8a0cd65` -> `88b7839` in `ci.yml` and
+  `release.yml`; `docs/ci-action-pins.md` is regenerated and the
+  `PINNED_ACTIONS` table in `rivulet-core/tests/ci_pinning.rs` matches.
+
 - fix(gui): **a browser layer in the Live picture shows its webview frame, not
   a colour tile.** The compositor already had the browser frames, so the
   recording and the stream carried the page while the program picture showed

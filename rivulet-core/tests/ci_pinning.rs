@@ -113,8 +113,8 @@ const PINNED_ACTIONS: &[(&str, &str)] = &[
         "stable",
     ),
     (
-        "softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3",
-        "v3.0.4",
+        "softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60",
+        "v3.0.5",
     ),
     (
         "github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934",
