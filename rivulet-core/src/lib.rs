@@ -300,7 +300,10 @@ pub use scene_dock::{
 
 /// Scene rasterization into RGBA frames and layers for preview and export.
 pub mod scene_snapshot;
-pub use scene_snapshot::{SceneSnapshot, SnapshotFrame, SnapshotLayer};
+pub use scene_snapshot::{
+    crop_region, layer_bounds, layer_tile_color, CropRegion, LayerBounds, SceneSnapshot,
+    SnapshotFrame, SnapshotLayer,
+};
 
 pub mod live_compositor;
 pub use live_compositor::{compose_scene, ComposedFrame, LIVE_CANVAS_HEIGHT, LIVE_CANVAS_WIDTH};

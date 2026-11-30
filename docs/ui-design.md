@@ -18,8 +18,45 @@ against that checklist.
 The GUI is a single egui/eframe application in `rivulet-gui/`:
 
 - `src/main.rs` — window setup, icon, native options
-- `src/app.rs` — `RivuletApp` (state + all rendering), platform capture
-  handlers, and the pure-logic unit tests
+- `src/app.rs` — `RivuletApp` (all state), `update()`, the drawing helpers that
+  several views share, platform capture handlers, and the pure-logic unit tests
+- `src/app/views/<view>.rs` — the drawing code of one sidebar view each
+
+### View modules
+
+Every sidebar view owns one module and is entered through a single
+`draw_<view>_view` method on `RivuletApp`:
+
+| Module | Entry point | Owns |
+| --- | --- | --- |
+| `views/live.rs` | `draw_live_view` | the Live workspace: preview, scene dock, inline mixer, record/stream bar |
+| `views/record.rs` | `draw_record_view`, `draw_macos_record_view` | capture source, region, codec, preset, overlays and the recording controls |
+| `views/mixer.rs` | `draw_mixer_view` | audio sources, filters, monitoring and levels |
+| `views/scenes.rs` | `draw_scenes_view` | scenes, collections/profiles, sources, composition and transitions |
+| `views/stream.rs` | `draw_stream_view` | stream targets, health, queue telemetry, reconnect and delay diagnostics |
+| `views/settings.rs` | `draw_settings_view` | hotkeys, updates, language, general settings, plugins |
+| `views/help.rs` | `draw_help_view` | the help view |
+| `views/assistant.rs` | `draw_assistant_view` | the planned-milestone placeholder (M10) |
+
+Rules for this split:
+
+- State stays on `RivuletApp`; the modules only borrow `&mut self`. There is no
+  view-local state, so a view can be entered, left and re-entered without
+  losing or duplicating anything.
+- A helper that exactly one view reaches belongs in that view's module. A
+  helper more than one view reaches (or `update()` and the tests use) stays in
+  `app.rs`; the view modules import that shared surface with
+  `use super::super::*;`.
+- Platform variants of the same method (`open_region_editor`,
+  `preview_monitor_target`, `preview_window_target`, `scene_monitor_entries`,
+  `selected_monitor_idx_for_preview`, `selected_window_idx_for_preview`) live
+  in one module and keep their `#[cfg(...)]` gate. A method that came from a
+  platform-gated `impl RivuletApp` block carries that gate on the method.
+- Methods are `pub(crate)` so `app.rs` and the sibling modules can call them.
+- The source contracts (`ui_smoke`, `ui_regression`, `ui_accessibility`, and the
+  text pins in `app.rs`'s own test module) read the whole GUI source through a
+  `gui_source()` helper: the view modules first, then `app.rs`. A method that
+  moves between modules therefore keeps its contract.
 
 ## Window facts
 
@@ -90,6 +127,45 @@ The top bar and navigation use the shared translucent `theme::glass_frame()`.
   goes through `take_studio_preview` and the stream gate through
   `stream_configured`, so behaviour cannot drift between tabs. The dock's keys
   follow `AppView::hosts_scene_dock`, so a view that draws the dock gets them.
+- **Live picture is the program.** The Live workspace's picture field
+  (`draw_recording_preview_sized`) draws the active scene through
+  `draw_program_scene` instead of the raw capture, because the encoder receives
+  the composed scene (`compose_output_frame`). The picture is **not a second
+  layout engine**: it builds the same `SceneSnapshot` the compositor builds and
+  reads its layers, so order, visibility, crop, rotation, opacity and the
+  fallback tiles cannot drift from the encoded frame.
+  - *Placement*: `scene_layer_rect` maps `rivulet_core::layer_bounds` — the
+    compositor's placement rule (the transform rect clipped to the canvas, or
+    the bounding box of the rotated rect) — onto the picture rect, so a layer
+    sits exactly where the encoder paints it, including one that hangs over an
+    edge (clipped to the picture, not painted outside).
+  - *Crop*: `rivulet_core::crop_region` decides which source pixels a layer
+    shows, and `layer_uv` turns that into the texture's UV rectangle. A crop
+    changes the sampled pixels, never the layer's rect; a crop that consumes
+    the frame falls back to the tile, like the compositor.
+  - *Rotation*: a rotated layer is a texture-mapped quad about its rect's centre
+    (`program_layer_quad`) clipped to the bounding box of the rotated rect,
+    which is where the rasterizer writes it, so a rotation reads the same on
+    screen and in the file.
+  - *Tiles*: `rivulet_core::layer_tile_color` is the one colour table for layers
+    without live pixels. Screen, game and webcam layers carry the capture
+    texture, browser layers the newest `BrowserFrame` (uploaded once per
+    renderer sequence, and only while the composed scene has a browser layer);
+    a browser layer with no frame yet keeps its tile; audio layers paint
+    nothing, and a rotated tile is drawn as the rotated quad the rasterizer
+    fills.
+
+  `scene_layer_rect`, `layer_uv` and `program_layer_quad` are pure and unit
+  tested (`program_scene_rects_are_the_encoded_layer_rects`,
+  `program_layer_uv_follows_the_layer_crop`,
+  `program_layer_quad_rotates_about_the_rect_center`); the other half of the
+  contract lives in the core (`layer_bounds_are_the_rendered_pixel_bounds`,
+  `crop_region_is_the_sampled_source_not_the_layer_rect`), so a change to the
+  compositor's placement breaks one of the two. An imported OBS collection is
+  therefore visible before a session starts. Composition off, no active scene,
+  or a scene without a picture layer falls back to the capture preview and the
+  "select a source" hint, so a misconfigured scene can never blank the
+  workspace; the Record view keeps its raw capture thumbnail.
 - **Live lists** (e.g. the game-window picker): while the picker is open its
   underlying list is re-enumerated periodically (`GAME_WINDOWS_REFRESH_INTERVAL`)
   so new/closed windows appear without manual action. Re-resolve the current
@@ -207,7 +283,10 @@ Rules:
 ## Testing conventions
 
 Unit tests live in `#[cfg(test)] mod tests` at the bottom of `app.rs`
-(pure-logic only — no UI automation). Existing categories to follow:
+(pure-logic only — no UI automation). Tests that pin the source text read it
+through `gui_source()`, which concatenates `src/app/views/*.rs` (sorted) and
+`src/app.rs`, so they keep working when drawing code moves between view
+modules. Existing categories to follow:
 
 - scene history transitions (`SceneManager::undo` / `redo`, including redo
   invalidation after a new edit)
@@ -225,6 +304,8 @@ platforms.
 
 - [ ] New section content is wrapped in its `AppView` variant (or, until the
       sidebar lands, placed below the recording controls with a separator).
+- [ ] View drawing goes into that view's module under `src/app/views/`; only
+      helpers shared by several views stay in `app.rs`.
 - [ ] All strings added to `i18n.rs` in both locales, same relative order.
 - [ ] No hard-coded text; colors from `StatusColors` / `ThemePalette`.
 - [ ] Buttons use `theme::accent_button` and custom interactive controls use
