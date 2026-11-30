@@ -135,20 +135,23 @@ The top bar and navigation use the shared translucent `theme::glass_frame()`.
   reads its layers, so order, visibility, crop, rotation, opacity and the
   fallback tiles cannot drift from the encoded frame.
   - *Placement*: `scene_layer_rect` maps `rivulet_core::layer_bounds` — the
-    compositor's transform-rect-clipped-to-canvas rule — onto the picture rect,
-    so a layer sits exactly where the encoder paints it, including one that
-    hangs over an edge (clipped to the picture, not painted outside).
+    compositor's placement rule (the transform rect clipped to the canvas, or
+    the bounding box of the rotated rect) — onto the picture rect, so a layer
+    sits exactly where the encoder paints it, including one that hangs over an
+    edge (clipped to the picture, not painted outside).
   - *Crop*: `rivulet_core::crop_region` decides which source pixels a layer
     shows, and `layer_uv` turns that into the texture's UV rectangle. A crop
     changes the sampled pixels, never the layer's rect; a crop that consumes
     the frame falls back to the tile, like the compositor.
   - *Rotation*: a rotated layer is a texture-mapped quad about its rect's centre
-    (`program_layer_quad`) clipped to the same unrotated rect the rasterizer
-    writes into, so a rotation reads the same on screen and in the file.
+    (`program_layer_quad`) clipped to the bounding box of the rotated rect,
+    which is where the rasterizer writes it, so a rotation reads the same on
+    screen and in the file.
   - *Tiles*: `rivulet_core::layer_tile_color` is the one colour table for layers
     without live pixels. Screen, game and webcam layers carry the capture
     texture; browser layers keep their tile until the preview owns a browser
-    texture; audio layers paint nothing.
+    texture; audio layers paint nothing, and a rotated tile is drawn as the
+    rotated quad the rasterizer fills.
 
   `scene_layer_rect`, `layer_uv` and `program_layer_quad` are pure and unit
   tested (`program_scene_rects_are_the_encoded_layer_rects`,

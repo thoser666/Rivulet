@@ -11,9 +11,11 @@ pub const DEFAULT_CANVAS_HEIGHT: u32 = 1080;
 /// The canvas rectangle a layer occupies in the encoded picture.
 ///
 /// `x0`/`y0` are inclusive, `x1`/`y1` exclusive, in canvas pixels. The
-/// rectangle is the layer's transform rect clipped to the canvas, which is also
-/// the rectangle a rotated layer is painted into: the compositor rotates the
-/// picture about the center of its transform rect and writes only inside it.
+/// rectangle is the layer's transform rect clipped to the canvas; a rotated
+/// layer is painted about the center of its rect, so its rectangle is the
+/// axis-aligned bounding box of the rotated rect instead - the corners of a
+/// rotation reach outside the unrotated rect, and clipping to it would cut the
+/// picture off.
 ///
 /// Any preview of the program picture maps this rectangle instead of doing its
 /// own arithmetic, so the picture on screen cannot drift from the encoded one.
@@ -53,15 +55,65 @@ impl LayerBounds {
 /// paints through it and the GUI's program-picture preview maps it onto its
 /// picture field, so both agree by construction.
 pub fn layer_bounds(transform: &Transform, canvas_width: u32, canvas_height: u32) -> LayerBounds {
-    let x0 = transform.x.max(0.0) as u32;
-    let y0 = transform.y.max(0.0) as u32;
-    let x1 = (transform.x + transform.width)
-        .max(0.0)
-        .min(canvas_width as f32) as u32;
-    let y1 = (transform.y + transform.height)
-        .max(0.0)
-        .min(canvas_height as f32) as u32;
-    LayerBounds { x0, y0, x1, y1 }
+    if transform.width <= 0.0 || transform.height <= 0.0 {
+        return LayerBounds {
+            x0: 0,
+            y0: 0,
+            x1: 0,
+            y1: 0,
+        };
+    }
+    let (min_x, min_y, max_x, max_y) = unclipped_bounds(transform);
+    LayerBounds {
+        x0: snap_edge(min_x).clamp(0.0, canvas_width as f32).floor() as u32,
+        y0: snap_edge(min_y).clamp(0.0, canvas_height as f32).floor() as u32,
+        x1: snap_edge(max_x).clamp(0.0, canvas_width as f32).ceil() as u32,
+        y1: snap_edge(max_y).clamp(0.0, canvas_height as f32).ceil() as u32,
+    }
+}
+
+/// Snap an edge within a thousandth of a pixel onto that pixel.
+///
+/// `sin`/`cos` of a right angle are off by an ulp in `f32`, which would turn a
+/// 90-degree layer's exact edge into `119.99999` and claim an extra row or
+/// column the rasterizer never paints.
+fn snap_edge(value: f32) -> f32 {
+    let rounded = value.round();
+    if (value - rounded).abs() < 1e-3 {
+        rounded
+    } else {
+        value
+    }
+}
+
+/// The rectangle a layer paints, in canvas pixels, before clipping.
+///
+/// An unrotated layer paints its transform rect. A rotated layer is painted
+/// about the center of that rect, so its rectangle is the rect's axis-aligned
+/// bounding box: a 90-degree turn of an 80x40 layer at (100,100) reaches from
+/// y=80 to y=160, not just the 100..140 band of the unrotated rect.
+fn unclipped_bounds(transform: &Transform) -> (f32, f32, f32, f32) {
+    let half_width = transform.width / 2.0;
+    let half_height = transform.height / 2.0;
+    let center_x = transform.x + half_width;
+    let center_y = transform.y + half_height;
+    if transform.rotation == 0.0 {
+        return (
+            transform.x,
+            transform.y,
+            transform.x + transform.width,
+            transform.y + transform.height,
+        );
+    }
+    let (sin, cos) = transform.rotation.to_radians().sin_cos();
+    let extent_x = (half_width * cos).abs() + (half_height * sin).abs();
+    let extent_y = (half_width * sin).abs() + (half_height * cos).abs();
+    (
+        center_x - extent_x,
+        center_y - extent_y,
+        center_x + extent_x,
+        center_y + extent_y,
+    )
 }
 
 /// The part of a source frame a layer shows, in source pixels.
@@ -261,9 +313,9 @@ impl SceneSnapshot {
     /// Render the composition into an RGBA8 image buffer.
     ///
     /// Layers with an attached [`SnapshotFrame`] are rasterized as real source
-    /// content (scaled and rotated into their transform rect, cropped, then
-    /// alpha-blended); layers without a frame fall back to a stable source-kind
-    /// color so the layout stays legible.
+    /// content (scaled, cropped, and rotated inside the bounding box of their
+    /// rotated rect, then alpha-blended); layers without a frame fall back to a
+    /// stable source-kind color so the layout stays legible.
     pub fn render_rgba(&self) -> Vec<u8> {
         let pixel_count = self.width as usize * self.height as usize;
         let mut pixels = vec![0u8; pixel_count * 4];
@@ -288,11 +340,15 @@ impl SceneSnapshot {
                     }
                     let color = layer_tile_color(&layer.kind);
                     let alpha = layer.transform.opacity.clamp(0.0, 1.0);
-                    for y in bounds.y0..bounds.y1 {
-                        for x in bounds.x0..bounds.x1 {
-                            let offset = ((y * self.width + x) * 4) as usize;
-                            blend_pixel(&mut pixels[offset..offset + 4], color, alpha);
+                    if layer.transform.rotation == 0.0 {
+                        for y in bounds.y0..bounds.y1 {
+                            for x in bounds.x0..bounds.x1 {
+                                let offset = ((y * self.width + x) * 4) as usize;
+                                blend_pixel(&mut pixels[offset..offset + 4], color, alpha);
+                            }
                         }
+                    } else {
+                        paint_rotated_tile(self.width, &mut pixels, layer, bounds, color, alpha);
                     }
                 }
             }
@@ -326,8 +382,9 @@ fn clamp_frame_to_crop(frame: &mut SnapshotFrame, crop: Crop) {
     frame.rgba = cropped;
 }
 
-/// Rasterize a cropped source frame into its transform rect, honoring scale,
-/// rotation, and opacity via nearest-neighbor sampling.
+/// Rasterize a cropped source frame into the bounding box of the layer's
+/// rotated rect, honoring scale, rotation, and opacity via nearest-neighbor
+/// sampling.
 fn rasterize_frame(
     canvas_width: u32,
     canvas_height: u32,
@@ -383,6 +440,41 @@ fn rasterize_frame(
                 &source_pixel,
                 source_alpha,
             );
+        }
+    }
+}
+
+/// Paint a layer's fallback tile inside its rotated rectangle.
+///
+/// [`layer_bounds`] is the bounding box of the rotated rect, so filling the box
+/// would colour the corners the rotation leaves empty; the inverse rotation
+/// keeps the tile inside the same quad the preview draws for a rotated layer.
+fn paint_rotated_tile(
+    canvas_width: u32,
+    pixels: &mut [u8],
+    layer: &SnapshotLayer,
+    bounds: LayerBounds,
+    color: [u8; 3],
+    alpha: f32,
+) {
+    let t = &layer.transform;
+    let center_x = t.x + t.width / 2.0;
+    let center_y = t.y + t.height / 2.0;
+    let (sin, cos) = t.rotation.to_radians().sin_cos();
+    let half_width = t.width / 2.0;
+    let half_height = t.height / 2.0;
+    for y in bounds.y0..bounds.y1 {
+        for x in bounds.x0..bounds.x1 {
+            let d_x = x as f32 - center_x;
+            let d_y = y as f32 - center_y;
+            // Inverse rotation into the tile's own (unrotated) space.
+            let local_x = d_x * cos + d_y * sin;
+            let local_y = -d_x * sin + d_y * cos;
+            if local_x.abs() > half_width || local_y.abs() > half_height {
+                continue;
+            }
+            let offset = ((y * canvas_width + x) * 4) as usize;
+            blend_pixel(&mut pixels[offset..offset + 4], color, alpha);
         }
     }
 }
@@ -776,7 +868,27 @@ mod tests {
     }
 
     #[test]
-    fn a_rotated_layer_stays_inside_its_transform_rect() {
+    fn layer_bounds_of_a_rotated_layer_is_the_rotated_bounding_box() {
+        // A 10x10 square at (0,0) turned 45 degrees reaches 5*sqrt(2) - 5 = 2.07
+        // pixels outside every side, so its rectangle is that bounding box.
+        let mut transform = Transform::new(0.0, 0.0, 10.0, 10.0);
+        transform.rotation = 45.0;
+        assert_eq!(
+            layer_bounds(&transform, 1920, 1080),
+            LayerBounds {
+                x0: 0,
+                y0: 0,
+                x1: 13,
+                y1: 13,
+            }
+        );
+    }
+
+    #[test]
+    fn a_rotated_layer_paints_its_rotated_bounding_box() {
+        // 90 degrees turns an 80x40 layer at (100,100) into a 40x80 band from
+        // y=80 to y=160. Clipping to the unrotated 100..140 band - what the
+        // compositor used to do - cut half of the picture off.
         let scene = Scene::new("Live".to_string());
         let mut sources = SourceManager::new();
         let id = sources.add_source(Source::new("Cam".to_string(), SourceKind::Webcam));
@@ -792,20 +904,64 @@ mod tests {
             snapshot.width,
             snapshot.height,
         );
-        let mut painted = 0;
-        for y in bounds.y0..bounds.y1 {
-            for x in bounds.x0..bounds.x1 {
+        assert_eq!(
+            bounds,
+            LayerBounds {
+                x0: 120,
+                y0: 80,
+                x1: 160,
+                y1: 160,
+            },
+            "a rotated layer's bounds are its rotated rect"
+        );
+        let mut edge = (u32::MAX, u32::MAX, 0u32, 0u32);
+        for y in 0..snapshot.height {
+            for x in 0..snapshot.width {
                 let offset = ((y * snapshot.width + x) * 4) as usize;
-                if pixels[offset..offset + 3] != [18, 22, 29] {
-                    painted += 1;
+                if pixels[offset..offset + 3] == [18, 22, 29] {
+                    continue;
                 }
+                edge.0 = edge.0.min(x);
+                edge.1 = edge.1.min(y);
+                edge.2 = edge.2.max(x + 1);
+                edge.3 = edge.3.max(y + 1);
             }
         }
-        assert!(painted > 0, "a rotated layer must still paint");
-        assert!(
-            painted < (bounds.width() * bounds.height()) as usize,
-            "the rotation must leave the rect's corners empty"
+        assert_eq!(
+            edge,
+            (bounds.x0, bounds.y0, bounds.x1, bounds.y1),
+            "the rotated picture must cover its whole rotated rect"
         );
+    }
+
+    #[test]
+    fn a_rotated_tile_paints_the_rotated_rect_not_its_box() {
+        // A layer without live pixels is a tile. At 45 degrees the bounding
+        // box's corner is background while the centre carries the tile, which
+        // is the quad the preview draws.
+        let scene = Scene::new("Live".to_string());
+        let mut sources = SourceManager::new();
+        let id = sources.add_source(Source::new("Colour".to_string(), SourceKind::Color));
+        let mut transform = Transform::new(100.0, 100.0, 80.0, 40.0);
+        transform.rotation = 45.0;
+        sources.bind_source(id, scene.id, Some(transform));
+        let snapshot = SceneSnapshot::from_scene(&scene, &sources, "Default", "Default");
+        let pixels = snapshot.render_rgba();
+        let at = |x: u32, y: u32| {
+            let offset = ((y * snapshot.width + x) * 4) as usize;
+            [pixels[offset], pixels[offset + 1], pixels[offset + 2]]
+        };
+        let bounds = layer_bounds(
+            &snapshot.layers[0].transform,
+            snapshot.width,
+            snapshot.height,
+        );
+        assert_eq!(
+            at(bounds.x0, bounds.y0),
+            [18, 22, 29],
+            "the bounding box corner stays empty"
+        );
+        assert_eq!(at(140, 120), [230, 126, 34], "the centre carries the tile");
     }
 
     #[test]

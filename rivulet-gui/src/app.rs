@@ -6325,8 +6325,8 @@ impl RivuletApp {
     /// The four corners of a layer quad, rotated about the center of its rect.
     ///
     /// The compositor rotates a layer about the center of the transform rect
-    /// and writes pixels only inside that (unrotated) rect, so the picture
-    /// clips a rotated layer to its own rectangle too.
+    /// and writes pixels inside the bounding box of the rotated rect, so the
+    /// picture clips a rotated layer to that same box.
     fn program_layer_quad(rect: egui::Rect, rotation_degrees: f32) -> [egui::Pos2; 4] {
         let corners = [
             rect.left_top(),
@@ -6381,8 +6381,9 @@ impl RivuletApp {
         }
         mesh.indices
             .extend([base, base + 1, base + 2, base, base + 2, base + 3]);
-        // The clip is the layer's unrotated rect: the compositor writes only
-        // inside it, so the rotated quad is cut at the same edges.
+        // The clip is the layer's bounds: the compositor writes a rotated layer
+        // only inside the box its rotated rect covers, so the quad is cut at
+        // the same edges.
         painter.with_clip_rect(rect).add(egui::Shape::mesh(mesh));
     }
 
@@ -6474,16 +6475,27 @@ impl RivuletApp {
                 ),
                 None => {
                     let [red, green, blue] = rivulet_core::layer_tile_color(&layer.kind);
-                    painter.rect_filled(
-                        layer_rect,
-                        2.0,
-                        egui::Color32::from_rgba_unmultiplied(
-                            red,
-                            green,
-                            blue,
-                            (opacity * 255.0) as u8,
-                        ),
+                    let fill = egui::Color32::from_rgba_unmultiplied(
+                        red,
+                        green,
+                        blue,
+                        (opacity * 255.0) as u8,
                     );
+                    // A rotated tile follows the same quad the rasterizer fills:
+                    // its bounding box, minus the corners the rotation leaves
+                    // empty.
+                    if layer.transform.rotation == 0.0 {
+                        painter.rect_filled(layer_rect, 2.0, fill);
+                    } else {
+                        let quad = Self::program_layer_quad(layer_rect, layer.transform.rotation);
+                        painter
+                            .with_clip_rect(layer_rect)
+                            .add(egui::Shape::convex_polygon(
+                                quad.to_vec(),
+                                fill,
+                                egui::Stroke::NONE,
+                            ));
+                    }
                 }
             }
             painter.rect_stroke(
@@ -18411,6 +18423,31 @@ type = {{ kind = "ui_panel", entry_point = "plugin.wasm" }}
                 "rotated corner {corner:?} != {target:?}"
             );
         }
+    }
+
+    #[test]
+    fn program_scene_rect_is_the_rotated_bounding_box() {
+        // A 90-degree turn makes the picture taller than the transform rect.
+        // The picture maps the compositor's rotated bounding box, so the turn
+        // is not cut off on screen either.
+        let canvas = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(960.0, 540.0));
+        let transform = rivulet_core::Transform {
+            x: 100.0,
+            y: 100.0,
+            width: 80.0,
+            height: 40.0,
+            rotation: 90.0,
+            ..Default::default()
+        };
+        let rect = RivuletApp::scene_layer_rect(&transform, canvas);
+        assert!((rect.min.x - 60.0).abs() < 0.01, "min.x {}", rect.min.x);
+        assert!((rect.min.y - 40.0).abs() < 0.01, "min.y {}", rect.min.y);
+        assert!((rect.width() - 20.0).abs() < 0.01, "width {}", rect.width());
+        assert!(
+            (rect.height() - 40.0).abs() < 0.01,
+            "height {}",
+            rect.height()
+        );
     }
 
     #[test]

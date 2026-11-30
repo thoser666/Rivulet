@@ -240,6 +240,7 @@ window:
 | Concern | Rule |
 |---|---|
 | Canvas | Every composed frame is 1920x1080, the scene editor's coordinate space. Layer transforms therefore mean the same thing the editor shows, and the encoder sees one stable resolution. |
+| Rotated layers | A rotated layer is painted inside the bounding box of its rotated rect, not the unrotated rect, so a 90-degree turn is not clipped; the Live picture maps that same box. |
 | Capture layers | `ScreenCapture`, `GameCapture` and `Webcam` layers receive the picture the capture pipeline just produced, whatever its native size. |
 | Browser layers | Receive the newest browser-source frame (`BrowserSource::latest_frame`). |
 | Other kinds | `Image`, `Text`, `Media`, `Color` and `Audio` keep their stable layout tile until their platform renderers exist ([#217](https://github.com/thoser666/Rivulet/issues/217)); they are never silently blanked. |

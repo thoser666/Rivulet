@@ -1,5 +1,19 @@
 ## [Unreleased]
 
+- fix(core): **a rotated layer is composed inside its rotated bounding box, not
+  cut to the unrotated rect.** Settings aside its crop, a layer turned 90°
+  showed a band only as tall as the unrotated rect in the recording and the
+  stream: the rasterizer clipped its rotated picture to the transform rect, so
+  the corners a rotation reaches outside it were lost, while the Live picture
+  drew them. `rivulet_core::layer_bounds` now returns the bounding box of the
+  rotated rect (the rect itself when unrotated), which is what the rasterizer
+  iterates, and a rotated fallback tile is painted as the rotated quad instead
+  of its box, so the corners stay background. Tests:
+  `layer_bounds_of_a_rotated_layer_is_the_rotated_bounding_box`,
+  `a_rotated_layer_paints_its_rotated_bounding_box` and
+  `a_rotated_tile_paints_the_rotated_rect_not_its_box` (core),
+  `program_scene_rect_is_the_rotated_bounding_box` (GUI).
+
 - fix(gui): **the Live picture shows crop and rotation of the encoded picture.**
   The program picture ignored a layer's crop and drew a rotated layer
   unrotated, so a scene could look different on screen than in the recording
