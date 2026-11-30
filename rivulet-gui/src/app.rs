@@ -2012,6 +2012,14 @@ pub struct RivuletApp {
     /// Uploaded preview of the latest [`rivulet_core::BrowserFrame`].
     #[serde(skip)]
     browser_preview_texture: Option<egui::TextureHandle>,
+    /// Pixel size of the frame in `browser_preview_texture`. The handle only
+    /// reports points, and the UV rect is computed in source pixels.
+    #[serde(skip)]
+    browser_preview_size: (u32, u32),
+    /// Renderer frame number already on the GPU, so a page that has not
+    /// repainted is not uploaded again on every repaint.
+    #[serde(skip)]
+    browser_preview_sequence: Option<u64>,
     /// Alert overlay import state (provider + token) for the browser source.
     /// The token is only ever used to build the widget URL; it is not logged.
     #[serde(skip)]
@@ -2583,6 +2591,8 @@ impl Default for RivuletApp {
             browser_backend_failed: false,
             browser_applied: None,
             browser_preview_texture: None,
+            browser_preview_size: (0, 0),
+            browser_preview_sequence: None,
             alert_provider: rivulet_core::AlertProvider::default(),
             alert_token: String::new(),
             alert_custom_url: String::new(),
@@ -5998,6 +6008,16 @@ impl RivuletApp {
         let Some(frame) = self.browser_source.latest_frame() else {
             return;
         };
+        let size = (frame.width, frame.height);
+        // A page that has not repainted keeps its sequence: the texture is
+        // already current, and uploading it again would cost a GPU transfer on
+        // every repaint of the Live picture.
+        if self.browser_preview_texture.is_some()
+            && self.browser_preview_size == size
+            && self.browser_preview_sequence == Some(frame.sequence)
+        {
+            return;
+        }
         let image = egui::ColorImage::from_rgba_unmultiplied(
             [frame.width as usize, frame.height as usize],
             &frame.rgba,
@@ -6009,6 +6029,30 @@ impl RivuletApp {
                     Some(ctx.load_texture("browser_preview", image, egui::TextureOptions::LINEAR));
             }
         }
+        self.browser_preview_size = size;
+        self.browser_preview_sequence = Some(frame.sequence);
+    }
+
+    /// Whether the scene the Live picture composes has a visible browser
+    /// layer.
+    ///
+    /// The webview backend ticks for exactly those scenes: a collection
+    /// without a browser layer never spawns one, and a browser layer keeps
+    /// receiving the frames the encoder would compose while the Live tab is
+    /// open.
+    fn live_scene_shows_browser(&self) -> bool {
+        if !self.compose_scene {
+            return false;
+        }
+        let Some(scene_id) = self.live_scene_id() else {
+            return false;
+        };
+        self.source_manager
+            .scene_sources(scene_id)
+            .into_iter()
+            .filter(|binding| binding.visible)
+            .filter_map(|binding| self.source_manager.get_source(binding.source_id))
+            .any(|source| matches!(source.kind, SourceKind::Browser))
     }
 
     fn draw_browser_source_panel(&mut self, ui: &mut egui::Ui, colors: &theme::StatusColors) {
@@ -6419,6 +6463,48 @@ impl RivuletApp {
         painter.with_clip_rect(rect).add(egui::Shape::mesh(mesh));
     }
 
+    /// The scene the Live picture shows: the studio preview while studio mode
+    /// is on, otherwise the active scene.
+    fn live_scene_id(&self) -> Option<uuid::Uuid> {
+        if self.studio_mode.enabled() {
+            self.studio_mode.preview()
+        } else {
+            self.scenes.active()
+        }
+    }
+
+    /// The texture and UV rect a Live picture layer paints from.
+    ///
+    /// Mirrors `live_compositor::compose_scene`: a browser layer takes the
+    /// newest [`rivulet_core::BrowserFrame`], the capture kinds the live
+    /// capture, and every other kind has no preview pixels and keeps its
+    /// layout tile. `None` also covers a crop that consumes the frame, which
+    /// the compositor paints as the tile for the same reason.
+    fn preview_layer_pixels(
+        &self,
+        kind: &SourceKind,
+        crop: rivulet_core::Crop,
+    ) -> Option<(&egui::TextureHandle, egui::Rect)> {
+        let (texture, width, height) = match kind {
+            SourceKind::Browser => (
+                self.browser_preview_texture.as_ref()?,
+                self.browser_preview_size.0,
+                self.browser_preview_size.1,
+            ),
+            kind if rivulet_core::live_compositor::accepts_live_capture(kind) => (
+                self.recording_preview.texture.as_ref()?,
+                self.recording_preview.width,
+                self.recording_preview.height,
+            ),
+            _ => return None,
+        };
+        let region = rivulet_core::crop_region(width, height, crop);
+        (region.width > 0 && region.height > 0).then(|| {
+            let source = egui::vec2(width as f32, height as f32);
+            (texture, Self::layer_uv(region, source))
+        })
+    }
+
     /// Draw the Live workspace picture as the program: the active scene laid
     /// out on the scene canvas.
     ///
@@ -6429,8 +6515,9 @@ impl RivuletApp {
     /// colours, so it cannot drift from the encoded frame: capture layers carry
     /// the live capture pixels while a capture preview runs, every other layer
     /// (and a capture layer without pixels, or one whose crop consumes the
-    /// frame) keeps the tile the compositor would paint. Browser layers keep
-    /// that tile until the preview owns a browser texture.
+    /// frame) keeps the tile the compositor would paint. Browser layers paint
+    /// the newest browser frame the backend produced, which is the frame the
+    /// encoder composites; without one they keep their tile.
     ///
     /// Returns `false` when there is nothing to compose (composition off, no
     /// active scene, or no picture layer), so the caller keeps the capture
@@ -6439,12 +6526,7 @@ impl RivuletApp {
         if !self.compose_scene || !rect.is_positive() {
             return false;
         }
-        let scene_id = if self.studio_mode.enabled() {
-            self.studio_mode.preview()
-        } else {
-            self.scenes.active()
-        };
-        let Some(scene) = scene_id.and_then(|id| self.scenes.get(id)) else {
+        let Some(scene) = self.live_scene_id().and_then(|id| self.scenes.get(id)) else {
             return false;
         };
         let snapshot = rivulet_core::SceneSnapshot::from_scene(
@@ -6475,28 +6557,7 @@ impl RivuletApp {
                 continue;
             }
             let opacity = layer.transform.opacity.clamp(0.0, 1.0);
-            let capture = self
-                .recording_preview
-                .texture
-                .as_ref()
-                .filter(|_| rivulet_core::live_compositor::accepts_live_capture(&layer.kind))
-                .and_then(|texture| {
-                    let region = rivulet_core::crop_region(
-                        self.recording_preview.width,
-                        self.recording_preview.height,
-                        layer.crop,
-                    );
-                    // A crop that consumes the frame leaves no pixels, exactly
-                    // like the compositor, which then keeps the layer's tile.
-                    (region.width > 0 && region.height > 0).then(|| {
-                        let source = egui::vec2(
-                            self.recording_preview.width as f32,
-                            self.recording_preview.height as f32,
-                        );
-                        (texture, Self::layer_uv(region, source))
-                    })
-                });
-            match capture {
+            match self.preview_layer_pixels(&layer.kind, layer.crop) {
                 Some((texture, uv)) => Self::paint_layer_texture(
                     &painter,
                     texture,
@@ -6579,7 +6640,9 @@ impl RivuletApp {
         let has_source_preview = self.source_preview_rx.is_some();
         #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         let has_source_preview = false;
-        if should_repaint_recording_preview(has_source_preview, has_pending_frame) {
+        if should_repaint_recording_preview(has_source_preview, has_pending_frame)
+            || self.live_scene_shows_browser()
+        {
             // Keep the live thumbnail moving even when the rest of the UI is idle.
             ctx.request_repaint_after(RECORDING_PREVIEW_INTERVAL);
         }
@@ -6588,6 +6651,15 @@ impl RivuletApp {
                 .update(ctx, &frame.data, frame.width, frame.height);
         }
         self.drain_source_preview(ctx);
+        // A browser layer in the Live picture is fed the frame the encoder
+        // composites, so the backend ticks here as well and not only while the
+        // Scenes browser panel is open.
+        if self.live_scene_shows_browser() {
+            if let Err(error) = self.tick_browser_source() {
+                self.scene_status = Some(error.to_string());
+            }
+            self.upload_browser_preview(ctx);
+        }
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         if self.is_recording_active() {
             self.stop_source_preview();
@@ -18365,6 +18437,8 @@ type = {{ kind = "ui_panel", entry_point = "plugin.wasm" }}
             "browser_backend",
             "browser_applied",
             "browser_preview_texture",
+            "browser_preview_size",
+            "browser_preview_sequence",
         ] {
             assert!(
                 serialized.get(key).is_none(),
@@ -18553,6 +18627,121 @@ type = {{ kind = "ui_panel", entry_point = "plugin.wasm" }}
         // the layer's tile - the same fallback the compositor uses.
         let consumed = rivulet_core::crop_region(100, 50, rivulet_core::Crop::new(50, 0, 50, 0));
         assert_eq!(consumed.width, 0);
+    }
+
+    #[test]
+    fn a_browser_layer_previews_the_frame_the_encoder_composes() {
+        // The Live picture and the compositor read the same browser frame, so
+        // a browser layer must not fall back to its colour tile: at a sample
+        // of canvas points, the pixel the preview samples out of its texture
+        // is the pixel the encoded frame carries.
+        let ctx = egui::Context::default();
+        let mut app = RivuletApp::default();
+        let scene = rivulet_core::Scene::new("Live".to_string());
+        let scene_id = scene.id;
+        app.scenes.add(scene);
+        app.scenes.switch_to(scene_id);
+        let source = app.source_manager.add_source(rivulet_core::Source::new(
+            "Browser".to_string(),
+            rivulet_core::SourceKind::Browser,
+        ));
+        app.source_manager.bind_source(source, scene_id, None);
+        if let Some(source) = app.source_manager.get_source_mut(source) {
+            source.transform = rivulet_core::Transform {
+                x: 300.0,
+                y: 200.0,
+                width: 800.0,
+                height: 600.0,
+                ..Default::default()
+            };
+        }
+        // Four distinct quadrants, so a shifted crop or a swapped UV corner
+        // shows up as a different colour rather than as a rounding difference.
+        let pixels = vec![
+            255, 0, 0, 255, // red, top left
+            0, 255, 0, 255, // green, top right
+            0, 0, 255, 255, // blue, bottom left
+            255, 255, 255, 255, // white, bottom right
+        ];
+        app.browser_source = rivulet_core::BrowserSource::new("https://example.com", 2, 2)
+            .expect("valid browser source");
+        app.browser_source
+            .submit_frame(
+                rivulet_core::BrowserFrame::new(2, 2, pixels.clone(), 1).expect("valid frame"),
+            )
+            .expect("submitting a frame must succeed");
+        app.upload_browser_preview(&ctx);
+        assert_eq!(app.browser_preview_size, (2, 2));
+
+        let canvas = egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(
+                rivulet_core::LIVE_CANVAS_WIDTH as f32,
+                rivulet_core::LIVE_CANVAS_HEIGHT as f32,
+            ),
+        );
+        let [tile_red, tile_green, tile_blue] =
+            rivulet_core::layer_tile_color(&rivulet_core::SourceKind::Browser);
+        for crop in [
+            rivulet_core::Crop::default(),
+            rivulet_core::Crop::new(1, 0, 0, 0),
+        ] {
+            app.source_manager.set_crop(source, scene_id, crop);
+            let mut snapshot = rivulet_core::SceneSnapshot::from_scene(
+                app.scenes.get(scene_id).expect("the scene is active"),
+                &app.source_manager,
+                app.scenes.collection(),
+                app.scenes.profile(),
+            )
+            .with_size(
+                rivulet_core::LIVE_CANVAS_WIDTH,
+                rivulet_core::LIVE_CANVAS_HEIGHT,
+            );
+            let frame =
+                rivulet_core::SnapshotFrame::new(2, 2, pixels.clone()).expect("valid frame");
+            snapshot.attach_frames(&|_| Some(frame.clone()));
+            let encoded = snapshot.render_rgba();
+            let layer = snapshot
+                .layers
+                .iter()
+                .find(|layer| layer.kind == rivulet_core::SourceKind::Browser)
+                .expect("the scene has the browser layer");
+            let layer_rect = RivuletApp::scene_layer_rect(&layer.transform, canvas);
+            let (_texture, uv) = app
+                .preview_layer_pixels(&layer.kind, layer.crop)
+                .expect("the preview owns the browser frame");
+            // Texel centres, where the GPU's linear filter is exact: the
+            // preview colour there is the frame's texel, no blending.
+            let fractions: &[(f32, f32)] = if crop.left > 0 || crop.right > 0 {
+                &[(0.5, 0.25), (0.5, 0.75)]
+            } else {
+                &[(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)]
+            };
+            for &(fx, fy) in fractions {
+                let point = egui::pos2(
+                    layer_rect.min.x + layer_rect.width() * fx,
+                    layer_rect.min.y + layer_rect.height() * fy,
+                );
+                let u = uv.min.x + uv.width() * fx;
+                let v = uv.min.y + uv.height() * fy;
+                let texel =
+                    ((v * 2.0).floor() as usize).min(1) * 2 + ((u * 2.0).floor() as usize).min(1);
+                let preview = &pixels[texel * 4..texel * 4 + 4];
+                let offset = ((point.y as u32 * rivulet_core::LIVE_CANVAS_WIDTH + point.x as u32)
+                    as usize)
+                    * 4;
+                assert_eq!(
+                    &encoded[offset..offset + 4],
+                    preview,
+                    "crop {crop:?}: the encoded frame differs from the preview at {point:?}"
+                );
+                assert_ne!(
+                    [preview[0], preview[1], preview[2]],
+                    [tile_red, tile_green, tile_blue],
+                    "crop {crop:?}: the preview must paint the frame, not the tile"
+                );
+            }
+        }
     }
 
     #[test]

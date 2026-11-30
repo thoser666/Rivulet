@@ -149,9 +149,11 @@ The top bar and navigation use the shared translucent `theme::glass_frame()`.
     screen and in the file.
   - *Tiles*: `rivulet_core::layer_tile_color` is the one colour table for layers
     without live pixels. Screen, game and webcam layers carry the capture
-    texture; browser layers keep their tile until the preview owns a browser
-    texture; audio layers paint nothing, and a rotated tile is drawn as the
-    rotated quad the rasterizer fills.
+    texture, browser layers the newest `BrowserFrame` (uploaded once per
+    renderer sequence, and only while the composed scene has a browser layer);
+    a browser layer with no frame yet keeps its tile; audio layers paint
+    nothing, and a rotated tile is drawn as the rotated quad the rasterizer
+    fills.
 
   `scene_layer_rect`, `layer_uv` and `program_layer_quad` are pure and unit
   tested (`program_scene_rects_are_the_encoded_layer_rects`,

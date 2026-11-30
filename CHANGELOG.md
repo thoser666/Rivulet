@@ -1,5 +1,19 @@
 ## [Unreleased]
 
+- fix(gui): **a browser layer in the Live picture shows its webview frame, not
+  a colour tile.** The compositor already had the browser frames, so the
+  recording and the stream carried the page while the program picture showed
+  the browser's layout tile - the two looked different for the one layer kind
+  whose content is a live page. The Live picture now uploads the newest
+  `BrowserFrame` to a texture (a frame whose renderer sequence is already on
+  the GPU is skipped) and paints it through the same crop, rotation and
+  placement the encoder uses. The browser backend also ticks while the composed
+  scene has a browser layer, so the picture keeps up on the Live tab and not
+  only while the Scenes browser panel is open. Test:
+  `a_browser_layer_previews_the_frame_the_encoder_composes` compares the pixel
+  the preview samples with the pixel the composed frame carries, for a cropped
+  and an uncropped layer.
+
 - fix(core): **a rotated layer is composed inside its rotated bounding box, not
   cut to the unrotated rect.** Settings aside its crop, a layer turned 90°
   showed a band only as tall as the unrotated rect in the recording and the
