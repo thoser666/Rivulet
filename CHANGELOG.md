@@ -1,5 +1,19 @@
 ## [Unreleased]
 
+- fix(core): **the encoder pins BT.709, so a recording keeps the preview's
+  colours.** The encoder input caps named only the pixel format (I420/NV12), so
+  `videoconvert` chose a matrix from the geometry — BT.601 for SD — and the
+  encoder wrote that into the bitstream; a player assuming BT.709 for the file
+  then showed it paler than the Live picture. Every backend and codec now asks
+  for `colorimetry=bt709` with `range=limited`: the matrix is what lands in the
+  VUI, and the range field keeps the conversion deterministic instead of
+  relying on `videoconvert`'s default. `rivulet-core/tests/encoder_colorimetry.rs`
+  encodes a composed frame with six flat patches (near-black, mid grey,
+  near-white and the three primaries), decodes it again, compares every patch
+  with the composed colour within eight levels and asserts the file declares
+  BT.709 — without the pin an SD file carries BT.601, which is exactly what a
+  BT.709 player renders wrong.
+
 - fix(gui): **the Live picture paints the capture, not the composed frame, and
   its box is the 1920x1080 canvas.** While a recording ran, the compositor's
   output frame doubled as the capture thumbnail and the picture used that

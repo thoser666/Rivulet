@@ -4802,7 +4802,7 @@ mod tests {
         let pipeline_str = engine.build_recording_pipeline_str("/tmp/enc.mp4");
         assert!(
             pipeline_str.contains(
-                "video/x-raw,format=I420 ! x264enc name=video_enc bitrate=6000 tune=zerolatency"
+                "video/x-raw,format=I420,colorimetry=bt709,range=limited ! x264enc name=video_enc bitrate=6000 tune=zerolatency"
             ),
             "{}",
             pipeline_str
@@ -5074,7 +5074,7 @@ mod tests {
         let pipeline_str = engine.build_streaming_pipeline_str();
         assert!(
             pipeline_str.contains(
-                "video/x-raw,format=I420 ! x264enc name=video_enc bitrate=5000 tune=zerolatency"
+                "video/x-raw,format=I420,colorimetry=bt709,range=limited ! x264enc name=video_enc bitrate=5000 tune=zerolatency"
             ),
             "{}",
             pipeline_str
@@ -5095,7 +5095,7 @@ mod tests {
         let pipeline_str = engine.build_dual_output_pipeline_str();
         assert!(
             pipeline_str.contains(
-                "video/x-raw,format=I420 ! x264enc name=video_enc bitrate=5000 tune=zerolatency"
+                "video/x-raw,format=I420,colorimetry=bt709,range=limited ! x264enc name=video_enc bitrate=5000 tune=zerolatency"
             ),
             "{}",
             pipeline_str
