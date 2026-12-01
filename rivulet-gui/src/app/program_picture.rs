@@ -299,7 +299,14 @@ fn blend(destination: &mut [u8], source: [f32; 4]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::RivuletApp;
+    use crate::app::{compose_output_frame, RawFrame, RivuletApp};
+
+    /// Largest per-channel difference allowed between a scaled layer in the
+    /// Live picture and in the encoded frame.
+    ///
+    /// Both sides filter linearly, so the residue is rounding, not a filter
+    /// choice; a nearest-filtered encoder differs by a texel and fails here.
+    const SAMPLING_TOLERANCE: u8 = 2;
 
     /// A 1920x1080 frame with four solid quadrants, so a shifted crop or a
     /// swapped layer shows up as a different colour rather than as a rounding
@@ -369,10 +376,158 @@ mod tests {
             scene_id,
             rivulet_core::Crop::new(200, 200, width - 600, height - 500),
         );
-        // The preview owns the capture texture the same way the Record view
-        // hands it over.
-        app.recording_preview.update(ctx, data, width, height);
+        // The picture paints its capture layers from the raw capture preview,
+        // the same texture a running recording or the source preflight fills
+        // before composition runs.
+        app.show_preflight_frame(ctx, data, width, height);
         (app, scene_id)
+    }
+
+    /// A 400x300 capture with four solid quadrants, small enough to sit 1:1 in a
+    /// box on the 1920x1080 canvas.
+    fn small_capture_frame() -> (Vec<u8>, u32, u32) {
+        let width = 400u32;
+        let height = 300u32;
+        let mut data = Vec::with_capacity((width * height * 4) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                let color = match (x < width / 2, y < height / 2) {
+                    (true, true) => [220, 40, 40, 255],
+                    (false, true) => [40, 220, 40, 255],
+                    (true, false) => [40, 40, 220, 255],
+                    (false, false) => [240, 240, 240, 255],
+                };
+                data.extend_from_slice(&color);
+            }
+        }
+        (data, width, height)
+    }
+
+    /// A scene that shows a 400x300 capture 1:1 in a box at (100, 100) and a
+    /// colour tile elsewhere, so the composed frame differs from the raw capture
+    /// outside that box.
+    fn placed_capture_app() -> RivuletApp {
+        let mut app = RivuletApp::default();
+        let scene = rivulet_core::Scene::new("Placed".to_string());
+        let scene_id = scene.id;
+        app.scenes.add(scene);
+        app.scenes.switch_to(scene_id);
+
+        let capture = app.source_manager.add_source(rivulet_core::Source::new(
+            "Screen".to_string(),
+            rivulet_core::SourceKind::ScreenCapture,
+        ));
+        let tile = app.source_manager.add_source(rivulet_core::Source::new(
+            "Tile".to_string(),
+            rivulet_core::SourceKind::Color,
+        ));
+        for source in [capture, tile] {
+            app.source_manager.bind_source(source, scene_id, None);
+        }
+        if let Some(source) = app.source_manager.get_source_mut(capture) {
+            source.transform = rivulet_core::Transform::new(100.0, 100.0, 400.0, 300.0);
+        }
+        if let Some(source) = app.source_manager.get_source_mut(tile) {
+            source.transform = rivulet_core::Transform::new(1200.0, 700.0, 300.0, 200.0);
+        }
+        app
+    }
+
+    /// The capture source of [`placed_capture_app`]'s scene.
+    fn placed_capture_source(app: &RivuletApp) -> uuid::Uuid {
+        let scene_id = app.scenes.active().expect("the app has an active scene");
+        app.source_manager
+            .scene_sources(scene_id)
+            .into_iter()
+            .map(|binding| binding.source_id)
+            .find(|id| {
+                app.source_manager
+                    .get_source(*id)
+                    .is_some_and(|source| source.kind == rivulet_core::SourceKind::ScreenCapture)
+            })
+            .expect("the scene has a capture layer")
+    }
+
+    /// Pixel indices whose four bytes differ from the encoded frame.
+    fn differing_pixels(picture: &[u8], encoded: &[u8]) -> Vec<usize> {
+        picture
+            .chunks_exact(4)
+            .zip(encoded.chunks_exact(4))
+            .enumerate()
+            .filter(|(_, (picture, encoded))| picture != encoded)
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    /// The rect the program paints its canvas background into.
+    fn program_background_rect(output: &egui::FullOutput) -> Option<egui::Rect> {
+        output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect) if rect.fill == egui::Color32::from_rgb(18, 22, 29) => {
+                    Some(rect.rect)
+                }
+                _ => None,
+            })
+            .max_by(|a, b| (a.width() * a.height()).total_cmp(&(b.width() * b.height())))
+    }
+
+    /// One pixel of a packed RGBA buffer.
+    fn pixel_at(frame: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
+        let offset = ((y * width + x) * 4) as usize;
+        frame[offset..offset + 4]
+            .try_into()
+            .expect("four bytes per pixel")
+    }
+
+    /// The frame `live_compositor::compose_scene` builds from one raw capture.
+    ///
+    /// The preflight state has no `compose_output_frame` tick yet, so this is
+    /// the encoder path's compositor entry itself.
+    fn compose_scene_frame(
+        app: &RivuletApp,
+        data: &[u8],
+        width: u32,
+        height: u32,
+    ) -> rivulet_core::live_compositor::ComposedFrame {
+        let scene = app
+            .scenes
+            .active()
+            .and_then(|id| app.scenes.get(id))
+            .expect("the app has an active scene");
+        let capture = rivulet_core::SnapshotFrame::new(width, height, data.to_vec())
+            .expect("the capture frame has RGBA layout");
+        rivulet_core::live_compositor::compose_scene(
+            scene,
+            &app.source_manager,
+            app.scenes.collection(),
+            app.scenes.profile(),
+            Some(&capture),
+            None,
+        )
+        .expect("the scene has a picture layer")
+    }
+
+    /// Assert the headless picture is the encoder's frame, pixel for pixel.
+    fn assert_picture_is_the_encoder_frame(picture: &[u8], encoded: &[u8], width: u32) {
+        let differing = differing_pixels(picture, encoded);
+        let first = differing.first().map(|index| {
+            let offset = index * 4;
+            (
+                index % width as usize,
+                index / width as usize,
+                &picture[offset..offset + 4],
+                &encoded[offset..offset + 4],
+            )
+        });
+        assert!(
+            differing.is_empty(),
+            "{} of {} pixels differ between the preview and the encoded frame; first at {:?}",
+            differing.len(),
+            picture.len() / 4,
+            first
+        );
     }
 
     fn encoded_frame(app: &RivuletApp, scene_id: uuid::Uuid, data: &[u8]) -> Vec<u8> {
@@ -411,30 +566,250 @@ mod tests {
         assert_eq!(picture.width, width);
         assert_eq!(picture.height, height);
         let encoded = encoded_frame(&app, scene_id, &data);
+        assert_picture_is_the_encoder_frame(&picture.rgba, &encoded, width);
+    }
 
-        let differing: Vec<usize> = picture
+    #[test]
+    fn the_preflight_preview_paints_the_raw_capture() {
+        // Preflight has no encoder frame yet: the source preview hands raw
+        // captures to the previews, and the compositor would turn one into the
+        // frame a recording writes. The picture must show the capture pixels
+        // inside the layer and the canvas background around it, never the
+        // composed canvas squeezed into the layer.
+        let ctx = egui::Context::default();
+        let (data, width, height) = small_capture_frame();
+        let mut app = placed_capture_app();
+        app.show_preflight_frame(&ctx, &data, width, height);
+        let expected = compose_scene_frame(&app, &data, width, height);
+        assert_eq!(
+            (expected.width, expected.height),
+            (
+                rivulet_core::LIVE_CANVAS_WIDTH,
+                rivulet_core::LIVE_CANVAS_HEIGHT
+            ),
+            "the compositor writes the scene canvas"
+        );
+        assert_ne!(
+            expected.rgba, data,
+            "the composed canvas is more than the capture it was fed"
+        );
+
+        let picture =
+            render(&app, &ctx, expected.width, expected.height).expect("the scene has a picture");
+        assert_picture_is_the_encoder_frame(&picture.rgba, &expected.rgba, expected.width);
+        // Inside the capture box: the raw quadrants. A picture that painted the
+        // composed canvas into the layer would show the canvas background here.
+        assert_eq!(
+            pixel_at(&picture.rgba, expected.width, 100, 100),
+            [220, 40, 40, 255],
+            "the capture layer shows the raw capture, not the composed canvas"
+        );
+        assert_eq!(
+            pixel_at(&picture.rgba, expected.width, 400, 350),
+            [240, 240, 240, 255]
+        );
+        assert_eq!(
+            pixel_at(&picture.rgba, expected.width, 50, 50),
+            [18, 22, 29, 255],
+            "the canvas background stays around the layer"
+        );
+    }
+
+    #[test]
+    fn the_program_picture_paints_the_capture_not_the_composed_frame() {
+        // While a recording runs, the composed frame is what the encoder gets
+        // and what the thumbnail shows. The Live picture must still paint its
+        // capture layers from the raw capture; otherwise the program appears
+        // inside itself, squeezed into the layer box.
+        let ctx = egui::Context::default();
+        let (data, width, height) = small_capture_frame();
+        let mut app = placed_capture_app();
+        let composed = compose_output_frame(
+            app.compose_scene,
+            &app.scenes,
+            &app.source_manager,
+            &app.browser_source,
+            RawFrame {
+                data: data.clone(),
+                width,
+                height,
+            },
+        );
+        let capture = composed.capture.expect("composition ran");
+        assert_eq!(
+            (capture.width, capture.height),
+            (width, height),
+            "the capture frame is the raw capture"
+        );
+        assert_eq!(
+            capture.data, data,
+            "the raw capture is passed through unchanged"
+        );
+        let output = composed.output;
+        assert_eq!(
+            (output.width, output.height),
+            (
+                rivulet_core::LIVE_CANVAS_WIDTH,
+                rivulet_core::LIVE_CANVAS_HEIGHT
+            ),
+            "the encoder receives the scene canvas"
+        );
+        // One recording tick: the composed frame and the raw capture both reach
+        // the previews before the next repaint.
+        app.pending_capture_frame = Some(capture);
+        app.pending_preview_frame = Some(output.clone());
+        app.update_recording_preview(&ctx);
+        assert_eq!(
+            (app.capture_preview.width, app.capture_preview.height),
+            (width, height),
+            "the picture paints the raw capture"
+        );
+        assert_eq!(
+            (app.recording_preview.width, app.recording_preview.height),
+            (output.width, output.height),
+            "the thumbnail follows the composed frame"
+        );
+
+        let picture =
+            render(&app, &ctx, output.width, output.height).expect("the scene has a picture");
+        assert_picture_is_the_encoder_frame(&picture.rgba, &output.data, output.width);
+        // Inside the capture box: the raw quadrants. A picture that painted the
+        // composed canvas into the layer shows the canvas background at these
+        // corners instead, because it would squeeze the whole 1920x1080 canvas
+        // into the 400x300 box.
+        assert_eq!(
+            pixel_at(&picture.rgba, output.width, 100, 100),
+            [220, 40, 40, 255],
+            "the capture layer shows the raw capture, not the composed canvas"
+        );
+        assert_eq!(
+            pixel_at(&picture.rgba, output.width, 400, 350),
+            [240, 240, 240, 255]
+        );
+        // The composed frame carries the same capture pixels inside the box, so
+        // the frame comparison alone cannot say which texture the layer used;
+        // the corner checks above are the ones that do.
+        assert_eq!(
+            pixel_at(&output.data, output.width, 100, 100),
+            pixel_at(&data, width, 0, 0),
+            "the composed canvas agrees with the capture inside the box"
+        );
+    }
+
+    #[test]
+    fn a_scaled_layer_looks_the_same_in_the_preview_and_the_encoded_frame() {
+        // The sampling contract: the picture's textures filter LINEAR and the
+        // compositor interpolates with the same mapping, so a layer scaled away
+        // from 1:1 may differ by rounding at most - never by filter.
+        let ctx = egui::Context::default();
+        let (data, width, height) = small_capture_frame();
+        let mut app = placed_capture_app();
+        let capture = placed_capture_source(&app);
+        if let Some(source) = app.source_manager.get_source_mut(capture) {
+            // 400x300 source pixels over 800x600: most pixels land between two
+            // texels on both axes.
+            source.transform = rivulet_core::Transform::new(100.0, 100.0, 800.0, 600.0);
+        }
+        let composed = compose_output_frame(
+            app.compose_scene,
+            &app.scenes,
+            &app.source_manager,
+            &app.browser_source,
+            RawFrame {
+                data: data.clone(),
+                width,
+                height,
+            },
+        );
+        let output = composed.output;
+        app.pending_capture_frame = composed.capture;
+        app.pending_preview_frame = Some(output.clone());
+        app.update_recording_preview(&ctx);
+
+        let picture =
+            render(&app, &ctx, output.width, output.height).expect("the scene has a picture");
+        let mut worst = 0u8;
+        let mut worst_at = (0u32, 0u32);
+        for (index, (preview, encoded)) in picture
             .rgba
             .chunks_exact(4)
-            .zip(encoded.chunks_exact(4))
+            .zip(output.data.chunks_exact(4))
             .enumerate()
-            .filter(|(_, (preview, encoded))| preview != encoded)
-            .map(|(index, _)| index)
-            .collect();
-        let first = differing.first().map(|index| {
-            let offset = index * 4;
-            (
-                index % width as usize,
-                index / width as usize,
-                &picture.rgba[offset..offset + 4],
-                &encoded[offset..offset + 4],
-            )
-        });
+        {
+            for channel in 0..4 {
+                let delta = preview[channel].abs_diff(encoded[channel]);
+                if delta > worst {
+                    worst = delta;
+                    worst_at = (index as u32 % output.width, index as u32 / output.width);
+                }
+            }
+        }
         assert!(
-            differing.is_empty(),
-            "{} of {} pixels differ between the preview and the encoded frame; first at {:?}",
-            differing.len(),
-            picture.rgba.len() / 4,
-            first
+            worst <= SAMPLING_TOLERANCE,
+            "a scaled layer differs by {worst} levels at {worst_at:?}, more than the \
+             {SAMPLING_TOLERANCE} rounding levels the LINEAR preview and the compositor may \
+             differ by"
+        );
+        // The seam between the source quadrants carries a blend, so this compares
+        // one filter on both sides instead of a solid texel colour.
+        let seam = pixel_at(&output.data, output.width, 500, 110);
+        let quadrants = [
+            [220, 40, 40, 255],
+            [40, 220, 40, 255],
+            [40, 40, 220, 255],
+            [240, 240, 240, 255],
+        ];
+        assert!(
+            !quadrants.contains(&seam),
+            "the scaled frame must carry interpolated pixels at the seam, got {seam:?}"
+        );
+    }
+
+    #[test]
+    fn the_live_picture_box_is_the_scene_canvas_not_the_last_frame() {
+        // A 4:3 capture preview must not letterbox the 16:9 program: the box is
+        // reserved from the canvas the encoder writes, not from the last capture
+        // frame (which jumped from 4:3 to 16:9 once the first composed frame
+        // arrived).
+        let ctx = egui::Context::default();
+        let (data, width, height) = small_capture_frame();
+        let mut app = placed_capture_app();
+        // The preflight source preview: a raw capture frame, no composed frame
+        // yet.
+        app.show_preflight_frame(&ctx, &data, width, height);
+        assert_eq!(
+            (app.recording_preview.width, app.recording_preview.height),
+            (width, height),
+            "the last frame is the 4:3 capture"
+        );
+        assert_eq!(
+            app.live_picture_size(),
+            (
+                rivulet_core::LIVE_CANVAS_WIDTH,
+                rivulet_core::LIVE_CANVAS_HEIGHT
+            )
+        );
+
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0));
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ui, |ui| {
+                        app.draw_recording_preview_sized(ui, 1920.0, Some(1080.0));
+                    });
+            },
+        );
+        output.textures_delta.clear();
+        let picture = program_background_rect(&output).expect("the program paints its canvas");
+        let aspect = picture.width() / picture.height();
+        assert!(
+            (aspect - 16.0 / 9.0).abs() < 0.01,
+            "the picture box is {aspect:.3}:1, not the 16:9 canvas"
         );
     }
 

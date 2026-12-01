@@ -1,5 +1,27 @@
 ## [Unreleased]
 
+- fix(gui): **the Live picture paints the capture, not the composed frame, and
+  its box is the 1920x1080 canvas.** While a recording ran, the compositor's
+  output frame doubled as the capture thumbnail and the picture used that
+  thumbnail as a capture layer's pixels: the program appeared inside itself,
+  squeezed into the layer box, while the encoder wrote the raw capture there.
+  The output frame and the raw capture now travel in separate previews
+  (`recording_preview` follows what the encoder receives, `capture_preview`
+  holds the frame the picture paints), and the picture box is reserved from the
+  scene canvas instead of the last frame, so a 4:3 monitor preview no longer
+  squashes the 16:9 program or shifts the box when the first composed frame
+  arrives. Tests:
+  `the_program_picture_paints_the_capture_not_the_composed_frame` feeds a scene
+  with a placed capture through `compose_output_frame` like a recording tick and
+  compares the headless picture with the composed frame,
+  `the_preflight_preview_paints_the_raw_capture` does the same for the preflight
+  state through `compose_scene`, and
+  `the_live_picture_box_is_the_scene_canvas_not_the_last_frame` draws the Live
+  picture against a 4:3 capture preview and measures the reserved box. Both
+  comparisons also assert the raw quadrant pixels inside the capture box and the
+  canvas background around it, so a picture painting the composed canvas into
+  the layer cannot pass.
+
 - fix(core): **a scaled layer is filtered bilinearly in the recording and the
   stream, like the Live picture.** `SceneSnapshot::render_rgba` sampled scaled
   layers at the nearest texel while the Live picture's textures use `LINEAR`,

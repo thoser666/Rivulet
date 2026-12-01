@@ -100,6 +100,10 @@ struct RegionPreview {
 /// Texture-backed thumbnail shared by all recording paths. It is updated from
 /// the frame that is sent to the encoder, so the user sees the effective crop
 /// and not a second, potentially different capture stream.
+///
+/// The app keeps two of them, and they are not interchangeable: one follows
+/// the composed frame the encoder receives, the other the raw capture the
+/// Live picture paints its capture layers from.
 #[derive(Default)]
 struct RecordingPreview {
     texture: Option<egui::TextureHandle>,
@@ -119,6 +123,9 @@ impl RecordingPreview {
         }
         let image =
             egui::ColorImage::from_rgba_unmultiplied([width as usize, height as usize], data);
+        // LINEAR is half of the sampling contract: `SceneSnapshot` interpolates a
+        // scaled layer with the same bilinear mapping, so the Live picture and the
+        // encoded frame filter identically (docs/ui-design.md, "Picture sampling").
         if let Some(texture) = &mut self.texture {
             texture.set(image, egui::TextureOptions::LINEAR);
         } else {
@@ -1002,6 +1009,17 @@ impl RestreamTargetConfig {
 /// Lives outside the main app blob so schema bumps stay isolated.
 const AUDIO_TRACKS_STORAGE_KEY: &str = "audio_tracks_v1";
 
+/// The frame that reaches the encoder plus the raw capture it was composed
+/// from.
+struct ComposedOutput {
+    /// The output picture the recording and streaming engine receives.
+    output: RawFrame,
+    /// The capture frame before composition, or `None` when composition did not
+    /// run (disabled, no scene, no picture layer) - then `output` is that same
+    /// frame. The Live picture paints its capture layers from this frame.
+    capture: Option<RawFrame>,
+}
+
 /// The main application structure.
 /// Compose the active scene into one output frame before it reaches the
 /// encoder.
@@ -1016,6 +1034,10 @@ const AUDIO_TRACKS_STORAGE_KEY: &str = "audio_tracks_v1";
 /// capture and browser layers carry real pixels, the remaining kinds keep their
 /// layout tile until their renderers exist.
 ///
+/// The raw capture is handed back alongside the output frame: the Live picture
+/// paints its capture layers from it, so feeding the composed frame back into
+/// the picture would show the program inside itself.
+///
 /// Free rather than a method so the capture loops can keep their receiver
 /// borrows while the frame is composed: it borrows only the scene, source and
 /// browser state it reads, never all of `self`.
@@ -1025,12 +1047,16 @@ fn compose_output_frame(
     sources: &rivulet_core::SourceManager,
     browser: &rivulet_core::BrowserSource,
     frame: RawFrame,
-) -> RawFrame {
+) -> ComposedOutput {
+    let unchanged = |frame: RawFrame| ComposedOutput {
+        output: frame,
+        capture: None,
+    };
     if !enabled {
-        return frame;
+        return unchanged(frame);
     }
     let Some(scene) = scenes.active().and_then(|id| scenes.get(id)) else {
-        return frame;
+        return unchanged(frame);
     };
     let capture = rivulet_core::SnapshotFrame::new(frame.width, frame.height, frame.data.clone());
     let browser_frame = browser.latest_frame().and_then(|browser| {
@@ -1044,12 +1070,15 @@ fn compose_output_frame(
         capture.as_ref(),
         browser_frame.as_ref(),
     ) {
-        Some(composed) => RawFrame {
-            data: composed.rgba,
-            width: composed.width,
-            height: composed.height,
+        Some(composed) => ComposedOutput {
+            output: RawFrame {
+                data: composed.rgba,
+                width: composed.width,
+                height: composed.height,
+            },
+            capture: Some(frame),
         },
-        None => frame,
+        None => unchanged(frame),
     }
 }
 
@@ -1924,8 +1953,17 @@ pub struct RivuletApp {
     /// timestamps are runtime-only and therefore never persisted.
     #[serde(skip)]
     recording_preview: RecordingPreview,
+    /// The raw capture frame before composition, which the Live picture paints
+    /// its capture layers from. Kept apart from `recording_preview`: the
+    /// composed frame must never be used as a capture layer's pixels.
+    #[serde(skip)]
+    capture_preview: RecordingPreview,
     #[serde(skip)]
     pending_preview_frame: Option<RawFrame>,
+    /// Raw capture frame waiting for the next thumbnail upload, the counterpart
+    /// of `pending_preview_frame`.
+    #[serde(skip)]
+    pending_capture_frame: Option<RawFrame>,
     /// A destructive action that awaits explicit user confirmation before it
     /// runs (see [`PendingConfirmation`] and `draw_confirmation_modal`).
     /// Runtime-only, never persisted.
@@ -2562,7 +2600,9 @@ impl Default for RivuletApp {
             record_started: Instant::now(),
             last_frame_at: None,
             recording_preview: RecordingPreview::default(),
+            capture_preview: RecordingPreview::default(),
             pending_preview_frame: None,
+            pending_capture_frame: None,
             pending_confirmation: None,
             compound_undo: Vec::new(),
             compound_redo: Vec::new(),
@@ -3940,13 +3980,15 @@ impl RivuletApp {
                     &raw,
                 )
                 .into_owned();
-                let frame = compose_output_frame(
+                let composed = compose_output_frame(
                     self.compose_scene,
                     &self.scenes,
                     &self.source_manager,
                     &self.browser_source,
                     frame,
                 );
+                self.pending_capture_frame = composed.capture;
+                let frame = composed.output;
                 if !self.is_paused {
                     self.engine
                         .process_raw_frame(&frame.data, frame.width, frame.height);
@@ -3958,7 +4000,7 @@ impl RivuletApp {
         // Drain camera frames if camera capture is active
         if let Some(rx) = &self.camera_rx {
             while let Ok(frame) = rx.try_recv() {
-                let frame = compose_output_frame(
+                let composed = compose_output_frame(
                     self.compose_scene,
                     &self.scenes,
                     &self.source_manager,
@@ -3969,6 +4011,8 @@ impl RivuletApp {
                         height: frame.height,
                     },
                 );
+                self.pending_capture_frame = composed.capture;
+                let frame = composed.output;
                 if !paused {
                     self.engine
                         .process_raw_frame(&frame.data, frame.width, frame.height);
@@ -3980,7 +4024,7 @@ impl RivuletApp {
         // Drain game capture frames if game capture is active
         if let Some(rx) = &self.game_capture_rx {
             while let Ok(frame) = rx.try_recv() {
-                let frame = compose_output_frame(
+                let composed = compose_output_frame(
                     self.compose_scene,
                     &self.scenes,
                     &self.source_manager,
@@ -3991,6 +4035,8 @@ impl RivuletApp {
                         height: frame.height,
                     },
                 );
+                self.pending_capture_frame = composed.capture;
+                let frame = composed.output;
                 if !paused {
                     self.engine
                         .process_raw_frame(&frame.data, frame.width, frame.height);
@@ -4081,13 +4127,15 @@ impl RivuletApp {
                     &raw,
                 )
                 .into_owned();
-                let frame = compose_output_frame(
+                let composed = compose_output_frame(
                     self.compose_scene,
                     &self.scenes,
                     &self.source_manager,
                     &self.browser_source,
                     frame,
                 );
+                self.pending_capture_frame = composed.capture;
+                let frame = composed.output;
                 if !self.is_paused {
                     self.engine
                         .process_raw_frame(&frame.data, frame.width, frame.height);
@@ -6023,6 +6071,8 @@ impl RivuletApp {
             [frame.width as usize, frame.height as usize],
             &frame.rgba,
         );
+        // Same contract as the capture preview: LINEAR here, bilinear in
+        // `SceneSnapshot`, so a scaled browser layer looks the same on air.
         match &mut self.browser_preview_texture {
             Some(texture) => texture.set(image, egui::TextureOptions::LINEAR),
             None => {
@@ -6251,6 +6301,16 @@ impl RivuletApp {
         self.source_preview_target = None;
     }
 
+    /// Hand one preflight source frame to both thumbnails.
+    ///
+    /// The raw capture is what the Live picture paints its capture layers from,
+    /// and before the first composed frame arrives it is also what the picture
+    /// box shows, so both previews take it.
+    fn show_preflight_frame(&mut self, ctx: &egui::Context, data: &[u8], width: u32, height: u32) {
+        self.capture_preview.update(ctx, data, width, height);
+        self.recording_preview.update(ctx, data, width, height);
+    }
+
     fn drain_source_preview(&mut self, ctx: &egui::Context) {
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         if let Some(rx) = &self.source_preview_rx {
@@ -6259,16 +6319,36 @@ impl RivuletApp {
                 latest = Some(frame);
             }
             if let Some(frame) = latest {
-                self.recording_preview
-                    .update(ctx, &frame.data, frame.width, frame.height);
+                self.show_preflight_frame(ctx, &frame.data, frame.width, frame.height);
             }
+        }
+    }
+
+    /// Pixel size the Live picture box reserves before anything is painted.
+    ///
+    /// While the Live workspace draws the composed program, the picture box is
+    /// the scene canvas: the encoder always writes
+    /// [`rivulet_core::LIVE_CANVAS_WIDTH`] x
+    /// [`rivulet_core::LIVE_CANVAS_HEIGHT`] then. Reserving it from the last
+    /// capture frame instead (a 4:3 monitor during preflight) squashed the 16:9
+    /// program and made the box jump once the first composed frame arrived.
+    /// Without a program the box keeps the last frame's aspect, 16:9 before the
+    /// first one.
+    fn live_picture_size(&self) -> (u32, u32) {
+        if self.program_snapshot().is_some() {
+            (
+                rivulet_core::LIVE_CANVAS_WIDTH,
+                rivulet_core::LIVE_CANVAS_HEIGHT,
+            )
+        } else {
+            preview_aspect_source(self.recording_preview.width, self.recording_preview.height)
         }
     }
 
     /// The same thumbnail at a caller-chosen maximum width: the Record view
     /// keeps its 480 px panel while the Live workspace asks for the space it
-    /// has. One texture and one refresh path, so a larger preview cannot spawn
-    /// a second capture pipeline.
+    /// has. One texture per role and one refresh path, so a larger preview
+    /// cannot spawn a second capture pipeline.
     fn draw_recording_preview_sized(
         &mut self,
         ui: &mut egui::Ui,
@@ -6278,14 +6358,22 @@ impl RivuletApp {
         let colors = theme::StatusColors::for_ui(ui);
         ui.group(|ui| {
             ui.label(egui::RichText::new(self.tr("recording_preview_title")).strong());
-            let (frame_width, frame_height) =
-                preview_aspect_source(self.recording_preview.width, self.recording_preview.height);
+            let (frame_width, frame_height) = match max_height {
+                // Live workspace: the picture box is the composed program's
+                // canvas, never the last capture frame.
+                Some(_) => self.live_picture_size(),
+                // Record view: unchanged width-only sizing.
+                None => preview_aspect_source(
+                    self.recording_preview.width,
+                    self.recording_preview.height,
+                ),
+            };
             let available_width = ui.available_width().clamp(1.0, max_width);
             let size = match max_height {
                 // Live workspace: the picture fits both dimensions instead of
-                // overrunning the viewport height. The box is reserved from the
-                // last frame's aspect (16:9 before the first one), so it neither
-                // jumps when frames start nor collapses when they stop.
+                // overrunning the viewport height. The box is reserved from
+                // `live_picture_size`, so it neither jumps when frames start
+                // nor collapses when they stop.
                 Some(max_height) => fit_preview_size(
                     frame_width,
                     frame_height,
@@ -6478,7 +6566,8 @@ impl RivuletApp {
     ///
     /// Mirrors `live_compositor::compose_scene`: a browser layer takes the
     /// newest [`rivulet_core::BrowserFrame`], the capture kinds the live
-    /// capture, and every other kind has no preview pixels and keeps its
+    /// capture - the raw frame the picture paints, never the composed output -
+    /// and every other kind has no preview pixels and keeps its
     /// layout tile. `None` also covers a crop that consumes the frame, which
     /// the compositor paints as the tile for the same reason.
     fn preview_layer_pixels(
@@ -6493,9 +6582,9 @@ impl RivuletApp {
                 self.browser_preview_size.1,
             ),
             kind if rivulet_core::live_compositor::accepts_live_capture(kind) => (
-                self.recording_preview.texture.as_ref()?,
-                self.recording_preview.width,
-                self.recording_preview.height,
+                self.capture_preview.texture.as_ref()?,
+                self.capture_preview.width,
+                self.capture_preview.height,
             ),
             _ => return None,
         };
@@ -6529,27 +6618,12 @@ impl RivuletApp {
     /// active scene, or no picture layer), so the caller keeps the capture
     /// preview instead of blanking the workspace.
     fn draw_program_scene(&self, ui: &egui::Ui, rect: egui::Rect, chrome: bool) -> bool {
-        if !self.compose_scene || !rect.is_positive() {
+        if !rect.is_positive() {
             return false;
         }
-        let Some(scene) = self.live_scene_id().and_then(|id| self.scenes.get(id)) else {
+        let Some(snapshot) = self.program_snapshot() else {
             return false;
         };
-        let snapshot = rivulet_core::SceneSnapshot::from_scene(
-            scene,
-            &self.source_manager,
-            self.scenes.collection(),
-            self.scenes.profile(),
-        );
-        // Audio layers belong to the scene but carry no picture; the encoder
-        // keeps the raw capture for an audio-only scene as well.
-        if !snapshot
-            .layers
-            .iter()
-            .any(|layer| !matches!(layer.kind, SourceKind::Audio))
-        {
-            return false;
-        }
 
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, egui::Color32::from_rgb(18, 22, 29));
@@ -6620,6 +6694,31 @@ impl RivuletApp {
         true
     }
 
+    /// The scene the Live picture composes, or `None` when there is no program.
+    ///
+    /// Composition off, no active scene, and a scene without a picture layer
+    /// (audio only) all mean the Live workspace shows the capture thumbnail
+    /// instead, so the picture box and the painting path ask the same question.
+    fn program_snapshot(&self) -> Option<rivulet_core::SceneSnapshot> {
+        if !self.compose_scene {
+            return None;
+        }
+        let scene = self.live_scene_id().and_then(|id| self.scenes.get(id))?;
+        let snapshot = rivulet_core::SceneSnapshot::from_scene(
+            scene,
+            &self.source_manager,
+            self.scenes.collection(),
+            self.scenes.profile(),
+        );
+        // Audio layers belong to the scene but carry no picture; the encoder
+        // keeps the raw capture for an audio-only scene as well.
+        snapshot
+            .layers
+            .iter()
+            .any(|layer| !matches!(layer.kind, SourceKind::Audio))
+            .then_some(snapshot)
+    }
+
     fn is_recording_active(&self) -> bool {
         #[cfg(target_os = "linux")]
         if self.is_recording {
@@ -6636,7 +6735,7 @@ impl RivuletApp {
         self.is_aux_recording
     }
 
-    /// Update the shared thumbnail and drain a throttled preflight source.
+    /// Update the thumbnails and drain a throttled preflight source.
     fn update_recording_preview(&mut self, ctx: &egui::Context) {
         // Only schedule the next tick while a live preview is feeding frames;
         // otherwise we stop requesting repaints and fall into egui's reactive
@@ -6645,7 +6744,8 @@ impl RivuletApp {
         // path fills `pending_preview_frame`, so both must keep the periodic
         // repaint alive while active. When neither is feeding, there is nothing
         // to animate and egui sleeps until real input arrives.
-        let has_pending_frame = self.pending_preview_frame.is_some();
+        let has_pending_frame =
+            self.pending_preview_frame.is_some() || self.pending_capture_frame.is_some();
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         let has_source_preview = self.source_preview_rx.is_some();
         #[cfg(not(any(target_os = "linux", target_os = "windows")))]
@@ -6655,6 +6755,10 @@ impl RivuletApp {
         {
             // Keep the live thumbnail moving even when the rest of the UI is idle.
             ctx.request_repaint_after(RECORDING_PREVIEW_INTERVAL);
+        }
+        if let Some(frame) = self.pending_capture_frame.take() {
+            self.capture_preview
+                .update(ctx, &frame.data, frame.width, frame.height);
         }
         if let Some(frame) = self.pending_preview_frame.take() {
             self.recording_preview
@@ -9463,13 +9567,15 @@ impl eframe::App for RivuletApp {
                             frame,
                         )
                         .into_owned();
-                        let frame = compose_output_frame(
+                        let composed = compose_output_frame(
                             self.compose_scene,
                             &self.scenes,
                             &self.source_manager,
                             &self.browser_source,
                             frame,
                         );
+                        self.pending_capture_frame = composed.capture;
+                        let frame = composed.output;
                         if !self.is_paused {
                             self.engine
                                 .process_raw_frame(&frame.data, frame.width, frame.height);
@@ -9547,7 +9653,7 @@ impl eframe::App for RivuletApp {
             // Drain camera frames
             if let Some(rx) = &self.camera_rx {
                 while let Ok(frame) = rx.try_recv() {
-                    let frame = compose_output_frame(
+                    let composed = compose_output_frame(
                         self.compose_scene,
                         &self.scenes,
                         &self.source_manager,
@@ -9558,6 +9664,8 @@ impl eframe::App for RivuletApp {
                             height: frame.height,
                         },
                     );
+                    self.pending_capture_frame = composed.capture;
+                    let frame = composed.output;
                     if !paused {
                         self.engine
                             .process_raw_frame(&frame.data, frame.width, frame.height);
@@ -9569,7 +9677,7 @@ impl eframe::App for RivuletApp {
             // Drain game capture frames
             if let Some(rx) = &self.game_capture_rx {
                 while let Ok(frame) = rx.try_recv() {
-                    let frame = compose_output_frame(
+                    let composed = compose_output_frame(
                         self.compose_scene,
                         &self.scenes,
                         &self.source_manager,
@@ -9580,6 +9688,8 @@ impl eframe::App for RivuletApp {
                             height: frame.height,
                         },
                     );
+                    self.pending_capture_frame = composed.capture;
+                    let frame = composed.output;
                     if !paused {
                         self.engine
                             .process_raw_frame(&frame.data, frame.width, frame.height);
@@ -18639,6 +18749,38 @@ type = {{ kind = "ui_panel", entry_point = "plugin.wasm" }}
         assert_eq!(consumed.width, 0);
     }
 
+    /// The bilinear sample of a 2x2 RGBA frame at the normalised coordinate
+    /// (`u`, `v`), the way a `LINEAR` texture and the compositor both read it.
+    ///
+    /// The frame's pixels are opaque, so straight and premultiplied interpolation
+    /// agree.
+    fn bilinear_sample_2x2(pixels: &[u8], u: f32, v: f32) -> [u8; 4] {
+        let x = (u * 2.0 - 0.5).clamp(0.0, 1.0);
+        let y = (v * 2.0 - 0.5).clamp(0.0, 1.0);
+        let x0 = x.floor();
+        let y0 = y.floor();
+        let (fx, fy) = (x - x0, y - y0);
+        let at = |column: usize, row: usize| -> [u8; 4] {
+            let index = (row.min(1) * 2 + column.min(1)) * 4;
+            pixels[index..index + 4]
+                .try_into()
+                .expect("four bytes per pixel")
+        };
+        let corners = [
+            at(x0 as usize, y0 as usize),
+            at(x0 as usize + 1, y0 as usize),
+            at(x0 as usize, y0 as usize + 1),
+            at(x0 as usize + 1, y0 as usize + 1),
+        ];
+        let mut out = [0u8; 4];
+        for channel in 0..4 {
+            let top = corners[0][channel] as f32 * (1.0 - fx) + corners[1][channel] as f32 * fx;
+            let bottom = corners[2][channel] as f32 * (1.0 - fx) + corners[3][channel] as f32 * fx;
+            out[channel] = (top * (1.0 - fy) + bottom * fy).round().clamp(0.0, 255.0) as u8;
+        }
+        out
+    }
+
     #[test]
     fn a_browser_layer_previews_the_frame_the_encoder_composes() {
         // The Live picture and the compositor read the same browser frame, so
@@ -18720,8 +18862,9 @@ type = {{ kind = "ui_panel", entry_point = "plugin.wasm" }}
             let (_texture, uv) = app
                 .preview_layer_pixels(&layer.kind, layer.crop)
                 .expect("the preview owns the browser frame");
-            // Texel centres, where the GPU's linear filter is exact: the
-            // preview colour there is the frame's texel, no blending.
+            // Sample points across the layer: the middle of each visible source
+            // column and row, so a shifted crop or a swapped UV corner changes
+            // the colour instead of hiding in a seam.
             let fractions: &[(f32, f32)] = if crop.left > 0 || crop.right > 0 {
                 &[(0.5, 0.25), (0.5, 0.75)]
             } else {
@@ -18734,19 +18877,26 @@ type = {{ kind = "ui_panel", entry_point = "plugin.wasm" }}
                 );
                 let u = uv.min.x + uv.width() * fx;
                 let v = uv.min.y + uv.height() * fy;
-                let texel =
-                    ((v * 2.0).floor() as usize).min(1) * 2 + ((u * 2.0).floor() as usize).min(1);
-                let preview = &pixels[texel * 4..texel * 4 + 4];
+                // The sampling contract (docs/ui-design.md, "Picture sampling"):
+                // the preview texture filters LINEAR and the compositor samples
+                // the same frame bilinearly, so the expected pixel is the
+                // bilinear sample at (u, v) - not the nearest texel.
+                let expected = bilinear_sample_2x2(&pixels, u, v);
                 let offset = ((point.y as u32 * rivulet_core::LIVE_CANVAS_WIDTH + point.x as u32)
                     as usize)
                     * 4;
-                assert_eq!(
-                    &encoded[offset..offset + 4],
-                    preview,
-                    "crop {crop:?}: the encoded frame differs from the preview at {point:?}"
-                );
+                for channel in 0..4 {
+                    let delta = encoded[offset + channel].abs_diff(expected[channel]);
+                    assert!(
+                        delta <= 1,
+                        "crop {crop:?}: the encoded frame differs from the preview by {delta} \
+                         levels at {point:?} ({} != {})",
+                        encoded[offset + channel],
+                        expected[channel]
+                    );
+                }
                 assert_ne!(
-                    [preview[0], preview[1], preview[2]],
+                    [expected[0], expected[1], expected[2]],
                     [tile_red, tile_green, tile_blue],
                     "crop {crop:?}: the preview must paint the frame, not the tile"
                 );
@@ -18779,9 +18929,12 @@ type = {{ kind = "ui_panel", entry_point = "plugin.wasm" }}
             &app.browser_source,
             frame,
         );
-        assert_eq!(composed.width, rivulet_core::LIVE_CANVAS_WIDTH);
-        assert_eq!(composed.height, rivulet_core::LIVE_CANVAS_HEIGHT);
-        assert_eq!(&composed.data[..4], &[200, 10, 10, 255]);
+        assert_eq!(composed.output.width, rivulet_core::LIVE_CANVAS_WIDTH);
+        assert_eq!(composed.output.height, rivulet_core::LIVE_CANVAS_HEIGHT);
+        assert_eq!(&composed.output.data[..4], &[200, 10, 10, 255]);
+        // The raw capture comes back too: the Live picture paints its capture
+        // layers from it instead of from the composed output.
+        assert!(composed.capture.is_some());
     }
 
     #[test]
@@ -18812,8 +18965,12 @@ type = {{ kind = "ui_panel", entry_point = "plugin.wasm" }}
             &app.browser_source,
             raw(),
         );
-        assert_eq!((frame.width, frame.height), (2, 2));
-        assert_eq!(&frame.data[..4], &[1, 2, 3, 4]);
+        assert_eq!((frame.output.width, frame.output.height), (2, 2));
+        assert_eq!(&frame.output.data[..4], &[1, 2, 3, 4]);
+        assert!(
+            frame.capture.is_none(),
+            "a frame that was not composed has no capture to preview"
+        );
 
         // Enabled, but the active scene has no visible layer: the capture is
         // still recorded unchanged.
@@ -18829,8 +18986,12 @@ type = {{ kind = "ui_panel", entry_point = "plugin.wasm" }}
             &app.browser_source,
             raw(),
         );
-        assert_eq!((frame.width, frame.height), (2, 2));
-        assert_eq!(&frame.data[..4], &[1, 2, 3, 4]);
+        assert_eq!((frame.output.width, frame.output.height), (2, 2));
+        assert_eq!(&frame.output.data[..4], &[1, 2, 3, 4]);
+        assert!(
+            frame.capture.is_none(),
+            "a frame that was not composed has no capture to preview"
+        );
     }
 
     #[test]
