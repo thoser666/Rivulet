@@ -1,5 +1,17 @@
 ## [Unreleased]
 
+- fix(chat): **Kick chat connects over `wss://` as well as `ws://`.** The Kick
+  worker refused a TLS Pusher endpoint with "Kick wss:// is not supported
+  yet", so an installation behind a TLS requirement could not join Kick chat at
+  all. The socket is now wrapped in a rustls client stream (trusting the OS
+  certificate store) when the endpoint starts with `wss://`; the TLS and
+  WebSocket handshakes run under their own 10 s budget before the loop's 500 ms
+  read timeout applies, and a certificate failure is reported as a TLS error
+  instead of a handshake that never finishes.
+  `wss_endpoint_completes_a_tls_handshake_and_reads_chat` drives the client
+  against a local TLS listener with a self-signed `localhost` certificate and
+  reads a Pusher chat event through the encrypted stream.
+
 - fix(core): **the encoder pins BT.709, so a recording keeps the preview's
   colours.** The encoder input caps named only the pixel format (I420/NV12), so
   `videoconvert` chose a matrix from the geometry — BT.601 for SD — and the

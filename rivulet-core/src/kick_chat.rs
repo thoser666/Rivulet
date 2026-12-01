@@ -14,6 +14,11 @@
 //! 4. **Privacy-safe** — only the configured slug and (optionally) a session
 //!    token for sending are transmitted; tokens are never logged.
 //!
+//! The Pusher endpoint may be `ws://` or `wss://`. A `wss://` endpoint is
+//! wrapped in a rustls client stream that trusts the operating system's
+//! certificate store, so an installation behind a TLS requirement reaches the
+//! same chat as one that allows the plain endpoint.
+//!
 //! Sending is gated on a session token: the worker POSTs to the Kick message
 //! endpoint with the token as a Bearer credential (anonymous clients cannot
 //! send on Kick).
@@ -32,8 +37,9 @@ use crate::twitch_chat::{ChatConnState, ChatMessage};
 /// and Kick API; tests override them with local listeners.
 #[derive(Clone, PartialEq, Eq)]
 pub struct KickChatConfig {
-    /// Pusher WebSocket URL. Defaults to the public `ws-us2` endpoint Kick
-    /// uses with the client app key.
+    /// Pusher WebSocket URL (`ws://` or `wss://`). Defaults to the public
+    /// `ws-us2` endpoint Kick uses with the client app key. A `wss://` URL is
+    /// wrapped in TLS with the OS certificate store.
     pub ws_endpoint: String,
     /// Kick API base (`https://kick.com`). Used for chatroom resolution and
     /// message sending; tests point it at a local listener.
@@ -427,9 +433,9 @@ fn worker_loop(
     }
 }
 
-/// Split a `ws://host:port/path` URL into host and port (80/443 defaults).
-/// Plain TCP only — `wss://` is rejected by the caller until a TLS client
-/// is wired in; Kick's public Pusher endpoint is `ws://`.
+/// Split a `ws://host:port/path` or `wss://host:port/path` URL into host and
+/// port (80/443 defaults). The scheme also decides whether the caller wraps
+/// the socket in TLS.
 fn ws_host_port(url: &str) -> anyhow::Result<(String, u16)> {
     let rest = url
         .strip_prefix("ws://")
@@ -450,6 +456,112 @@ fn ws_host_port(url: &str) -> anyhow::Result<(String, u16)> {
     }
 }
 
+/// Read timeout of the message loop.
+///
+/// Short so outbound messages are handled promptly between reads;
+/// `WouldBlock`/`TimedOut` means "no input yet" and the loop drains the
+/// outbound queue.
+const READ_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Budget for the TCP, TLS and WebSocket handshakes.
+///
+/// [`READ_TIMEOUT`] is far too short for a TLS handshake over a real network,
+/// so the stream keeps this budget until it is connected.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Connect the Pusher WebSocket, wrapping the socket in TLS for `wss://`.
+///
+/// `connector` is `None` in production, which trusts the operating system's
+/// certificate store; the TLS test passes a rustls connector that trusts the
+/// local test certificate instead.
+fn connect_websocket(
+    cfg: &KickChatConfig,
+    connector: Option<tungstenite::Connector>,
+) -> anyhow::Result<tungstenite::WebSocket<MaybeTlsStream<TcpStream>>> {
+    let (host, port) = ws_host_port(&cfg.ws_endpoint)?;
+    // Connect manually so the handshake timeout applies before the request
+    // (`tungstenite::connect` does not expose the underlying stream).
+    let tcp = TcpStream::connect((host.as_str(), port))?;
+    tcp.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
+    let stream = if cfg.ws_endpoint.starts_with("wss://") {
+        MaybeTlsStream::Rustls(tls_stream(&host, tcp, connector)?)
+    } else {
+        MaybeTlsStream::Plain(tcp)
+    };
+    let (ws, _) = tungstenite::client::client_with_config(cfg.ws_endpoint.as_str(), stream, None)
+        .map_err(|e| anyhow::anyhow!("Kick WebSocket handshake failed: {e}"))?;
+    set_read_timeout(ws.get_ref(), READ_TIMEOUT)?;
+    Ok(ws)
+}
+
+/// Wrap `tcp` in a rustls client stream for `host`.
+///
+/// The handshake is driven to completion here so a certificate or protocol
+/// failure is reported as a TLS error instead of as a WebSocket handshake that
+/// never finishes.
+fn tls_stream(
+    host: &str,
+    tcp: TcpStream,
+    connector: Option<tungstenite::Connector>,
+) -> anyhow::Result<rustls::StreamOwned<rustls::ClientConnection, TcpStream>> {
+    let config = match connector {
+        Some(tungstenite::Connector::Rustls(config)) => config,
+        Some(_) => anyhow::bail!("the Kick WebSocket needs a rustls TLS connector"),
+        None => Arc::new(native_roots_config()?),
+    };
+    let server_name = rustls::pki_types::ServerName::try_from(host.to_owned())
+        .map_err(|_| anyhow::anyhow!("invalid Kick WebSocket host: {host}"))?;
+    let mut stream = rustls::StreamOwned::new(
+        rustls::ClientConnection::new(config, server_name)
+            .map_err(|e| anyhow::anyhow!("Kick TLS setup failed: {e}"))?,
+        tcp,
+    );
+    {
+        let rustls::StreamOwned { conn, sock } = &mut stream;
+        conn.complete_io(sock)?;
+    }
+    Ok(stream)
+}
+
+/// Client TLS config that trusts the operating system's certificate store,
+/// the same roots the EventSub WebSocket transport uses.
+fn native_roots_config() -> anyhow::Result<rustls::ClientConfig> {
+    install_crypto_provider();
+    let loaded = rustls_native_certs::load_native_certs();
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in loaded.certs {
+        roots.add(cert)?;
+    }
+    if roots.is_empty() {
+        anyhow::bail!("no trusted root certificates for the Kick WebSocket");
+    }
+    Ok(rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth())
+}
+
+/// Install rustls' `ring` provider once per process.
+///
+/// `ring` is the provider the workspace enables (ureq selects it); installing
+/// it explicitly keeps the build independent of which crate configured rustls
+/// first.
+fn install_crypto_provider() {
+    static PROVIDER: std::sync::Once = std::sync::Once::new();
+    PROVIDER.call_once(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
+
+/// Put `timeout` on the TCP stream under an optional TLS layer.
+fn set_read_timeout(stream: &MaybeTlsStream<TcpStream>, timeout: Duration) -> anyhow::Result<()> {
+    match stream {
+        MaybeTlsStream::Plain(tcp) => tcp.set_read_timeout(Some(timeout))?,
+        MaybeTlsStream::Rustls(tls) => tls.sock.set_read_timeout(Some(timeout))?,
+        _ => {}
+    }
+    Ok(())
+}
+
 fn run_session(
     cfg: &KickChatConfig,
     msg_tx: &Sender<ChatMessage>,
@@ -458,20 +570,7 @@ fn run_session(
 ) -> anyhow::Result<()> {
     let chatroom_id = kick_chatroom_id(&cfg.api_base, &cfg.channel)?;
 
-    // Connect manually so the read timeout applies before the handshake
-    // (tungstenite::connect does not expose the underlying stream).
-    if cfg.ws_endpoint.starts_with("wss://") {
-        anyhow::bail!("Kick wss:// is not supported yet");
-    }
-    let (host, port) = ws_host_port(&cfg.ws_endpoint)?;
-    let tcp = TcpStream::connect((host.as_str(), port))?;
-    // Short read timeout so outbound messages are handled promptly between
-    // reads; WouldBlock/TimedOut means "no input yet" and the loop drains
-    // the outbound queue.
-    tcp.set_read_timeout(Some(Duration::from_millis(500)))?;
-    let stream = MaybeTlsStream::Plain(tcp);
-    let (mut ws, _) = tungstenite::client(cfg.ws_endpoint.as_str(), stream)
-        .map_err(|e| anyhow::anyhow!("Kick WebSocket handshake failed: {e}"))?;
+    let mut ws = connect_websocket(cfg, None)?;
 
     // Pusher handshake: subscribe to the chatroom channel.
     let subscribe = serde_json::json!({
@@ -882,5 +981,125 @@ mod tests {
 
         ws_thread.join().expect("ws server joined");
         chat.disconnect();
+    }
+
+    /// A self-signed test CA plus the `localhost` leaf it signs (SAN
+    /// `DNS:localhost`), valid until 2126 and used only by the TLS test below.
+    /// A CA is needed because rustls refuses a CA certificate as an end entity.
+    /// Regenerate with:
+    ///
+    /// ```text
+    /// openssl ecparam -name prime256v1 -genkey -noout -out ca.key
+    /// openssl req -new -x509 -key ca.key -out ca.pem -days 36500 \
+    ///   -subj "/CN=Rivulet Test CA" \
+    ///   -addext "basicConstraints=critical,CA:TRUE" \
+    ///   -addext "keyUsage=critical,keyCertSign,cRLSign"
+    /// openssl ecparam -name prime256v1 -genkey -noout -out srv.key
+    /// openssl req -new -key srv.key -out srv.csr -subj "/CN=localhost"
+    /// printf 'subjectAltName=DNS:localhost\nbasicConstraints=critical,CA:FALSE\n' \
+    ///   > srv.ext
+    /// openssl x509 -req -in srv.csr -CA ca.pem -CAkey ca.key \
+    ///   -CAcreateserial -out srv.pem -days 36500 -extfile srv.ext
+    /// openssl x509 -in ca.pem -outform DER | base64 -w0
+    /// openssl x509 -in srv.pem -outform DER | base64 -w0
+    /// openssl pkcs8 -topk8 -nocrypt -in srv.key -outform DER | base64 -w0
+    /// ```
+    const TEST_CA_DER_B64: &str = "MIIBnDCCAUGgAwIBAgIUQOCS2e6vlJB4pzoPfYj7GTrD9SAwCgYIKoZIzj0EAwIwGjEYMBYGA1UEAwwPUml2dWxldCBUZXN0IENBMCAXDTI2MTIwMTA5MzcxM1oYDzIxMjYxMTA3MDkzNzEzWjAaMRgwFgYDVQQDDA9SaXZ1bGV0IFRlc3QgQ0EwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAARZ5Ob6rUyIU3udNFEKgzZDOPppr90x7Ni+S9jJtRrhpuYEQBHz8n8hOwaD0CiqPmeeXhyO7y7cgEBNyVIfWCFKo2MwYTAdBgNVHQ4EFgQUDXPT+gj+avSBnaDgbmZ4SPBAirUwHwYDVR0jBBgwFoAUDXPT+gj+avSBnaDgbmZ4SPBAirUwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwCgYIKoZIzj0EAwIDSQAwRgIhAPwt/3fZUpEPceNf2zj5GLE2Km4l5MoP93XsZYHMNe/5AiEAs6rK27j90ZwyixwYK+Eh4bA/bi7wEEiMKedkRSHxIfY=";
+
+    /// The `localhost` leaf certificate signed by [`TEST_CA_DER_B64`].
+    const TEST_CERT_DER_B64: &str = "MIIBvjCCAWWgAwIBAgIUNox6r56PtR9F4M9+gxFnijabSIUwCgYIKoZIzj0EAwIwGjEYMBYGA1UEAwwPUml2dWxldCBUZXN0IENBMCAXDTI2MTIwMTA5MzcxOFoYDzIxMjYxMTA3MDkzNzE4WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAS3zvFB541VSPx0D/IrAQcuRJ500Gk0AYen9Cq+NiGv/DaspX5KIY0atjJNxPo9jjxeV3JNxO8gw7w2XwNXiinro4GMMIGJMBQGA1UdEQQNMAuCCWxvY2FsaG9zdDAMBgNVHRMBAf8EAjAAMA4GA1UdDwEB/wQEAwIHgDATBgNVHSUEDDAKBggrBgEFBQcDATAdBgNVHQ4EFgQUcsOQzbW37ns4s/Rf/vE8lOREvMAwHwYDVR0jBBgwFoAUDXPT+gj+avSBnaDgbmZ4SPBAirUwCgYIKoZIzj0EAwIDRwAwRAIgWIf+0YC4DYjFqvcFLcsg8FbMNpMxdMe0PiDA+QuLV08CIHv4CeyI/DM8dTMZQC5L0fUWn1HZUvz30FzczokRW2ly";
+
+    /// The PKCS#8 private key of [`TEST_CERT_DER_B64`].
+    const TEST_KEY_DER_B64: &str = "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQglQh4ugYyHfU44gbnYdQLRqFM3bUU5iOFTQCv/8RXRtmhRANCAAS3zvFB541VSPx0D/IrAQcuRJ500Gk0AYen9Cq+NiGv/DaspX5KIY0atjJNxPo9jjxeV3JNxO8gw7w2XwNXiinr";
+
+    /// `(ca, leaf, leaf key)` as DER, decoded from the constants above.
+    fn test_certificate() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        use base64::Engine;
+        let decode = |value: &str| {
+            base64::engine::general_purpose::STANDARD
+                .decode(value)
+                .expect("embedded DER is valid base64")
+        };
+        (
+            decode(TEST_CA_DER_B64),
+            decode(TEST_CERT_DER_B64),
+            decode(TEST_KEY_DER_B64),
+        )
+    }
+
+    /// A connector that trusts the local test CA, the way production trusts the
+    /// operating system's store.
+    fn test_client_connector() -> tungstenite::Connector {
+        install_crypto_provider();
+        let (ca, _, _) = test_certificate();
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(rustls::pki_types::CertificateDer::from(ca))
+            .expect("the test CA is a root");
+        let config = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        tungstenite::Connector::Rustls(Arc::new(config))
+    }
+
+    /// The TLS path behind the old `wss://` refusal: a TLS-capable Pusher
+    /// endpoint completes both handshakes against a local TLS listener and a
+    /// chat event arrives through the encrypted stream.
+    #[test]
+    fn wss_endpoint_completes_a_tls_handshake_and_reads_chat() {
+        install_crypto_provider();
+        let (ca, cert, key) = test_certificate();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind tls");
+        let port = listener.local_addr().expect("tls addr").port();
+        let server = std::thread::spawn(move || {
+            let (tcp, _) = listener.accept().expect("accept tls");
+            let config = rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![
+                        rustls::pki_types::CertificateDer::from(cert),
+                        rustls::pki_types::CertificateDer::from(ca),
+                    ],
+                    rustls::pki_types::PrivateKeyDer::Pkcs8(
+                        rustls::pki_types::PrivatePkcs8KeyDer::from(key),
+                    ),
+                )
+                .expect("server TLS config");
+            let tls = rustls::StreamOwned::new(
+                rustls::ServerConnection::new(Arc::new(config)).expect("server connection"),
+                tcp,
+            );
+            let mut ws = tungstenite::accept(tls).expect("ws handshake over TLS");
+            let payload = r#"{"event":"App\\Events\\ChatMessageEvent","data":{"id":"77","content":"secure hello","sender":{"username":"viewer"},"type":"message"}}"#;
+            ws.send(tungstenite::Message::Text(payload.into()))
+                .expect("send over TLS");
+            ws.flush().expect("flush");
+            // Keep the socket open until the client has read the frame.
+            std::thread::sleep(Duration::from_millis(200));
+        });
+
+        let cfg = KickChatConfig {
+            ws_endpoint: format!("wss://localhost:{port}/app/eb1d5f283081a6698b56?protocol=7"),
+            api_base: String::new(),
+            channel: "testchannel".to_owned(),
+            token: String::new(),
+        };
+        let mut ws = connect_websocket(&cfg, Some(test_client_connector())).expect("TLS connect");
+
+        // The loop's short read timeout can expire before the frame lands;
+        // retry the way the production loop does.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let payload = loop {
+            match ws.read() {
+                Ok(frame) => break frame.to_text().expect("text frame").to_owned(),
+                Err(_) if std::time::Instant::now() < deadline => continue,
+                Err(e) => panic!("no chat frame over TLS: {e}"),
+            }
+        };
+        let message = parse_kick_event(&payload).expect("parsed chat event");
+        assert_eq!(message.user, "viewer");
+        assert_eq!(message.text, "secure hello");
+
+        server.join().expect("tls server joined");
     }
 }
