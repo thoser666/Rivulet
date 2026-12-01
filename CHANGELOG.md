@@ -1,5 +1,19 @@
 ## [Unreleased]
 
+- fix(core): **a scaled layer is filtered bilinearly in the recording and the
+  stream, like the Live picture.** `SceneSnapshot::render_rgba` sampled scaled
+  layers at the nearest texel while the Live picture's textures use `LINEAR`,
+  so every scaled layer was jaggier on air than in the preview — a whole-texel
+  jump at every seam. The compositor now interpolates bilinearly with the
+  mapping the texture filter uses (canvas pixel centre to texel space, indices
+  clamped to the frame), still copies pixels that map onto a single texel
+  unchanged (a 1:1 full-canvas capture stays byte-identical), and blends the
+  interpolated colour premultiplied. The contract is documented in
+  `docs/ui-design.md` ("Picture sampling"); the tolerance test
+  `a_scaled_layer_looks_the_same_in_the_preview_and_the_encoded_frame` doubles a
+  capture layer's footprint and allows two levels of difference, and
+  `a_scaled_layer_samples_bilinearly_between_texels` pins the blended seam.
+
 - ci(deps): **`softprops/action-gh-release` moves to v3.0.5.** Upstream
   published v3.0.5 after the v3.0.4 pin, and the blocking
   `Stale Action Pins (gate)` check fails an open PR on any same-major release

@@ -229,6 +229,38 @@ The top bar and navigation use the shared translucent `theme::glass_frame()`.
   visuals, focus indicators, or contrast behavior. These helpers are covered by
   unit tests in `theme.rs`.
 
+## Picture sampling (preview and output)
+
+The Live picture and the encoded frame must show a scaled layer the same way.
+The contract is **bilinear on both sides**:
+
+- The picture uploads capture and browser frames with
+  `egui::TextureOptions::LINEAR` (`RecordingPreview::update`,
+  `upload_browser_preview`), so scaling happens in the GPU filter.
+- `SceneSnapshot::render_rgba` — the compositor behind recording, streaming,
+  export and `rivulet render` — interpolates bilinearly with the same mapping: a
+  canvas pixel centre maps onto the source as
+  `(x + 0.5 - layer.x) * source_width / layer.width - 0.5` texels, indices are
+  clamped to the frame (clamp-to-edge), and a coordinate exactly on a texel
+  centre takes that texel unchanged. A 1:1, pixel-aligned layer is therefore
+  byte-identical on both sides.
+- The rasterizer keeps a copy fast path only for pixels that map onto a single
+  texel (an exact 1:1 layer, or a frame edge); it never falls back to nearest
+  sampling as an optimisation. Nearest would jump a whole texel at every seam,
+  which is exactly the preview-versus-file difference this contract removes.
+- Colours are interpolated premultiplied, like a GPU filter over egui's
+  premultiplied textures. Both sides agree exactly for the opaque captures the
+  live pipeline produces; a semi-transparent source may differ by a rounding
+  level.
+- `a_scaled_layer_looks_the_same_in_the_preview_and_the_encoded_frame`
+  (`rivulet-gui/src/app/program_picture.rs`) doubles a capture layer's footprint
+  and fails on any channel more than two levels apart — a nearest-filtered
+  encoder fails it at every seam.
+
+Rotated layers go through the same bilinear sampling, but the picture still
+clips a rotated layer to its unrotated rect while the compositor paints its
+rotated bounding box, so rotation parity is outside this contract.
+
 ## Naming conventions
 
 - Rendering methods: `fn draw_<thing>(&mut self, ui: &mut egui::Ui)` (or
