@@ -43,10 +43,19 @@ pub struct CrashBlock {
     pub context: String,
     /// The `error:` field, already redacted.
     pub error: String,
+    /// The `backtrace:` frames of the marker, already redacted; empty for a
+    /// block written before records carried one.
+    pub backtrace: Vec<String>,
     /// The log lines that appeared before the block, oldest first, capped at
     /// [`CONTEXT_LINES`].
     pub context_lines: Vec<String>,
 }
+
+/// Longest backtrace a report prints per block.
+///
+/// The record bounds its own frames; this cap is for a hand-edited or
+/// third-party log that pastes an arbitrary stack into a block.
+pub const MAX_PRINTED_FRAMES: usize = 48;
 
 /// What a report is built from. Explicit, so a caller cannot accidentally
 /// attach the wrong log or forget the version.
@@ -113,6 +122,14 @@ pub fn build_report(input: &CrashReportInput<'_>) -> CrashReport {
                 body.push_str("- error: *(not recorded in the log)*\n");
             } else {
                 body.push_str(&format!("- error: `{}`\n", block.error));
+            }
+            if !block.backtrace.is_empty() {
+                body.push_str(&format!(
+                    "\nBacktrace ({} frames):\n\n```\n",
+                    block.backtrace.len()
+                ));
+                body.push_str(&block.backtrace.join("\n"));
+                body.push_str("\n```\n");
             }
             if !block.context_lines.is_empty() {
                 body.push_str(&format!(
@@ -326,6 +343,8 @@ fn parse_blocks(log: &str) -> Vec<CrashBlock> {
         let start = index;
         let mut context = String::new();
         let mut error = String::new();
+        let mut backtrace: Vec<String> = Vec::new();
+        let mut in_backtrace = false;
         let mut end = index;
         while end < lines.len() {
             let line = lines[end].trim();
@@ -334,11 +353,20 @@ fn parse_blocks(log: &str) -> Vec<CrashBlock> {
             }
             if let Some(value) = line.strip_prefix("context:") {
                 context = value.trim().to_owned();
+                in_backtrace = false;
             } else if let Some(value) = line.strip_prefix("error:") {
                 error = value.trim().to_owned();
+                in_backtrace = false;
+            } else if line.starts_with("backtrace:") {
+                in_backtrace = true;
+            } else if in_backtrace && lines[end].starts_with("  ") {
+                backtrace.push(line.to_owned());
+            } else if !line.is_empty() {
+                in_backtrace = false;
             }
             end += 1;
         }
+        backtrace.truncate(MAX_PRINTED_FRAMES);
         let from = start.saturating_sub(CONTEXT_LINES);
         let context_lines = lines[from..start]
             .iter()
@@ -348,6 +376,7 @@ fn parse_blocks(log: &str) -> Vec<CrashBlock> {
         blocks.push(CrashBlock {
             context,
             error,
+            backtrace,
             context_lines,
         });
         index = end + 1;
@@ -436,6 +465,33 @@ error: buffer negotiation failed at /home/thouser/Videos/clip.mp4
             "the lines before the crash must be kept: {}",
             report.body
         );
+    }
+
+    #[test]
+    fn a_crash_block_backtrace_is_printed() {
+        let log = "\
+===== RIVULET CRASH =====\ncontext: panic\nerror: buffer negotiation failed at capture.rs:412\nbacktrace:\n   0: rivulet_core::capture::run\n             at ./src/capture.rs:412\n   1: rivulet_gui::main\n===== END RIVULET CRASH =====\n";
+        let report = build_report(&input(log, "/home/thouser"));
+        assert!(report.has_crash);
+        assert!(
+            report.body.contains("Backtrace (3 frames)"),
+            "the report must announce the backtrace: {}",
+            report.body
+        );
+        assert!(report.body.contains("rivulet_core::capture::run"));
+        assert!(
+            report.body.contains("at ./src/capture.rs:412"),
+            "a frame's location line belongs to the same frame: {}",
+            report.body
+        );
+    }
+
+    #[test]
+    fn a_block_without_a_backtrace_prints_none() {
+        // Old records and non-panic markers have no section; the report must
+        // not invent an empty one.
+        let report = build_report(&input(SAMPLE, "/home/thouser"));
+        assert!(!report.body.contains("Backtrace"));
     }
 
     #[test]

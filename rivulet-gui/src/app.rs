@@ -10994,6 +10994,10 @@ mod tests {
             timestamp_unix: 1_700_000_000,
             location: "rivulet_core::capture::run:412".to_owned(),
             message: "device disappeared".to_owned(),
+            backtrace: vec![
+                "   0: rivulet_core::capture::run".to_owned(),
+                "   1: rivulet_gui::main".to_owned(),
+            ],
         };
         rivulet_core::crash_record::write_record(dir, &record).expect("seed record");
         RivuletApp {
@@ -11023,6 +11027,10 @@ mod tests {
         assert!(
             report.contains("Nothing was transmitted"),
             "the report still has to state that Rivulet sent nothing"
+        );
+        assert!(
+            report.contains("Backtrace (2 frames)") && report.contains("rivulet_gui::main"),
+            "the record's backtrace must reach the report the user is shown: {report}"
         );
         let url = app.crash_report_url.clone().expect("a URL");
         assert!(

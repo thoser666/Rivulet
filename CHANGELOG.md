@@ -12,6 +12,18 @@
   no emotes or badges, uppercase-only bitmap font, non-ASCII characters as `?`
   — sit next to the controls and in `docs/twitch-chat.md`.
 
+- feat(core): **crash records carry a backtrace, and reports print it.** A
+  record held only the panic message and its `file:line`, so a report said
+  where a panic happened but not how the code got there — and with
+  `panic = "abort"` there is no later process to reconstruct it. The hook now
+  captures `std::backtrace::Backtrace::force_capture()` (independent of
+  `RUST_BACKTRACE`), redacts home paths and stream URLs before the record
+  reaches the disk, bounds the trace to 40 frames / 8 kB (a cut trace says
+  `... N more frame(s) omitted`) and writes it as an indented `backtrace:`
+  section. The report prints each block's trace in its own fenced block, and a
+  record written before the section existed still parses and simply shows
+  none.
+
 - feat(chat): **chat can be put on the scene as a layer.** The dock was the
   only place chat existed, so a streamer could not show it on the program. A
   new `SourceKind::Chat` layer renders the dock's bounded newest messages into
@@ -32,29 +44,6 @@
   stretched program. The tests push the rendered picture and the composed frame
   through one model of that scaling, so a preview drift cannot hide behind the
   scaler.
-
-- feat(chat): **the chat overlay is adjustable from the dock.** Font size, line
-  count and panel opacity were baked into `ChatOverlayStyle::default()`, so
-  tuning the panel to a stream meant editing code. The chat dock now has a
-  folded **Chat overlay (scene layer)** section with three sliders (font size
-  1–6, lines 1–20, panel opacity 0–100 %); the values live in the persisted
-  `ChatOverlaySettings`, are clamped before they reach the renderer and are
-  part of the frame cache key, so moving a slider rebuilds the panel on the
-  next frame. A translucent panel is blended over the scene by the compositor,
-  so the Live picture and the recording agree on it. The documented limits —
-  no emotes or badges, uppercase-only bitmap font, non-ASCII characters as `?`
-  — sit next to the controls and in `docs/twitch-chat.md`.
-
-- feat(chat): **chat can be put on the scene as a layer.** The dock was the
-  only place chat existed, so a streamer could not show it on the program. A
-  new `SourceKind::Chat` layer renders the dock's bounded newest messages into
-  an RGBA frame (`rivulet-core::chat_overlay`) and the compositor attaches it
-  like a capture or browser frame, so the Live picture and the encoded file
-  show the same pixels. The frame uses a built-in 5x7 bitmap font (uppercase,
-  no emotes yet), wraps long lines, keeps the newest eight by default, renders
-  an empty panel for an empty dock and falls back to its coral layout tile
-  before the first frame exists. `rivulet-core/tests/chat_scene_layer.rs`
-  composes a chat layer and finds its text in the composed canvas.
 
 - fix(chat): **Kick chat connects over `wss://` as well as `ws://`.** The Kick
   worker refused a TLS Pusher endpoint with "Kick wss:// is not supported

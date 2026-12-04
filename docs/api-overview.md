@@ -75,8 +75,8 @@ re-export that disappeared.
 | `cloud` | Cloud-recording configuration contract (S3-compatible destinations). | 9 | yes |
 | `color_source` | (no module documentation) | 1 | yes |
 | `container` | Recording container formats and crash-safe remuxing (M4). | 6 | yes |
-| `crash_record` | Crash records: the trace a killed run leaves behind, plus the seam a | 10 | yes |
-| `crash_report` | Crash-report assembly: turn local crash logs into a paste-ready bug | 8 | no |
+| `crash_record` | Crash records: the trace a killed run leaves behind, plus the seam a | 12 | yes |
+| `crash_report` | Crash-report assembly: turn local crash logs into a paste-ready bug | 9 | no |
 | `crash_upload` | Deferred crash-report upload: the envelope, the queue and its policy. | 22 | yes |
 | `discord` | Optional non-blocking Discord Rich Presence adapter. | 11 | yes |
 | `ducking` | Sidechain audio ducking filter (M4, issue #79). | 3 | no |

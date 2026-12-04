@@ -39,10 +39,19 @@ A crash or fatal startup failure should be recorded using the delimiters:
 
 ```text
 ===== RIVULET CRASH =====
-context: <startup|recording|capture|update|logging>
+context: <startup|recording|capture|update|logging|panic>
 error: <sanitized error text>
+backtrace:
+  <frame>
+  <frame>
 ===== END RIVULET CRASH =====
 ```
+
+The `backtrace:` section is optional and only a panic hook writes it. Each
+frame is one indented line; a frame's `at file:line` continuation line belongs
+to the frame above it and is kept as its own line, so the block stays plain
+text. A block without the section (an older record, or a marker written by a
+non-panic failure path) is parsed exactly as before.
 
 Windows packaged builds can also contain early-startup markers:
 
@@ -198,9 +207,13 @@ therefore impossible**, so the chain is deliberately split:
 
 1. **The crash writes a record.** A panic hook installed as the first thing
    `main()` does writes `crashes/crash-<timestamp>.txt` — panic site, message,
-   timestamp — synchronously, and keeps only the newest five so a crash loop
-   cannot fill the disk. The records live outside `logs/` so the retention
-   pass can never delete an unreported crash.
+   timestamp and a backtrace — synchronously, and keeps only the newest five so
+   a crash loop cannot fill the disk. The backtrace comes from
+   `std::backtrace::Backtrace::force_capture()`, so it does not depend on
+   `RUST_BACKTRACE`; it is redacted (home paths, stream URLs) *before* it
+   reaches the disk and bounded to 40 frames / 8 kB, and a truncated trace
+   ends with `... N more frame(s) omitted`. The records live outside `logs/` so
+   the retention pass can never delete an unreported crash.
 2. **The next launch offers it.** Rivulet reads that directory at startup. If
    a record is there, *Upload previous crash report* is enabled; otherwise it
    is greyed out and says that the last session was clean.
@@ -223,10 +236,13 @@ than opened, so you keep the window you are reading. A sink that fails falls
 back to the manual path with a status that says the upload failed, instead of
 leaving you with nothing.
 
-Records carry only what the panic itself stated. A payload that is neither a
-string nor a `Debug` primitive becomes the fixed marker
-`non-string panic payload`, because formatting an arbitrary type would dump
-its fields — application state — into a file that is meant to be shareable.
+Records carry only what the panic itself stated, plus the stack it unwound
+through. A payload that is neither a string nor a `Debug` primitive becomes the
+fixed marker `non-string panic payload`, because formatting an arbitrary type
+would dump its fields — application state — into a file that is meant to be
+shareable. The backtrace is the same kind of text: it is redacted at capture
+time, and a frame that only names a module and a `file:line` is exactly what a
+reader needs to reproduce the crash.
 
 ## Deferred crash-report upload
 

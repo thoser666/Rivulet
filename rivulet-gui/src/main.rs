@@ -43,7 +43,10 @@ fn main() -> Result<(), eframe::Error> {
     // that is too late is a panic hook that misses the panic that mattered.
     // The record has to reach the disk synchronously, because `panic =
     // "abort"` ends the process the moment the hook returns.
-    rivulet_core::crash_record::install_panic_hook(logging::crash_record_directory());
+    rivulet_core::crash_record::install_panic_hook(
+        logging::crash_record_directory(),
+        dirs::home_dir(),
+    );
 
     let log_config = logging::LogConfig::new(
         logging::LogConfig::default_directory(),
