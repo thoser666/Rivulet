@@ -268,6 +268,14 @@ The contract is **bilinear on both sides**:
   (`rivulet-gui/src/app/program_picture.rs`) pin it by pushing the picture and
   the composed frame through the same scaling.
 
+- `encoder_parity` (`rivulet-core/tests/encoder_parity.rs`) closes the loop
+  through the real encoder: a composed scene with a flat tile, a hard edge, a
+  saturated patch chart and a glyph frame is encoded to H.264/MP4, decoded and
+  compared against the preview frame per region, each with its own PSNR floor
+  and mean CIE76 ΔE ceiling. The flat tile catches a range error, the patch
+  chart a matrix error, the glyph strokes a bitrate or subsampling regression —
+  a single global threshold would let one through or fail the other.
+
 Rotated layers go through the same bilinear sampling, but the picture still
 clips a rotated layer to its unrotated rect while the compositor paints its
 rotated bounding box, so rotation parity is outside this contract.
