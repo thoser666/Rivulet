@@ -2,6 +2,7 @@
 
 // The drawing code of each sidebar view lives in its own module; the state and
 // the shared helpers stay in this file.
+mod crash_upload;
 mod program_picture;
 mod views;
 
@@ -1425,6 +1426,13 @@ pub struct RivuletApp {
     /// ships now.
     #[serde(skip)]
     crash_report_sink: Option<Box<dyn rivulet_core::CrashReportSink>>,
+    /// Deferred upload of the previous crash: the persisted queue, the
+    /// consent dialog and the one worker slot.
+    ///
+    /// Inert in a shipped build: no transport is installed (step 4), so no
+    /// dialog is offered and nothing leaves the machine.
+    #[serde(skip)]
+    crash_upload: crash_upload::CrashUploadHost,
 
     /// Chat dock: stream-info editor — per-platform title drafts, indexed
     /// by [`rivulet_core::InfoPlatform::index`]. Not persisted (pure input
@@ -2409,6 +2417,7 @@ impl Default for RivuletApp {
             crash_record_pending: None,
             crash_record_dir: std::env::temp_dir().join("rivulet-crash-records"),
             crash_report_sink: None,
+            crash_upload: crash_upload::CrashUploadHost::default(),
             chat_info_title: Default::default(),
             chat_info_game: Default::default(),
             chat_info_scope: None,
@@ -9318,6 +9327,10 @@ impl RivuletApp {
                 "The previous session crashed; Help -> Crash reports can report it"
             );
         }
+        // Deferred upload: adopt the persisted queue next to the records. The
+        // shipping build installs no transport, so nothing is offered from it
+        // (step 4 owns the transport).
+        app.crash_upload = crash_upload::CrashUploadHost::load(app.crash_record_dir.clone());
         app
     }
 }
@@ -9394,6 +9407,12 @@ impl eframe::App for RivuletApp {
                 ctx.copy_text(url);
             }
         }
+
+        // Deferred upload: offer the crash the previous run left behind, draw
+        // the consent dialog and run at most one attempt in the background.
+        // Inert in a shipped build, because no transport is installed.
+        self.reconcile_crash_upload();
+        self.draw_crash_upload_dialog(ctx);
 
         // Apply the color scheme (fonts + palette + preference) on startup
         // and whenever the user changes it in Settings.

@@ -98,6 +98,11 @@ pub use crash_record::{
     read_latest as read_latest_crash_record, write_record as write_crash_record, CrashRecord,
     CrashReportSink, MAX_CRASH_RECORDS,
 };
+pub mod crash_upload;
+pub use crash_upload::{
+    Consent, CrashEnvelope, CrashUploadTransport, Enqueue, EntryState, UploadEntry, UploadOutcome,
+    UploadQueue, MAX_ENVELOPE_BYTES, MAX_LEDGER_ENTRIES,
+};
 pub mod youtube_chat;
 pub use youtube_chat::{
     chat_auth_matrix, form_encode_component, youtube_insert_body, youtube_quota_exhausted,

@@ -1,0 +1,799 @@
+//! Deferred crash-report upload: the consent dialog and the worker.
+//!
+//! The core half lives in [`rivulet_core::crash_upload`]: the envelope, the
+//! queue and its policy. This module is the GUI half — it owns the persisted
+//! queue file next to the crash records, shows the consent dialog, and runs
+//! one attempt at a time on a background thread.
+//!
+//! Deliberately inert in a shipped build: [`CrashUploadHost::install_transport`]
+//! is never called until step 4 wires a reviewed sender, and without a
+//! transport there is **no dialog** — asking for permission to send something
+//! that cannot be sent is worse than silence. The same rule is what makes the
+//! tests below the only place a transport exists: they drive a fake one.
+
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
+
+use eframe::egui;
+use rivulet_core::{
+    Consent, CrashEnvelope, CrashUploadTransport, Enqueue, EntryState, UploadOutcome, UploadQueue,
+};
+
+use super::RivuletApp;
+
+/// One finished attempt, handed from the worker thread to the UI thread.
+struct Attempt {
+    /// The queue id the outcome belongs to (the idempotency key).
+    id: String,
+    /// What the transport did.
+    outcome: UploadOutcome,
+}
+
+/// The transport, shared with the worker thread for the duration of an attempt.
+///
+/// Shared instead of moved into the thread: the host keeps its transport even
+/// when a thread cannot be started, and a panic inside `upload` is caught in
+/// the worker, never in the frame loop.
+type SharedTransport = Arc<Mutex<Box<dyn CrashUploadTransport + Send>>>;
+
+/// The redacted report the consent dialog offers, exactly as it would be sent.
+#[derive(Debug, Clone)]
+pub(crate) struct ConsentDialog {
+    /// The queue id the decision belongs to.
+    pub(crate) id: String,
+    /// The redacted body, byte for byte what a transport would receive.
+    pub(crate) body: String,
+    /// Size of the serialized envelope in bytes.
+    pub(crate) bytes: usize,
+    /// Stream URLs the report replaced.
+    pub(crate) redacted_stream_urls: usize,
+    /// Home paths the report replaced.
+    pub(crate) redacted_home_paths: usize,
+}
+
+/// What the last finished attempt did, for the app's status line.
+#[derive(Debug, Clone)]
+pub(crate) enum CrashUploadEvent {
+    /// Stored by the service.
+    Delivered {
+        /// Where the service stored it.
+        url: String,
+    },
+    /// Transient: scheduled again, without asking again.
+    Retry,
+    /// Refused for good: the report stays local.
+    Rejected {
+        /// Why. Shown once and never persisted.
+        reason: String,
+    },
+}
+
+/// The GUI half of the deferred upload: the persisted queue, the consent
+/// dialog and one worker slot.
+///
+/// Pure logic except [`UploadQueue::load`] and [`UploadQueue::save`], so the
+/// tests drive it without a window, and a launch never blocks the frame loop
+/// on network I/O.
+#[derive(Default)]
+pub(crate) struct CrashUploadHost {
+    /// The persisted queue: entries, consent, ledger and backoff state.
+    queue: UploadQueue,
+    /// The crash-record directory the queue file lives in.
+    directory: PathBuf,
+    /// The installed transport, if any (none in a shipped build).
+    transport: Option<SharedTransport>,
+    /// The dialog currently offered, if any.
+    dialog: Option<ConsentDialog>,
+    /// The id of the attempt running on the worker thread.
+    in_flight: Option<String>,
+    /// The worker's result channel for that attempt.
+    rx: Option<Receiver<Attempt>>,
+    /// The last finished attempt, until the app takes it.
+    event: Option<CrashUploadEvent>,
+    /// Where the last delivered report lives, for the link buttons.
+    delivered_url: Option<String>,
+    /// Whether the previous crash was already offered in this launch.
+    offered: bool,
+}
+
+impl CrashUploadHost {
+    /// Load the queue next to the crash records.
+    ///
+    /// A missing file is an empty queue; a corrupt or unknown one loads empty
+    /// and uploads nothing (failing closed is the core's decision, and this
+    /// only passes the directory on).
+    pub(crate) fn load(directory: PathBuf) -> Self {
+        let queue = UploadQueue::load(&directory);
+        Self {
+            queue,
+            directory,
+            ..Self::default()
+        }
+    }
+
+    /// Install the transport that attempts send through.
+    ///
+    /// Called by step 4 (the reviewed sender) and by the tests (a fake). Until
+    /// then no dialog is offered.
+    pub(crate) fn install_transport(&mut self, transport: Box<dyn CrashUploadTransport + Send>) {
+        self.transport = Some(Arc::new(Mutex::new(transport)));
+    }
+
+    /// Whether a transport is installed. The dialog is offered only then.
+    pub(crate) fn has_transport(&self) -> bool {
+        self.transport.is_some()
+    }
+
+    /// Whether the previous crash was already offered in this launch.
+    pub(crate) fn offered(&self) -> bool {
+        self.offered
+    }
+
+    /// Offer one envelope to the queue, saving the file when it is queued.
+    ///
+    /// The first offer of a launch marks the launch as answered: a second
+    /// offer would ask about the same crash again after the decision.
+    pub(crate) fn offer(&mut self, envelope: CrashEnvelope) -> Enqueue {
+        self.offered = true;
+        let enqueued = self.queue.enqueue(envelope);
+        if enqueued == Enqueue::Queued {
+            self.save();
+        }
+        enqueued
+    }
+
+    /// The dialog currently offered, if any.
+    pub(crate) fn dialog(&self) -> Option<&ConsentDialog> {
+        self.dialog.as_ref()
+    }
+
+    /// Where the last delivered report lives, for `Copy link` / `Open report`.
+    pub(crate) fn delivered_url(&self) -> Option<&str> {
+        self.delivered_url.as_deref()
+    }
+
+    /// The recorded consent decision.
+    pub(crate) fn consent(&self) -> Consent {
+        self.queue.consent()
+    }
+
+    /// The persisted queue (tests and the status line).
+    pub(crate) fn queue(&self) -> &UploadQueue {
+        &self.queue
+    }
+
+    /// Set the consent decision, dropping queued text when it is `Never`.
+    pub(crate) fn set_consent(&mut self, consent: Consent) {
+        self.queue.set_consent(consent);
+        if consent == Consent::Never {
+            self.dialog = None;
+        }
+        self.save();
+    }
+
+    /// The user approved the report: record the decision, then start it.
+    pub(crate) fn accept(&mut self, id: &str, now_unix: u64) {
+        self.dialog = None;
+        if self.queue.grant(id, now_unix) {
+            self.save();
+            self.start_due(now_unix);
+        }
+    }
+
+    /// The user kept it local: drop the text and remember the id.
+    pub(crate) fn decline(&mut self, id: &str) {
+        self.dialog = None;
+        self.queue.decline(id);
+        self.save();
+    }
+
+    /// Advance the host once per frame: poll the worker, offer the next
+    /// dialog and start the next due attempt, at most one in flight.
+    pub(crate) fn pump(&mut self, now_unix: u64) {
+        self.poll(now_unix);
+        self.show_dialog();
+        self.start_due(now_unix);
+    }
+
+    /// The last finished attempt, consumed once.
+    pub(crate) fn take_event(&mut self) -> Option<CrashUploadEvent> {
+        self.event.take()
+    }
+
+    /// Persist the queue; a failed save is logged, never fatal.
+    fn save(&mut self) {
+        if let Err(error) = self.queue.save(&self.directory) {
+            tracing::warn!(%error, "Could not save the crash-upload queue");
+        }
+    }
+
+    /// Pick up a finished attempt and record its outcome.
+    ///
+    /// A dropped sender is a lost worker, not a decision: the entry keeps its
+    /// state and the next `pump` starts it again.
+    fn poll(&mut self, now_unix: u64) {
+        let Some(rx) = &self.rx else {
+            return;
+        };
+        let attempt = match rx.try_recv() {
+            Ok(attempt) => attempt,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.rx = None;
+                self.in_flight = None;
+                return;
+            }
+        };
+        self.rx = None;
+        self.in_flight = None;
+        self.queue
+            .record_outcome(&attempt.id, &attempt.outcome, now_unix);
+        self.save();
+        self.event = Some(match &attempt.outcome {
+            UploadOutcome::Delivered { url } => {
+                self.delivered_url = Some(url.clone());
+                CrashUploadEvent::Delivered { url: url.clone() }
+            }
+            UploadOutcome::Retry { .. } => CrashUploadEvent::Retry,
+            UploadOutcome::Rejected { reason } => CrashUploadEvent::Rejected {
+                reason: reason.clone(),
+            },
+        });
+    }
+
+    /// Offer the next report waiting for consent, if any.
+    ///
+    /// Only with a transport installed and consent `Ask`: a dialog without a
+    /// destination, or under `Never`, would ask for a decision that cannot be
+    /// honoured.
+    fn show_dialog(&mut self) {
+        if self.dialog.is_some() || self.transport.is_none() {
+            return;
+        }
+        if self.queue.consent() != Consent::Ask {
+            return;
+        }
+        let Some(entry) = self
+            .queue
+            .entries()
+            .iter()
+            .find(|entry| entry.state == EntryState::AwaitingConsent)
+        else {
+            return;
+        };
+        let envelope = entry.envelope();
+        let bytes = envelope.bytes();
+        self.dialog = Some(ConsentDialog {
+            id: entry.id.clone(),
+            body: envelope.body,
+            bytes,
+            redacted_stream_urls: entry.redacted_stream_urls,
+            redacted_home_paths: entry.redacted_home_paths,
+        });
+    }
+
+    /// Start one attempt for the oldest due entry, at most one at a time.
+    ///
+    /// The attempt runs on its own thread (the `chat_info_rx` precedent): the
+    /// UI thread only starts it and polls the result, so the frame loop never
+    /// blocks on network I/O.
+    fn start_due(&mut self, now_unix: u64) {
+        if self.in_flight.is_some() {
+            return;
+        }
+        let Some(transport) = self.transport.clone() else {
+            return;
+        };
+        let Some(entry) = self.queue.due(now_unix) else {
+            return;
+        };
+        let envelope = entry.envelope();
+        let id = entry.id.clone();
+        let attempt_id = id.clone();
+        let (tx, rx) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("crash-upload".to_owned())
+            .spawn(move || {
+                // A panic inside the transport is a transient failure of the
+                // sender, not a crash of the app it is reporting on.
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut transport = transport
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    transport.upload(&envelope)
+                }))
+                .unwrap_or(UploadOutcome::Retry { after: None });
+                // If the receiver is gone, the host was dropped mid-attempt.
+                let _ = tx.send(Attempt {
+                    id: attempt_id,
+                    outcome,
+                });
+            });
+        match spawned {
+            Ok(_) => {
+                self.in_flight = Some(id);
+                self.rx = Some(rx);
+            }
+            Err(error) => {
+                tracing::warn!(%error, "Could not start the crash-upload worker");
+            }
+        }
+    }
+}
+
+impl RivuletApp {
+    /// Install the transport that the deferred upload sends through.
+    ///
+    /// The step-4 seam: the shipping build calls this with nothing, so the
+    /// queue stays inert and no dialog is offered.
+    pub(crate) fn install_crash_upload_transport(
+        &mut self,
+        transport: Box<dyn CrashUploadTransport + Send>,
+    ) {
+        self.crash_upload.install_transport(transport);
+    }
+
+    /// Drive the deferred upload once per frame.
+    ///
+    /// Offers the crash the previous run left behind once per launch, then
+    /// polls the worker, offers the next consent dialog and starts the next
+    /// due attempt. Inert in a shipped build: no transport is installed, so
+    /// no envelope is offered and nothing leaves the machine.
+    pub(crate) fn reconcile_crash_upload(&mut self) {
+        if !self.crash_upload.has_transport() {
+            return;
+        }
+        if !self.crash_upload.offered() && self.crash_record_pending.is_some() {
+            let report = self.build_crash_report();
+            let envelope = CrashEnvelope::from_report(
+                &report,
+                env!("CARGO_PKG_VERSION"),
+                rivulet_core::telemetry::platform_code(),
+                dirs::home_dir().as_deref(),
+                now_unix(),
+            );
+            if let Some(envelope) = envelope {
+                self.crash_upload.offer(envelope);
+            }
+        }
+        self.crash_upload.pump(now_unix());
+        if let Some(event) = self.crash_upload.take_event() {
+            match event {
+                CrashUploadEvent::Delivered { url } => {
+                    // The queue file now carries the delivery, so the
+                    // record has no second purpose: it goes, and the menu
+                    // stops offering a crash the user already reported.
+                    self.crash_record_pending = None;
+                    if let Err(error) = rivulet_core::crash_record::clear(&self.crash_record_dir) {
+                        tracing::warn!(%error, "Could not clear the uploaded crash records");
+                    }
+                    self.crash_report_status =
+                        Some(self.tr_fmt("crash_upload_delivered", std::slice::from_ref(&url)));
+                }
+                CrashUploadEvent::Retry => {
+                    self.crash_report_status = Some(self.tr("crash_upload_retry").to_owned());
+                }
+                CrashUploadEvent::Rejected { reason } => {
+                    self.crash_report_status =
+                        Some(self.tr_fmt("crash_upload_rejected", std::slice::from_ref(&reason)));
+                }
+            }
+        }
+    }
+
+    /// Draw the consent dialog, if one is offered.
+    ///
+    /// The preview shows the exact redacted body a transport would receive —
+    /// the same string the manual clipboard path copies — and `Keep local` is
+    /// the default that Escape picks. Nothing here opens a browser or files an
+    /// issue: the upload is the whole flow.
+    ///
+    /// A modal, so Escape and a backdrop click only decide about this dialog:
+    /// [`egui::ModalResponse::should_close`] consumes the key just while this
+    /// is the top-most modal and no popup is open. Closing a menu, a combo box
+    /// or another dialog with Escape therefore never declines the report; that
+    /// window keeps its own answer.
+    pub(crate) fn draw_crash_upload_dialog(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = self.crash_upload.dialog().cloned() else {
+            return;
+        };
+        let mut decision = None;
+        let mut never = false;
+        let response =
+            egui::Modal::new(egui::Id::new("rivulet_crash_upload_consent")).show(ctx, |ui| {
+                ui.set_min_width(420.0);
+                ui.heading(self.tr("crash_upload_consent_title"));
+                ui.add_space(6.0);
+                ui.label(self.tr_fmt(
+                    "crash_upload_consent_body",
+                    &[format!("{:.1}", dialog.bytes as f64 / 1024.0)],
+                ));
+                ui.small(self.tr("crash_upload_consent_not_sent"));
+                ui.small(self.tr_fmt(
+                    "crash_upload_consent_counts",
+                    &[
+                        dialog.redacted_stream_urls.to_string(),
+                        dialog.redacted_home_paths.to_string(),
+                    ],
+                ));
+                egui::ScrollArea::vertical()
+                    .max_height(180.0)
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(&dialog.body).monospace()).wrap(),
+                        );
+                    });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(self.tr("crash_upload_consent_keep_local"))
+                        .clicked()
+                    {
+                        decision = Some(false);
+                    }
+                    if ui.button(self.tr("crash_upload_consent_upload")).clicked() {
+                        decision = Some(true);
+                    }
+                    if ui.button(self.tr("crash_upload_consent_never")).clicked() {
+                        never = true;
+                    }
+                });
+                ui.small(self.tr("crash_upload_consent_never_note"));
+            });
+        let now = now_unix();
+        match decision {
+            Some(true) => self.crash_upload.accept(&dialog.id, now),
+            Some(false) => self.crash_upload.decline(&dialog.id),
+            None if never => self.crash_upload.set_consent(Consent::Never),
+            // Escape or a backdrop click is the same answer as `Keep local`.
+            None if response.should_close() => self.crash_upload.decline(&dialog.id),
+            None => {}
+        }
+    }
+}
+
+/// Seconds since the Unix epoch, or 0 if the clock is before it.
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rivulet_core::crash_upload::STATE_FILE_NAME;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    const NOW: u64 = 1_800_000_000;
+    const VERSION: &str = "0.65.0-alpha.55";
+    const DELIVERED_URL: &str = "https://example.invalid/reports/1";
+
+    /// A scratch directory that cleans itself up, so a test never writes into
+    /// the developer's real crash-record directory.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let unique = format!(
+                "rivulet-crash-upload-gui-{name}-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            );
+            let path = std::env::temp_dir().join(unique.replace(['(', ')', ' '], "_"));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A transport that answers with a canned outcome and counts the calls.
+    struct FakeTransport {
+        calls: Arc<AtomicUsize>,
+        bodies: Arc<Mutex<Vec<String>>>,
+        reply: UploadOutcome,
+    }
+
+    impl FakeTransport {
+        fn new(calls: &Arc<AtomicUsize>, reply: UploadOutcome) -> Self {
+            Self {
+                calls: calls.clone(),
+                bodies: Arc::new(Mutex::new(Vec::new())),
+                reply,
+            }
+        }
+    }
+
+    impl CrashUploadTransport for FakeTransport {
+        fn upload(&mut self, envelope: &CrashEnvelope) -> UploadOutcome {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.bodies
+                .lock()
+                .expect("lock the recorded bodies")
+                .push(envelope.body.clone());
+            self.reply.clone()
+        }
+    }
+
+    /// A transport that panics: the worker must map that to `Retry`.
+    struct PanickingTransport(Arc<AtomicUsize>);
+
+    impl CrashUploadTransport for PanickingTransport {
+        fn upload(&mut self, _envelope: &CrashEnvelope) -> UploadOutcome {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            panic!("the transport is broken");
+        }
+    }
+
+    fn delivered() -> UploadOutcome {
+        UploadOutcome::Delivered {
+            url: DELIVERED_URL.to_owned(),
+        }
+    }
+
+    fn envelope(marker: &str) -> CrashEnvelope {
+        let body = format!("## Crash report\n\n{marker}\n");
+        CrashEnvelope {
+            id: CrashEnvelope::id_for("Crash report (panic)", &body, VERSION),
+            title: "Crash report (panic)".to_owned(),
+            body,
+            app_version: VERSION.to_owned(),
+            platform: "linux".to_owned(),
+            created_unix: NOW,
+            redacted_stream_urls: 1,
+            redacted_home_paths: 2,
+        }
+    }
+
+    fn host(name: &str) -> (TempDir, CrashUploadHost) {
+        let dir = TempDir::new(name);
+        let host = CrashUploadHost::load(dir.path().to_path_buf());
+        (dir, host)
+    }
+
+    /// Pump until the worker finishes an attempt, or fail the test.
+    fn wait_for_event(host: &mut CrashUploadHost) -> CrashUploadEvent {
+        for _ in 0..10_000 {
+            host.pump(NOW);
+            if let Some(event) = host.take_event() {
+                return event;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panic!("the crash-upload worker did not finish the attempt");
+    }
+
+    #[test]
+    fn nothing_is_offered_or_attempted_without_a_transport() {
+        let (_dir, mut host) = host("no-transport");
+        assert_eq!(host.offer(envelope("boom")), Enqueue::Queued);
+        for _ in 0..10 {
+            host.pump(NOW);
+        }
+        assert!(
+            host.dialog().is_none(),
+            "no consent UI without a destination: asking for a decision that cannot be honoured"
+        );
+        assert!(host.take_event().is_none());
+        assert_eq!(host.queue().entries()[0].attempts, 0);
+    }
+
+    #[test]
+    fn the_dialog_shows_exactly_what_would_be_sent_and_nothing_leaves_before_the_decision() {
+        let (_dir, mut host) = host("consent");
+        let calls = Arc::new(AtomicUsize::new(0));
+        host.install_transport(Box::new(FakeTransport::new(&calls, delivered())));
+        let envelope = envelope("boom at <user>/src/main.rs");
+        assert_eq!(host.offer(envelope.clone()), Enqueue::Queued);
+
+        for _ in 0..10 {
+            host.pump(NOW);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let dialog = host
+            .dialog()
+            .expect("a dialog for the entry awaiting consent");
+        assert_eq!(dialog.id, envelope.id);
+        assert_eq!(
+            dialog.body, envelope.body,
+            "the preview must be the exact body a transport would receive"
+        );
+        assert_eq!(dialog.bytes, envelope.bytes());
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "no attempt before consent");
+        assert!(host.take_event().is_none());
+    }
+
+    #[test]
+    fn a_delivered_report_leaves_the_queue_and_is_not_offered_again() {
+        let (dir, mut host) = host("delivered");
+        let calls = Arc::new(AtomicUsize::new(0));
+        host.install_transport(Box::new(FakeTransport::new(&calls, delivered())));
+        let envelope = envelope("boom");
+        let id = envelope.id.clone();
+        let repeated = envelope.clone();
+        assert_eq!(host.offer(envelope), Enqueue::Queued);
+        host.pump(NOW);
+        host.accept(&id, NOW);
+
+        match wait_for_event(&mut host) {
+            CrashUploadEvent::Delivered { url } => assert_eq!(url, DELIVERED_URL),
+            other => panic!("expected a delivery, got {other:?}"),
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(host.delivered_url(), Some(DELIVERED_URL));
+        assert!(host.queue().entries().is_empty(), "a delivery is not due");
+        assert_eq!(host.queue().ledger().len(), 1);
+        assert_eq!(host.queue().ledger()[0].id, id);
+
+        let raw = std::fs::read_to_string(dir.path().join(STATE_FILE_NAME)).expect("read");
+        assert!(
+            !raw.contains("## Crash report"),
+            "the delivered body must be dropped from the queue file: {raw}"
+        );
+
+        let mut reloaded = CrashUploadHost::load(dir.path().to_path_buf());
+        assert_eq!(
+            reloaded.offer(repeated),
+            Enqueue::Duplicate,
+            "the same crash must not be offered twice across launches"
+        );
+    }
+
+    #[test]
+    fn a_panicking_transport_becomes_a_retry_with_the_same_id() {
+        let (_dir, mut host) = host("panic");
+        let calls = Arc::new(AtomicUsize::new(0));
+        host.install_transport(Box::new(PanickingTransport(calls.clone())));
+        let envelope = envelope("boom");
+        let id = envelope.id.clone();
+        assert_eq!(host.offer(envelope), Enqueue::Queued);
+        host.pump(NOW);
+        host.accept(&id, NOW);
+
+        match wait_for_event(&mut host) {
+            CrashUploadEvent::Retry => {}
+            other => panic!("a broken sender must not crash the app: {other:?}"),
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let entry = &host.queue().entries()[0];
+        assert_eq!(entry.id, id, "a retry must keep the idempotency key");
+        assert_eq!(entry.attempts, 1);
+        assert_eq!(entry.next_attempt_at, NOW + 30);
+        assert!(
+            host.dialog().is_none(),
+            "a retry must not ask again about the same crash"
+        );
+        // The backoff is respected: repeated frames do not start a second
+        // attempt before the schedule says so.
+        for _ in 0..10 {
+            host.pump(NOW);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_rejection_is_terminal_and_keeps_the_report_local() {
+        let (dir, mut host) = host("rejected");
+        let calls = Arc::new(AtomicUsize::new(0));
+        host.install_transport(Box::new(FakeTransport::new(
+            &calls,
+            UploadOutcome::Rejected {
+                reason: "413 payload too large".to_owned(),
+            },
+        )));
+        let envelope = envelope("boom");
+        let id = envelope.id.clone();
+        assert_eq!(host.offer(envelope), Enqueue::Queued);
+        host.pump(NOW);
+        host.accept(&id, NOW);
+
+        match wait_for_event(&mut host) {
+            CrashUploadEvent::Rejected { reason } => {
+                assert_eq!(reason, "413 payload too large");
+            }
+            other => panic!("expected a rejection, got {other:?}"),
+        }
+        let entry = &host.queue().entries()[0];
+        assert_eq!(entry.state, EntryState::Abandoned);
+        assert!(entry.body.is_empty(), "a rejection ends the queued text");
+        assert!(host.dialog().is_none());
+
+        let raw = std::fs::read_to_string(dir.path().join(STATE_FILE_NAME)).expect("read");
+        assert!(
+            !raw.contains("413 payload too large"),
+            "transport-supplied text must not be persisted: {raw}"
+        );
+    }
+
+    #[test]
+    fn declining_drops_the_body_and_stops_the_offer() {
+        let (dir, mut host) = host("declined");
+        host.install_transport(Box::new(FakeTransport::new(
+            &Arc::new(AtomicUsize::new(0)),
+            delivered(),
+        )));
+        let envelope = envelope("boom at <user>/src/main.rs");
+        let id = envelope.id.clone();
+        let repeated = envelope.clone();
+        assert_eq!(host.offer(envelope), Enqueue::Queued);
+        host.pump(NOW);
+        assert!(host.dialog().is_some());
+
+        host.decline(&id);
+        assert!(host.dialog().is_none());
+        assert!(host.queue().entries().is_empty());
+        assert_eq!(host.queue().declined(), [id.clone()].as_slice());
+        host.pump(NOW);
+        assert!(
+            host.dialog().is_none(),
+            "a declined crash is not offered again"
+        );
+
+        let mut reloaded = CrashUploadHost::load(dir.path().to_path_buf());
+        assert_eq!(reloaded.offer(repeated), Enqueue::Duplicate);
+    }
+
+    #[test]
+    fn never_drops_the_queued_text_and_closes_the_dialog() {
+        let (dir, mut host) = host("never");
+        host.install_transport(Box::new(FakeTransport::new(
+            &Arc::new(AtomicUsize::new(0)),
+            delivered(),
+        )));
+        assert_eq!(host.offer(envelope("boom")), Enqueue::Queued);
+        host.pump(NOW);
+        assert!(host.dialog().is_some());
+
+        host.set_consent(Consent::Never);
+        assert_eq!(host.consent(), Consent::Never);
+        assert!(host.dialog().is_none());
+        assert!(host.queue().entries()[0].body.is_empty());
+        let raw = std::fs::read_to_string(dir.path().join(STATE_FILE_NAME)).expect("read");
+        assert!(
+            !raw.contains("## Crash report"),
+            "Never must delete the queued text now: {raw}"
+        );
+    }
+
+    #[test]
+    fn one_attempt_is_in_flight_at_a_time() {
+        let (_dir, mut host) = host("one-at-a-time");
+        let calls = Arc::new(AtomicUsize::new(0));
+        host.install_transport(Box::new(FakeTransport::new(&calls, delivered())));
+        let first = envelope("first");
+        let second = envelope("second");
+        let first_id = first.id.clone();
+        let second_id = second.id.clone();
+        assert_eq!(host.offer(first), Enqueue::Queued);
+        assert_eq!(host.offer(second), Enqueue::Queued);
+        host.pump(NOW);
+        host.accept(&first_id, NOW);
+        // A second approval while an attempt runs must wait its turn.
+        host.accept(&second_id, NOW);
+        assert!(host.in_flight.is_some());
+
+        match wait_for_event(&mut host) {
+            CrashUploadEvent::Delivered { url } => assert_eq!(url, DELIVERED_URL),
+            other => panic!("expected a delivery, got {other:?}"),
+        }
+        match wait_for_event(&mut host) {
+            CrashUploadEvent::Delivered { url } => assert_eq!(url, DELIVERED_URL),
+            other => panic!("expected a delivery, got {other:?}"),
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(host.queue().ledger().len(), 2);
+    }
+}
