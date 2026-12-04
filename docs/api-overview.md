@@ -197,7 +197,7 @@ its own path.
 | `scene` | `Scene`, `SceneHierarchyError`, `SceneKind`, `SceneManager`, `next_change_seq` |
 | `scene_dock` | `SceneColorLabel`, `SceneDock`, `SceneDockRow`, `SceneFilterState`, `SceneSearchMode`, `SceneSelection`, `apply_drop`, `apply_drop_selection`, `can_drop`, `can_drop_selection`, `dock_rows`, `dock_rows_filtered`, `drop_error_key`, `first_match` |
 | `scene_snapshot` | `CropRegion`, `LayerBounds`, `SceneSnapshot`, `SnapshotFrame`, `SnapshotLayer`, `crop_region`, `layer_bounds`, `layer_tile_color` |
-| `live_compositor` | `ComposedFrame`, `LIVE_CANVAS_HEIGHT`, `LIVE_CANVAS_WIDTH`, `compose_scene` |
+| `live_compositor` | `ComposedFrame`, `LIVE_CANVAS_HEIGHT`, `LIVE_CANVAS_WIDTH`, `compose_scene`, `compose_scene_with_chat` |
 | `render` | `CanvasConfig`, `RenderConfigError`, `RenderError`, `RenderLayerConfig`, `RenderVideoReport`, `RenderVideoTarget`, `SceneRenderConfig`, `render_video` |
 | `transition` | `SceneTransition`, `TransitionDefault`, `TransitionKind` |
 | `studio` | `StudioMode` |

@@ -314,7 +314,9 @@ pub use scene_snapshot::{
 };
 
 pub mod live_compositor;
-pub use live_compositor::{compose_scene, ComposedFrame, LIVE_CANVAS_HEIGHT, LIVE_CANVAS_WIDTH};
+pub use live_compositor::{
+    compose_scene, compose_scene_with_chat, ComposedFrame, LIVE_CANVAS_HEIGHT, LIVE_CANVAS_WIDTH,
+};
 
 pub mod render;
 pub use render::{
