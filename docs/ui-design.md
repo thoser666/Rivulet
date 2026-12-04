@@ -257,6 +257,17 @@ The contract is **bilinear on both sides**:
   and fails on any channel more than two levels apart — a nearest-filtered
   encoder fails it at every seam.
 
+- The picture box is the preset's output size, not the scene canvas. A
+  `720p30` recording is 1280x720, so the Live picture paints the program there
+  instead of at 1920x1080, and a preset whose aspect differs (`480p30`, 4:3)
+  shows the black letterbox `videoscale` adds (`add-borders`) rather than a
+  stretched program. The frame-rate half of a preset is not visible in a still
+  picture. `the_live_picture_box_is_the_preset_output_size`,
+  `the_preview_at_the_output_size_is_the_encoder_frame_scaled` and
+  `the_preview_pushed_through_the_encoder_scaling_is_the_encoded_frame`
+  (`rivulet-gui/src/app/program_picture.rs`) pin it by pushing the picture and
+  the composed frame through the same scaling.
+
 Rotated layers go through the same bilinear sampling, but the picture still
 clips a rotated layer to its unrotated rect while the compositor paints its
 rotated bounding box, so rotation parity is outside this contract.

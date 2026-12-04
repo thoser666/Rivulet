@@ -6381,19 +6381,25 @@ impl RivuletApp {
 
     /// Pixel size the Live picture box reserves before anything is painted.
     ///
-    /// While the Live workspace draws the composed program, the picture box is
-    /// the scene canvas: the encoder always writes
-    /// [`rivulet_core::LIVE_CANVAS_WIDTH`] x
-    /// [`rivulet_core::LIVE_CANVAS_HEIGHT`] then. Reserving it from the last
-    /// capture frame instead (a 4:3 monitor during preflight) squashed the 16:9
-    /// program and made the box jump once the first composed frame arrived.
+    /// The encoder composes the scene canvas
+    /// ([`rivulet_core::LIVE_CANVAS_WIDTH`] x
+    /// [`rivulet_core::LIVE_CANVAS_HEIGHT`]) and then lets `videoscale` fit it
+    /// into the selected preset's output size. The picture therefore reserves
+    /// the preset's output size and not the canvas: a preview that kept
+    /// painting 1080p showed detail, and for a 4:3 preset framing, that the file
+    /// never has. Reserving it from the last capture frame instead (a 4:3
+    /// monitor during preflight) squashed the 16:9 program and made the box jump
+    /// once the first composed frame arrived.
+    ///
     /// Without a program the box keeps the last frame's aspect, 16:9 before the
     /// first one.
     fn live_picture_size(&self) -> (u32, u32) {
         if self.program_snapshot().is_some() {
             (
-                rivulet_core::LIVE_CANVAS_WIDTH,
-                rivulet_core::LIVE_CANVAS_HEIGHT,
+                self.selected_preset
+                    .effective_width(rivulet_core::LIVE_CANVAS_WIDTH),
+                self.selected_preset
+                    .effective_height(rivulet_core::LIVE_CANVAS_HEIGHT),
             )
         } else {
             preview_aspect_source(self.recording_preview.width, self.recording_preview.height)
@@ -6499,6 +6505,19 @@ impl RivuletApp {
                 }
             }
         });
+    }
+
+    /// The part of the picture box the composed canvas fills.
+    ///
+    /// The canvas keeps its aspect; whatever the box has beyond it is the black
+    /// letterbox `videoscale` adds when the preset's output aspect differs from
+    /// the canvas (only `480p30`, 4:3, does). For a 16:9 box this is the box
+    /// itself, so nothing changes for the presets that share the canvas aspect.
+    fn program_rect(rect: egui::Rect) -> egui::Rect {
+        let canvas_aspect =
+            rivulet_core::LIVE_CANVAS_WIDTH as f32 / rivulet_core::LIVE_CANVAS_HEIGHT as f32;
+        let scale = (rect.width() / canvas_aspect).min(rect.height());
+        egui::Rect::from_center_size(rect.center(), egui::vec2(scale * canvas_aspect, scale))
     }
 
     /// Map a scene layer onto the program picture rect.
@@ -6685,14 +6704,21 @@ impl RivuletApp {
             return false;
         };
 
+        // The box is the preset's output size, which is the canvas only for a
+        // 16:9 preset. `videoscale` fits the canvas into that size and fills
+        // the rest with black (`add-borders`), so the picture keeps the
+        // program's aspect inside the box instead of stretching a 640x480
+        // preset's 16:9 program over 4:3.
+        let program_rect = Self::program_rect(rect);
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0.0, egui::Color32::from_rgb(18, 22, 29));
+        painter.rect_filled(rect, 0.0, egui::Color32::BLACK);
+        painter.rect_filled(program_rect, 0.0, egui::Color32::from_rgb(18, 22, 29));
         let border = ui.visuals().widgets.noninteractive.bg_stroke.color;
         for layer in &snapshot.layers {
             if matches!(layer.kind, SourceKind::Audio) {
                 continue;
             }
-            let layer_rect = Self::scene_layer_rect(&layer.transform, rect);
+            let layer_rect = Self::scene_layer_rect(&layer.transform, program_rect);
             if !layer_rect.is_positive() {
                 continue;
             }

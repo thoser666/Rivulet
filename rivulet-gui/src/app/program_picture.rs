@@ -481,6 +481,126 @@ mod tests {
             .expect("four bytes per pixel")
     }
 
+    /// The scaling the encoder applies to the composed canvas.
+    ///
+    /// `videoscale` fits the frame into the preset's output caps, fills the
+    /// remainder with black borders when the aspect differs (`add-borders`, on
+    /// by default) and filters bilinearly (its default `method`). The tests push
+    /// both the preview and the composed frame through this one function, so a
+    /// difference between the two is the picture's, never the scaler's.
+    fn scale_to_output(
+        source: &[u8],
+        width: u32,
+        height: u32,
+        out_width: u32,
+        out_height: u32,
+    ) -> Vec<u8> {
+        assert_eq!(
+            source.len(),
+            (width * height * 4) as usize,
+            "the source buffer matches its dimensions"
+        );
+        let mut output = vec![0u8; (out_width * out_height * 4) as usize];
+        // The borders `videoscale` adds are opaque black, not the canvas
+        // background.
+        for pixel in output.chunks_exact_mut(4) {
+            pixel[3] = 255;
+        }
+        let aspect = width as f32 / height as f32;
+        let scale = (out_width as f32 / aspect).min(out_height as f32);
+        let draw_width = (aspect * scale).round() as u32;
+        let draw_height = scale.round() as u32;
+        let offset_x = (out_width - draw_width) / 2;
+        let offset_y = (out_height - draw_height) / 2;
+        for y in 0..draw_height {
+            for x in 0..draw_width {
+                // The pixel centre maps onto the frame the same way the picture
+                // samples its textures, so both sides share one mapping.
+                let u = (x as f32 + 0.5) * width as f32 / draw_width as f32 - 0.5;
+                let v = (y as f32 + 0.5) * height as f32 / draw_height as f32 - 0.5;
+                let texel = bilinear(source, width, height, u, v);
+                let offset = (((y + offset_y) * out_width + x + offset_x) * 4) as usize;
+                output[offset..offset + 4].copy_from_slice(&texel);
+            }
+        }
+        output
+    }
+
+    /// One bilinearly filtered texel of an RGBA frame, clamp-to-edge.
+    fn bilinear(source: &[u8], width: u32, height: u32, u: f32, v: f32) -> [u8; 4] {
+        let x0 = u.floor();
+        let y0 = v.floor();
+        let fx = u - x0;
+        let fy = v - y0;
+        let texel = |x: f32, y: f32| {
+            let x = x.clamp(0.0, width as f32 - 1.0) as usize;
+            let y = y.clamp(0.0, height as f32 - 1.0) as usize;
+            let offset = (y * width as usize + x) * 4;
+            [
+                source[offset] as f32,
+                source[offset + 1] as f32,
+                source[offset + 2] as f32,
+                source[offset + 3] as f32,
+            ]
+        };
+        let corners = [
+            texel(x0, y0),
+            texel(x0 + 1.0, y0),
+            texel(x0, y0 + 1.0),
+            texel(x0 + 1.0, y0 + 1.0),
+        ];
+        let mut out = [0u8; 4];
+        for channel in 0..4 {
+            let top = corners[0][channel] * (1.0 - fx) + corners[1][channel] * fx;
+            let bottom = corners[2][channel] * (1.0 - fx) + corners[3][channel] * fx;
+            out[channel] = (top * (1.0 - fy) + bottom * fy).round() as u8;
+        }
+        out
+    }
+
+    /// A scene with one 1:1 capture layer covering the whole canvas.
+    ///
+    /// No second layer and no crop, so the frame has no layer edges inside it:
+    /// whatever differs from the encoder's scaled frame is then a sampling
+    /// difference, never an edge blend.
+    fn full_canvas_app(ctx: &egui::Context, data: &[u8], width: u32, height: u32) -> RivuletApp {
+        let mut app = RivuletApp::default();
+        let scene = rivulet_core::Scene::new("Full".to_string());
+        let scene_id = scene.id;
+        app.scenes.add(scene);
+        app.scenes.switch_to(scene_id);
+        let screen = app.source_manager.add_source(rivulet_core::Source::new(
+            "Screen".to_string(),
+            rivulet_core::SourceKind::ScreenCapture,
+        ));
+        app.source_manager.bind_source(screen, scene_id, None);
+        if let Some(source) = app.source_manager.get_source_mut(screen) {
+            source.transform = rivulet_core::Transform::new(0.0, 0.0, width as f32, height as f32);
+        }
+        app.show_preflight_frame(ctx, data, width, height);
+        app
+    }
+
+    /// Largest per-channel difference between two pictures of the same size.
+    fn worst_channel_delta(picture: &[u8], reference: &[u8], width: u32) -> (u8, (u32, u32)) {
+        let mut worst = 0u8;
+        let mut at = (0u32, 0u32);
+        for (index, (picture, reference)) in picture
+            .chunks_exact(4)
+            .zip(reference.chunks_exact(4))
+            .enumerate()
+        {
+            for channel in 0..4 {
+                let delta = picture[channel].abs_diff(reference[channel]);
+                if delta > worst {
+                    worst = delta;
+                    at = (index as u32 % width, index as u32 / width);
+                }
+            }
+        }
+        (worst, at)
+    }
+
     /// The frame `live_compositor::compose_scene` builds from one raw capture.
     ///
     /// The preflight state has no `compose_output_frame` tick yet, so this is
@@ -629,6 +749,7 @@ mod tests {
             &app.scenes,
             &app.source_manager,
             &app.browser_source,
+            None,
             RawFrame {
                 data: data.clone(),
                 width,
@@ -715,6 +836,7 @@ mod tests {
             &app.scenes,
             &app.source_manager,
             &app.browser_source,
+            None,
             RawFrame {
                 data: data.clone(),
                 width,
@@ -810,6 +932,134 @@ mod tests {
         assert!(
             (aspect - 16.0 / 9.0).abs() < 0.01,
             "the picture box is {aspect:.3}:1, not the 16:9 canvas"
+        );
+    }
+
+    #[test]
+    fn the_live_picture_box_is_the_preset_output_size() {
+        // The encoder writes the preset's size, not the canvas: a 720p30
+        // recording is 1280x720 even though the scene canvas is 1920x1080, so
+        // the picture box reserves the output size.
+        let ctx = egui::Context::default();
+        let (data, width, height) = capture_frame();
+        let (mut app, _) = app_with_program(&ctx, &data, width, height);
+        assert_eq!(
+            app.live_picture_size(),
+            (width, height),
+            "the Original preset keeps the canvas"
+        );
+        app.selected_preset = rivulet_core::RecordingPreset::P720P30;
+        assert_eq!(app.live_picture_size(), (1280, 720));
+        app.selected_preset = rivulet_core::RecordingPreset::P480P30;
+        assert_eq!(app.live_picture_size(), (640, 480));
+    }
+
+    #[test]
+    fn the_preview_at_the_output_size_is_the_encoder_frame_scaled() {
+        // The preset makes `videoscale` scale the composed canvas. The picture
+        // paints at that same output size, and because the layer covers the
+        // canvas exactly, its sample grid is the encoder's: the frame scaled by
+        // `videoscale` must be what the preview shows.
+        let ctx = egui::Context::default();
+        let (data, width, height) = capture_frame();
+        // A one-texel white column at x = 100: at this scale it lands between
+        // two output pixel centres, so only a filtered downscale blends it.
+        let mut striped = data.clone();
+        for y in 0..height {
+            let offset = ((y * width + 100) * 4) as usize;
+            striped[offset..offset + 4].copy_from_slice(&[240, 240, 240, 255]);
+        }
+        let mut app = full_canvas_app(&ctx, &striped, width, height);
+        app.selected_preset = rivulet_core::RecordingPreset::P720P30;
+        let (out_width, out_height) = app.live_picture_size();
+        assert_eq!((out_width, out_height), (1280, 720));
+
+        let picture = render(&app, &ctx, out_width, out_height).expect("the scene has a picture");
+        assert_eq!((picture.width, picture.height), (out_width, out_height));
+
+        let scene_id = app.scenes.active().expect("the app has an active scene");
+        let encoded = encoded_frame(&app, scene_id, &striped);
+        let scaled_encoder = scale_to_output(&encoded, width, height, out_width, out_height);
+        let (worst, at) = worst_channel_delta(&picture.rgba, &scaled_encoder, out_width);
+        assert!(
+            worst <= SAMPLING_TOLERANCE,
+            "the 720p preview differs from the encoder's scaled frame by {worst} levels at {at:?}"
+        );
+
+        // The picture is the canvas scaled, not cropped or stretched: the
+        // 960-texel quadrant seam lands on the 640 px output column.
+        assert_eq!(
+            pixel_at(&picture.rgba, out_width, 639, 100),
+            [220, 40, 40, 255]
+        );
+        assert_eq!(
+            pixel_at(&picture.rgba, out_width, 640, 100),
+            [40, 220, 40, 255]
+        );
+        // The downscale really interpolates: the white column is blended into
+        // its neighbour, exactly like the encoder's scaler blends it.
+        let stripe = pixel_at(&picture.rgba, out_width, 66, 100);
+        assert_ne!(
+            stripe,
+            [220, 40, 40, 255],
+            "a nearest-filtered picture would show the column's neighbour unblended"
+        );
+        assert_eq!(
+            stripe,
+            pixel_at(&scaled_encoder, out_width, 66, 100),
+            "the preview blends the stripe the way the encoder's scaler does"
+        );
+    }
+
+    #[test]
+    fn the_preview_pushed_through_the_encoder_scaling_is_the_encoded_frame() {
+        // The contract behind the preview: push the picture and the composed
+        // frame through the same scaling the encoder applies and the two are
+        // the same picture. A preview that cropped, squashed or sharpened would
+        // survive the scaling and fail here.
+        let (data, width, height) = capture_frame();
+        let ctx = egui::Context::default();
+        let (app, scene_id) = app_with_program(&ctx, &data, width, height);
+        let picture = render(&app, &ctx, width, height).expect("the scene has a picture");
+        let encoded = encoded_frame(&app, scene_id, &data);
+
+        let (out_width, out_height) = (1280, 720);
+        let scaled_preview = scale_to_output(&picture.rgba, width, height, out_width, out_height);
+        let scaled_encoder = scale_to_output(&encoded, width, height, out_width, out_height);
+        assert_eq!(scaled_preview.len(), (out_width * out_height * 4) as usize);
+        assert_picture_is_the_encoder_frame(&scaled_preview, &scaled_encoder, out_width);
+    }
+
+    #[test]
+    fn a_four_by_three_preset_shows_the_program_letterboxed() {
+        // `videoscale` fits the 16:9 canvas into 640x480 and adds 60 px black
+        // borders instead of stretching the program. The preview is the output
+        // size, so it must show the same bars rather than a stretched 4:3 scene.
+        let ctx = egui::Context::default();
+        let (data, width, height) = capture_frame();
+        let mut app = full_canvas_app(&ctx, &data, width, height);
+        app.selected_preset = rivulet_core::RecordingPreset::P480P30;
+        assert_eq!(app.live_picture_size(), (640, 480));
+
+        let picture = render(&app, &ctx, 640, 480).expect("the scene has a picture");
+        assert_eq!((picture.width, picture.height), (640, 480));
+        for y in [0, 30, 59, 420, 450, 479] {
+            assert_eq!(
+                pixel_at(&picture.rgba, 640, 320, y),
+                [0, 0, 0, 255],
+                "row {y} is part of the letterbox"
+            );
+        }
+        // The program keeps its full width and 16:9 shape inside the bars.
+        assert_eq!(
+            pixel_at(&picture.rgba, 640, 100, 60),
+            [220, 40, 40, 255],
+            "the first program row is the capture's top-left quadrant"
+        );
+        assert_eq!(
+            pixel_at(&picture.rgba, 640, 0, 240),
+            [40, 40, 220, 255],
+            "the program reaches the box edges, not a cropped middle"
         );
     }
 
