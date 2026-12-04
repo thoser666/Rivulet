@@ -651,6 +651,9 @@ pub fn layer_tile_color(kind: &SourceKind) -> [u8; 3] {
     match kind {
         SourceKind::Image => [52, 152, 219],
         SourceKind::Text => [46, 204, 113],
+        // Coral: distinct from every capture and text tile, so an empty chat
+        // layer reads as its own source in the editor and in a composed frame.
+        SourceKind::Chat => [255, 111, 97],
         SourceKind::Webcam => [155, 89, 182],
         SourceKind::Browser => [26, 188, 156],
         SourceKind::Media => [241, 196, 15],

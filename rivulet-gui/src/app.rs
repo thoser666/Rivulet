@@ -137,6 +137,15 @@ impl RecordingPreview {
         self.height = height;
         self.last_update = Some(now);
     }
+
+    /// Upload without the preview throttle.
+    ///
+    /// The chat overlay is rebuilt only when its content changed, so dropping
+    /// an upload would leave the picture behind the frame the encoder gets.
+    fn update_now(&mut self, ctx: &egui::Context, data: &[u8], width: u32, height: u32) {
+        self.last_update = None;
+        self.update(ctx, data, width, height);
+    }
 }
 
 impl RegionPreview {
@@ -1039,6 +1048,10 @@ struct ComposedOutput {
 /// paints its capture layers from it, so feeding the composed frame back into
 /// the picture would show the program inside itself.
 ///
+/// A chat layer takes the frame the dock rendered from its bounded message
+/// list (`chat`), so the encoder composites the same pixels the Live picture
+/// shows; without one the layer keeps its layout tile.
+///
 /// Free rather than a method so the capture loops can keep their receiver
 /// borrows while the frame is composed: it borrows only the scene, source and
 /// browser state it reads, never all of `self`.
@@ -1047,6 +1060,7 @@ fn compose_output_frame(
     scenes: &rivulet_core::SceneManager,
     sources: &rivulet_core::SourceManager,
     browser: &rivulet_core::BrowserSource,
+    chat: Option<&rivulet_core::SnapshotFrame>,
     frame: RawFrame,
 ) -> ComposedOutput {
     let unchanged = |frame: RawFrame| ComposedOutput {
@@ -1063,13 +1077,14 @@ fn compose_output_frame(
     let browser_frame = browser.latest_frame().and_then(|browser| {
         rivulet_core::SnapshotFrame::new(browser.width, browser.height, browser.rgba.clone())
     });
-    match rivulet_core::live_compositor::compose_scene(
+    match rivulet_core::live_compositor::compose_scene_with_chat(
         scene,
         sources,
         scenes.collection(),
         scenes.profile(),
         capture.as_ref(),
         browser_frame.as_ref(),
+        chat,
     ) {
         Some(composed) => ComposedOutput {
             output: RawFrame {
@@ -1385,6 +1400,28 @@ pub struct RivuletApp {
     /// persisted. Bounded to the newest entries (oldest dropped).
     #[serde(skip)]
     chat_messages: Vec<rivulet_core::ChatMessage>,
+    /// Chat overlay: the rendered frame for `SourceKind::Chat` layers. Built
+    /// from `chat_messages` and cached until they or the layer size change.
+    #[serde(skip)]
+    chat_overlay_frame: Option<rivulet_core::SnapshotFrame>,
+    /// What `chat_overlay_frame` was built from: newest-message fingerprint,
+    /// layer size and style, so the renderer does not run once per UI frame and
+    /// a settings change rebuilds the panel.
+    #[serde(skip)]
+    chat_overlay_signature: Option<(
+        usize,
+        u64,
+        u64,
+        u32,
+        u32,
+        rivulet_core::chat_overlay::ChatOverlayStyle,
+    )>,
+    /// Texture of `chat_overlay_frame` for the Live picture.
+    #[serde(skip)]
+    chat_overlay_preview: RecordingPreview,
+    /// Chat overlay: font size, line count and panel opacity. Persisted, so an
+    /// overlay tuned to the stream survives a restart.
+    chat_overlay: rivulet_core::chat_overlay::ChatOverlaySettings,
     /// Chat dock: pending connect/disconnect action (processed once per
     /// frame). Not persisted.
     #[serde(skip)]
@@ -2405,6 +2442,10 @@ impl Default for RivuletApp {
             chat_reply_target: None,
             chat_worker_multi: None,
             chat_messages: Vec::new(),
+            chat_overlay_frame: None,
+            chat_overlay_signature: None,
+            chat_overlay_preview: RecordingPreview::default(),
+            chat_overlay: rivulet_core::chat_overlay::ChatOverlaySettings::default(),
             chat_action_pending: None,
             crash_report_pending: false,
             crash_report_status: None,
@@ -3994,6 +4035,7 @@ impl RivuletApp {
                     &self.scenes,
                     &self.source_manager,
                     &self.browser_source,
+                    self.chat_overlay_frame.as_ref(),
                     frame,
                 );
                 self.pending_capture_frame = composed.capture;
@@ -4014,6 +4056,7 @@ impl RivuletApp {
                     &self.scenes,
                     &self.source_manager,
                     &self.browser_source,
+                    self.chat_overlay_frame.as_ref(),
                     RawFrame {
                         data: frame.data.clone(),
                         width: frame.width,
@@ -4038,6 +4081,7 @@ impl RivuletApp {
                     &self.scenes,
                     &self.source_manager,
                     &self.browser_source,
+                    self.chat_overlay_frame.as_ref(),
                     RawFrame {
                         data: frame.data.clone(),
                         width: frame.width,
@@ -4141,6 +4185,7 @@ impl RivuletApp {
                     &self.scenes,
                     &self.source_manager,
                     &self.browser_source,
+                    self.chat_overlay_frame.as_ref(),
                     frame,
                 );
                 self.pending_capture_frame = composed.capture;
@@ -5729,6 +5774,7 @@ impl RivuletApp {
         let kinds = [
             rivulet_core::SourceKind::Image,
             rivulet_core::SourceKind::Text,
+            rivulet_core::SourceKind::Chat,
             rivulet_core::SourceKind::Webcam,
             rivulet_core::SourceKind::Browser,
             rivulet_core::SourceKind::Media,
@@ -6573,11 +6619,11 @@ impl RivuletApp {
 
     /// The texture and UV rect a Live picture layer paints from.
     ///
-    /// Mirrors `live_compositor::compose_scene`: a browser layer takes the
-    /// newest [`rivulet_core::BrowserFrame`], the capture kinds the live
-    /// capture - the raw frame the picture paints, never the composed output -
-    /// and every other kind has no preview pixels and keeps its
-    /// layout tile. `None` also covers a crop that consumes the frame, which
+    /// Mirrors `live_compositor::compose_scene_with_chat`: a browser layer
+    /// takes the newest [`rivulet_core::BrowserFrame`], a chat layer the frame
+    /// the dock rendered, the capture kinds the live capture - the raw frame
+    /// the picture paints, never the composed output - and every other kind
+    /// has no preview pixels and keeps its layout tile. `None` also covers a crop that consumes the frame, which
     /// the compositor paints as the tile for the same reason.
     fn preview_layer_pixels(
         &self,
@@ -6589,6 +6635,11 @@ impl RivuletApp {
                 self.browser_preview_texture.as_ref()?,
                 self.browser_preview_size.0,
                 self.browser_preview_size.1,
+            ),
+            SourceKind::Chat => (
+                self.chat_overlay_preview.texture.as_ref()?,
+                self.chat_overlay_preview.width,
+                self.chat_overlay_preview.height,
             ),
             kind if rivulet_core::live_compositor::accepts_live_capture(kind) => (
                 self.capture_preview.texture.as_ref()?,
@@ -6744,8 +6795,68 @@ impl RivuletApp {
         self.is_aux_recording
     }
 
+    /// Rebuild the chat overlay frame when the dock's newest messages or the
+    /// chat layer's size changed.
+    ///
+    /// Rendering the panel is cheap but not free (a full RGBA frame per chat
+    /// line), so the frame is cached and rebuilt only on a real change. The
+    /// same frame feeds the Live picture and the encoder, which is what keeps
+    /// the preview and the file identical.
+    fn refresh_chat_overlay(&mut self, ctx: &egui::Context) {
+        let Some((width, height)) = self.chat_overlay_layer_size() else {
+            self.chat_overlay_frame = None;
+            self.chat_overlay_signature = None;
+            return;
+        };
+        // The style is part of the fingerprint: moving a slider must rebuild
+        // the panel on the next frame, not only on the next message.
+        let style = self.chat_overlay.style();
+        let signature = (
+            self.chat_messages.len(),
+            self.chat_messages
+                .last()
+                .map_or(0, |message| message.timestamp),
+            self.chat_messages
+                .last()
+                .map_or(0, |message| message.text.len() as u64),
+            width,
+            height,
+            style,
+        );
+        if self.chat_overlay_signature == Some(signature) {
+            return;
+        }
+        let frame = rivulet_core::chat_overlay::render(&self.chat_messages, width, height, style);
+        if let Some(frame) = &frame {
+            self.chat_overlay_preview
+                .update_now(ctx, &frame.rgba, frame.width, frame.height);
+        }
+        self.chat_overlay_frame = frame;
+        self.chat_overlay_signature = Some(signature);
+    }
+
+    /// Pixel size of the first visible chat layer in the active scene.
+    ///
+    /// The overlay is rendered at the layer's size, so the compositor copies it
+    /// 1:1 instead of stretching glyphs. `None` when the scene has no chat
+    /// layer, which is also the case that clears the cached frame.
+    fn chat_overlay_layer_size(&self) -> Option<(u32, u32)> {
+        let snapshot = self.program_snapshot()?;
+        snapshot
+            .layers
+            .iter()
+            .find(|layer| matches!(layer.kind, SourceKind::Chat))
+            .map(|layer| {
+                (
+                    layer.transform.width.round().max(1.0) as u32,
+                    layer.transform.height.round().max(1.0) as u32,
+                )
+            })
+    }
+
     /// Update the thumbnails and drain a throttled preflight source.
     fn update_recording_preview(&mut self, ctx: &egui::Context) {
+        self.refresh_chat_overlay(ctx);
         // Only schedule the next tick while a live preview is feeding frames;
         // otherwise we stop requesting repaints and fall into egui's reactive
         // idle mode (no CPU/GPU while nothing changes). `drain_source_preview`
@@ -9591,6 +9702,7 @@ impl eframe::App for RivuletApp {
                             &self.scenes,
                             &self.source_manager,
                             &self.browser_source,
+                            self.chat_overlay_frame.as_ref(),
                             frame,
                         );
                         self.pending_capture_frame = composed.capture;
@@ -9677,6 +9789,7 @@ impl eframe::App for RivuletApp {
                         &self.scenes,
                         &self.source_manager,
                         &self.browser_source,
+                        self.chat_overlay_frame.as_ref(),
                         RawFrame {
                             data: frame.data.clone(),
                             width: frame.width,
@@ -9701,6 +9814,7 @@ impl eframe::App for RivuletApp {
                         &self.scenes,
                         &self.source_manager,
                         &self.browser_source,
+                        self.chat_overlay_frame.as_ref(),
                         RawFrame {
                             data: frame.data.clone(),
                             width: frame.width,
@@ -14811,6 +14925,32 @@ mod tests {
         assert!(source.contains("self.delete_selected_composition_source()"));
     }
 
+    /// The overlay controls are persisted with the app state and reach the
+    /// renderer through one mapping, so a saved config cannot describe a panel
+    /// the settings UI could never produce.
+    #[test]
+    fn the_chat_overlay_settings_are_persisted_and_drive_the_style() {
+        let app = RivuletApp {
+            chat_overlay: rivulet_core::chat_overlay::ChatOverlaySettings {
+                font_scale: 2,
+                max_lines: 5,
+                panel_opacity: 40,
+            },
+            ..Default::default()
+        };
+        let style = app.chat_overlay.style();
+        assert_eq!((style.scale, style.max_lines), (2, 5));
+        assert_eq!(style.background[3], 102);
+
+        let json = serde_json::to_string(&app).expect("serialize the app");
+        assert!(
+            json.contains("\"panel_opacity\":40"),
+            "the overlay settings must be persisted: {json}"
+        );
+        let restored: RivuletApp = serde_json::from_str(&json).expect("deserialize the app");
+        assert_eq!(restored.chat_overlay, app.chat_overlay);
+    }
+
     #[test]
     fn chat_account_removal_is_staged_behind_confirmation() {
         let mut app = RivuletApp::default();
@@ -18946,6 +19086,7 @@ type = {{ kind = "ui_panel", entry_point = "plugin.wasm" }}
             &app.scenes,
             &app.source_manager,
             &app.browser_source,
+            None,
             frame,
         );
         assert_eq!(composed.output.width, rivulet_core::LIVE_CANVAS_WIDTH);
@@ -18982,6 +19123,7 @@ type = {{ kind = "ui_panel", entry_point = "plugin.wasm" }}
             &app.scenes,
             &app.source_manager,
             &app.browser_source,
+            None,
             raw(),
         );
         assert_eq!((frame.output.width, frame.output.height), (2, 2));
@@ -19003,6 +19145,7 @@ type = {{ kind = "ui_panel", entry_point = "plugin.wasm" }}
             &app.scenes,
             &app.source_manager,
             &app.browser_source,
+            None,
             raw(),
         );
         assert_eq!((frame.output.width, frame.output.height), (2, 2));

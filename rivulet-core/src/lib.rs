@@ -303,6 +303,9 @@ pub use scene_dock::{
     SceneSearchMode, SceneSelection,
 };
 
+/// Chat overlay rendering for `SourceKind::Chat` scene layers.
+pub mod chat_overlay;
+
 /// Scene rasterization into RGBA frames and layers for preview and export.
 pub mod scene_snapshot;
 pub use scene_snapshot::{

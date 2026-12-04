@@ -144,6 +144,9 @@ pub enum SourceKind {
     Image,
     /// A text overlay with its own font and scroll settings ([`crate::text_source::TextSource`]).
     Text,
+    /// The chat dock's newest messages, rendered into a frame
+    /// ([`crate::chat_overlay`]).
+    Chat,
     /// A camera captured through the webcam backend ([`crate::webcam_source::WebcamSource`]).
     Webcam,
     /// A browser surface rendered into frames ([`crate::browser_source::BrowserSource`]).
@@ -166,6 +169,7 @@ impl SourceKind {
         match self {
             SourceKind::Image => "Image",
             SourceKind::Text => "Text",
+            SourceKind::Chat => "Chat",
             SourceKind::Webcam => "Webcam",
             SourceKind::Browser => "Browser",
             SourceKind::Media => "Media",
@@ -189,6 +193,7 @@ impl SourceKind {
             SourceKind::Webcam
                 | SourceKind::GameCapture
                 | SourceKind::ScreenCapture
+                | SourceKind::Chat
                 | SourceKind::Audio
         )
     }

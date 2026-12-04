@@ -93,6 +93,59 @@ send path) from one unified UI.
   (dedicated test) and never persisted to the config file (serde skip +
   JSON-absence test) — they live in the OS credential vault.
 
+## Chat on the scene
+
+`SourceKind::Chat` puts the dock's bounded message list on the canvas: a scene
+layer whose pixels are the chat, not a capture. Pick **Chat** in the scene's
+source list and the layer renders the newest messages; the compositor attaches
+that frame with `compose_scene_with_chat` exactly like a capture or browser
+frame, and the Live picture uploads the same frame as a texture, so the preview
+and the encoded file composite identical pixels.
+
+The renderer lives in `rivulet-core::chat_overlay`:
+
+- **Bounded**: `ChatOverlayStyle::max_lines` (default 8) keeps the newest
+  messages; older lines drop out instead of shrinking the font.
+- **Wrapped**: long messages wrap at the panel width, and a single overlong
+  word is hard-broken so it cannot push the rest off the panel.
+- **Deterministic**: a built-in 5x7 bitmap font (uppercase; any non-ASCII
+  character renders as `?`). No font file, no platform text API, so the frame is
+  identical on every machine and the parity tests can compare it byte for byte.
+- **Empty dock**: the layer still renders its panel, so it reads as an empty
+  chat rather than a missing layer.
+- **No frame yet** (composition off, or no chat layer in the active scene): the
+  layer keeps its coral layout tile from `layer_tile_color`.
+
+**Settings**: the chat dock carries a folded **Chat overlay (scene layer)**
+section with three controls, persisted with the rest of the app state
+(`ChatOverlaySettings`):
+
+- **Font size** — `font_scale` 1–6, default 3: one font pixel becomes that many
+  frame pixels.
+- **Lines** — `max_lines` 1–20, default 8: how many of the newest messages the
+  panel keeps; older ones drop out instead of shrinking the font.
+- **Panel opacity** — `panel_opacity` 0–100 %, default 100: the panel's alpha.
+  Below 100 % the scene shows through, because the compositor blends the panel
+  with the same straight-alpha path it uses for a layer's opacity and the Live
+  picture uploads the same frame — the preview and the file stay identical. The
+  text itself is fully opaque at every setting, so a transparent panel is still
+  readable.
+
+Out-of-range values in a hand-edited or older config are clamped
+(`ChatOverlaySettings::clamped`), so a zero scale or a 200 % opacity cannot
+reach the renderer. The style is part of the frame cache key, so moving a
+slider rebuilds the panel on the next frame rather than on the next message.
+
+**Limits**: the font is a built-in 5x7 bitmap, so the overlay has no emotes, no
+badge images, no per-user colours and no lowercase — text is folded to
+uppercase, and every non-ASCII character (umlauts, emoji, CJK) renders as `?`.
+There is no font file and no platform text API, which is what keeps the frame
+byte-identical on every machine and lets the parity tests compare it directly.
+
+Multiple chat layers in one scene share the frame rendered for the first one,
+sized to that layer. `rivulet-core/tests/chat_scene_layer.rs` composes a chat
+layer and asserts the rendered text lands in the composed canvas.
+
 ## Setup
 
 1. Open the **Stream** tab — the chat dock sits in the left column.
@@ -336,6 +389,12 @@ rivulet-gui::app
     percent-encoded `snippet.textOriginal`; the threaded-reply case asserts
     `snippet.parentId`; `quota_refusal_is_classified_as_exhausted_not_as_a_bad_token`
     pins that a 403 quota body is read as *quota*, not as a broken token.
+- **Chat scene layer**: `rivulet-core/tests/chat_scene_layer.rs` renders a
+  two-message overlay, composes it through `compose_scene_with_chat` and finds
+  the text and name glyph pixels inside the layer rect, the canvas background
+  outside it, the coral tile when no frame is rendered, and the panel for an
+  empty dock. `chat_overlay` unit tests cover the line bound, wrapping, the
+  empty list and the non-ASCII fallback.
 - **Windows RST hygiene**: every local HTTP fixture (YouTube page +
   `get_live_chat` poll, Kick chatroom-resolution endpoints) fully drains
   the incoming request — headers plus any `Content-Length` body

@@ -1407,6 +1407,44 @@ impl RivuletApp {
         } else {
             ui.small(self.tr("chat_send_locked"));
         }
+
+        // Overlay look: this is the scene layer's panel, not the dock list.
+        // Folded by default so the dock stays compact until someone tunes it.
+        // The labels are copied out first: `self.tr` borrows `self` while the
+        // sliders borrow `self.chat_overlay` mutably.
+        let overlay_title = self.tr("chat_overlay_title").to_owned();
+        let scale_label = self.tr("chat_overlay_scale").to_owned();
+        let lines_label = self.tr("chat_overlay_lines").to_owned();
+        let opacity_label = self.tr("chat_overlay_opacity").to_owned();
+        let limits_note = self.tr("chat_overlay_note").to_owned();
+        ui.add_space(6.0);
+        egui::CollapsingHeader::new(overlay_title)
+            .id_salt("chat_overlay_look")
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.add(
+                    egui::Slider::new(
+                        &mut self.chat_overlay.font_scale,
+                        rivulet_core::chat_overlay::MIN_FONT_SCALE
+                            ..=rivulet_core::chat_overlay::MAX_FONT_SCALE,
+                    )
+                    .text(scale_label),
+                );
+                ui.add(
+                    egui::Slider::new(
+                        &mut self.chat_overlay.max_lines,
+                        rivulet_core::chat_overlay::MIN_LINES
+                            ..=rivulet_core::chat_overlay::MAX_LINES,
+                    )
+                    .text(lines_label),
+                );
+                ui.add(
+                    egui::Slider::new(&mut self.chat_overlay.panel_opacity, 0..=100)
+                        .suffix("%")
+                        .text(opacity_label),
+                );
+                ui.small(limits_note);
+            });
     }
 
     /// Empty the alerts dock list and the pending ingestion queue (the

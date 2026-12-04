@@ -642,6 +642,14 @@ Discord Rich Presence. Never includes stream keys, URLs, paths or window titles.
                 ("chat_reply_tooltip", "Reply to this message (threaded)"),
                 ("chat_reply_to", "Replying to {0}"),
                 ("chat_reply_cancel", "Cancel reply"),
+                ("chat_overlay_title", "Chat overlay (scene layer)"),
+                ("chat_overlay_scale", "Font size"),
+                ("chat_overlay_lines", "Lines"),
+                ("chat_overlay_opacity", "Panel opacity"),
+                (
+                    "chat_overlay_note",
+                    "Uppercase bitmap font: no emotes or badges, and non-ASCII characters show as '?'.",
+                ),
                 (
                     "chat_shared_chat_source_tooltip",
                     "Shared Chat: sent in another participating channel (source room {0})",
@@ -1576,6 +1584,14 @@ Discord Rich Presence. Enthält nie Stream-Keys, URLs, Pfade oder Fenstertitel."
                 ("chat_reply_tooltip", "Auf diese Nachricht antworten (als Antwort)"),
                 ("chat_reply_to", "Antworte auf {0}"),
                 ("chat_reply_cancel", "Antwort abbrechen"),
+                ("chat_overlay_title", "Chat-Overlay (Szenen-Ebene)"),
+                ("chat_overlay_scale", "Schriftgröße"),
+                ("chat_overlay_lines", "Zeilen"),
+                ("chat_overlay_opacity", "Panel-Deckkraft"),
+                (
+                    "chat_overlay_note",
+                    "Bitmap-Schrift in Großbuchstaben: keine Emotes oder Badges, Nicht-ASCII-Zeichen erscheinen als '?'.",
+                ),
                 (
                     "chat_shared_chat_source_tooltip",
                     "Shared Chat: in einem anderen teilnehmenden Kanal geschrieben (Quellraum {0})",

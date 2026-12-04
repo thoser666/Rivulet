@@ -48,12 +48,14 @@ pub fn accepts_live_capture(kind: &SourceKind) -> bool {
 
 /// Whether `kind` can carry a real pixel frame in the live path at all.
 ///
-/// Image, text, media, colour and audio layers keep their stable layout tile
-/// until their platform renderers exist
+/// The capture kinds take the live picture, a browser layer takes the newest
+/// browser frame and a chat layer takes the frame the caller rendered from the
+/// chat dock ([`crate::chat_overlay`]). Image, text, media, colour and audio
+/// layers keep their stable layout tile until their platform renderers exist
 /// ([#217](https://github.com/thoser666/Rivulet/issues/217)); returning `false`
 /// here is what keeps them from being silently blanked.
 pub fn accepts_live_frame(kind: &SourceKind) -> bool {
-    accepts_live_capture(kind) || matches!(kind, SourceKind::Browser)
+    accepts_live_capture(kind) || matches!(kind, SourceKind::Browser | SourceKind::Chat)
 }
 
 /// Compose `scene` into one encoded-frame candidate.
@@ -73,6 +75,25 @@ pub fn compose_scene(
     capture: Option<&SnapshotFrame>,
     browser: Option<&SnapshotFrame>,
 ) -> Option<ComposedFrame> {
+    compose_scene_with_chat(scene, sources, collection, profile, capture, browser, None)
+}
+
+/// Compose a scene with a rendered chat frame for [`SourceKind::Chat`] layers.
+///
+/// [`compose_scene`] is this function without a chat frame: a chat layer then
+/// keeps its layout tile, exactly like a capture layer without a capture.
+/// `chat` is the frame [`crate::chat_overlay::render`] builds from the dock's
+/// bounded message list, so the encoder composites the same pixels the Live
+/// picture shows.
+pub fn compose_scene_with_chat(
+    scene: &Scene,
+    sources: &SourceManager,
+    collection: &str,
+    profile: &str,
+    capture: Option<&SnapshotFrame>,
+    browser: Option<&SnapshotFrame>,
+    chat: Option<&SnapshotFrame>,
+) -> Option<ComposedFrame> {
     let mut snapshot = SceneSnapshot::from_scene(scene, sources, collection, profile)
         .with_size(LIVE_CANVAS_WIDTH, LIVE_CANVAS_HEIGHT);
     // Audio layers belong to the scene but carry no picture: an audio-only
@@ -89,6 +110,7 @@ pub fn compose_scene(
         let source = sources.get_source(source_id)?;
         match &source.kind {
             SourceKind::Browser => browser.cloned(),
+            SourceKind::Chat => chat.cloned(),
             kind if accepts_live_capture(kind) => capture.cloned(),
             _ => None,
         }
@@ -160,6 +182,29 @@ mod tests {
             assert!(!accepts_live_frame(&kind));
         }
         assert!(accepts_live_frame(&SourceKind::Browser));
+        assert!(accepts_live_frame(&SourceKind::Chat));
+    }
+
+    #[test]
+    fn chat_layer_uses_the_rendered_chat_frame_not_the_capture() {
+        let (scene, sources, _) = scene_with(SourceKind::Chat);
+        let capture = solid(1, 1, [200, 10, 10, 255]);
+        let chat = solid(2, 2, [12, 240, 12, 255]);
+        let composed = compose_scene_with_chat(
+            &scene,
+            &sources,
+            "Default",
+            "Default",
+            Some(&capture),
+            None,
+            Some(&chat),
+        )
+        .expect("scene has a layer");
+        assert_eq!(&composed.rgba[..4], &[12, 240, 12, 255]);
+        // Without a rendered frame the layer keeps its tile, never the capture.
+        let tile = compose_scene(&scene, &sources, "Default", "Default", Some(&capture), None)
+            .expect("scene has a layer");
+        assert_eq!(&tile.rgba[..4], &[255, 111, 97, 255]);
     }
 
     #[test]
