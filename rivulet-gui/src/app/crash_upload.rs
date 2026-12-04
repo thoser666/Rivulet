@@ -341,7 +341,7 @@ impl RivuletApp {
 
     /// Drive the deferred upload once per frame.
     ///
-    /// Offers the crash the previous run left behind once per launch, then
+    /// Offers the crashes the previous runs left behind once per launch, then
     /// polls the worker, offers the next consent dialog and starts the next
     /// due attempt. Inert in a shipped build: no transport is installed, so
     /// no envelope is offered and nothing leaves the machine.
@@ -349,27 +349,43 @@ impl RivuletApp {
         if !self.crash_upload.has_transport() {
             return;
         }
-        if !self.crash_upload.offered() && self.crash_record_pending.is_some() {
-            let report = self.build_crash_report();
-            let envelope = CrashEnvelope::from_report(
-                &report,
-                env!("CARGO_PKG_VERSION"),
-                rivulet_core::telemetry::platform_code(),
-                dirs::home_dir().as_deref(),
-                now_unix(),
-            );
-            if let Some(envelope) = envelope {
-                self.crash_upload.offer(envelope);
+        if !self.crash_upload.offered() && !self.crash_record_pending.is_empty() {
+            // A crash loop leaves up to `MAX_CRASH_RECORDS` records behind,
+            // so every one of them gets its own envelope, oldest first: with
+            // one report per launch, all but the last crash of a loop would
+            // be lost as soon as the loop stops.
+            let reports: Vec<_> = self
+                .crash_record_pending
+                .iter()
+                .map(|record| self.build_crash_report_with(std::slice::from_ref(record)))
+                .collect();
+            let version = env!("CARGO_PKG_VERSION");
+            let platform = rivulet_core::telemetry::platform_code();
+            let home = dirs::home_dir();
+            let created_unix = now_unix();
+            for report in &reports {
+                let envelope = CrashEnvelope::from_report(
+                    report,
+                    version,
+                    platform,
+                    home.as_deref(),
+                    created_unix,
+                );
+                if let Some(envelope) = envelope {
+                    self.crash_upload.offer(envelope);
+                }
             }
         }
         self.crash_upload.pump(now_unix());
         if let Some(event) = self.crash_upload.take_event() {
             match event {
                 CrashUploadEvent::Delivered { url } => {
-                    // The queue file now carries the delivery, so the
-                    // record has no second purpose: it goes, and the menu
-                    // stops offering a crash the user already reported.
-                    self.crash_record_pending = None;
+                    // The queue file now carries every offered record,
+                    // so the records have no second purpose: they go, and
+                    // the menu stops offering a crash the user already
+                    // reported. The queued envelopes keep the reports that
+                    // were not delivered yet.
+                    self.crash_record_pending.clear();
                     if let Err(error) = rivulet_core::crash_record::clear(&self.crash_record_dir) {
                         tracing::warn!(%error, "Could not clear the uploaded crash records");
                     }

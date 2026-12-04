@@ -10977,6 +10977,7 @@ fn the_previous_crash_upload_is_a_seam_that_ships_empty() {
         "pub trait CrashReportSink",
         "pub fn install_panic_hook",
         "pub fn read_latest",
+        "pub fn read_all",
         "pub fn write_record",
         "pub fn clear(",
         "pub fn fingerprint",
@@ -11050,7 +11051,7 @@ fn the_previous_crash_upload_is_a_seam_that_ships_empty() {
         "the crash hook must be installed before the app can panic"
     );
     for marker in [
-        "rivulet_core::crash_record::read_latest(&app.crash_record_dir)",
+        "rivulet_core::crash_record::read_all(&app.crash_record_dir)",
         "rivulet_core::crash_record::clear(&self.crash_record_dir)",
         "ui.add_enabled(crashed, upload)",
         "self.tr(\"help_menu\")",

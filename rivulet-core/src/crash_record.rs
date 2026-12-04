@@ -12,7 +12,8 @@
 //! Three properties matter, and tests pin all three:
 //!
 //! 1. **A crash survives the crash.** [`install_panic_hook`] writes a record
-//!    synchronously; [`read_latest`] finds it again on the next launch.
+//!    synchronously; [`read_all`] finds every record of a crash loop on the
+//!    next launch, oldest first, and [`read_latest`] the newest one.
 //! 2. **Disk usage is bounded.** A crash loop must not fill the user's
 //!    disk, so [`write_record`] keeps only the newest [`MAX_CRASH_RECORDS`].
 //! 3. **No transport ships.** [`CrashReportSink`] mirrors the

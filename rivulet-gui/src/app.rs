@@ -1441,15 +1441,17 @@ pub struct RivuletApp {
     /// sink returned is only copied, because opening it would take the user
     /// away from the status line that says where the report went.
     crash_report_open_browser: bool,
-    /// The crash the previous run left behind, adopted at startup.
+    /// The crashes previous runs left behind, adopted at startup.
     ///
     /// This is the OBS path: a panic aborts the process, so there was no
     /// chance to offer a report then. The next launch is where the upload
-    /// is offered, from a menu item the user clicks. Not persisted — the
-    /// next launch re-reads it from disk, and keeping it in the settings
-    /// blob would resurrect a crash the user already reported.
+    /// is offered, from a menu item the user clicks. One record per crash
+    /// of a loop, oldest first, so a run that crashed five times is not
+    /// reduced to its last crash. Not persisted — the next launch re-reads
+    /// them from disk, and keeping them in the settings blob would
+    /// resurrect a crash the user already reported.
     #[serde(skip)]
-    crash_record_pending: Option<rivulet_core::crash_record::CrashRecord>,
+    crash_record_pending: Vec<rivulet_core::crash_record::CrashRecord>,
     /// Directory those records are read from and cleared in. Not persisted
     /// for the same reason, and pointed at a scratch directory by the tests
     /// so a test run never touches the developer's own records.
@@ -2455,7 +2457,7 @@ impl Default for RivuletApp {
             // `new()` fills the record and its directory from disk. The
             // default leaves both empty, so neither a test nor a restored
             // settings blob can claim a crash that nothing found.
-            crash_record_pending: None,
+            crash_record_pending: Vec::new(),
             crash_record_dir: std::env::temp_dir().join("rivulet-crash-records"),
             crash_report_sink: None,
             crash_upload: crash_upload::CrashUploadHost::default(),
@@ -7310,20 +7312,32 @@ impl RivuletApp {
     /// does is copy to the clipboard and open the browser. Splitting it out
     /// is what makes the redaction testable without a window.
     ///
-    /// A crash record left behind by the previous run is appended as a crash
+    /// A crash record left behind by a previous run is appended as a crash
     /// block first, so a session that died before it could write a single log
     /// line is still represented — and travels through the same redaction.
+    ///
+    /// The menu item passes every pending record, so a crash loop is reported
+    /// in one go; the deferred upload passes one record at a time, because
+    /// each crash of a loop has to become its own report.
     fn build_crash_report(&self) -> rivulet_core::crash_report::CrashReport {
+        self.build_crash_report_with(&self.crash_record_pending)
+    }
+
+    /// Build one report from the daily log plus `records`.
+    fn build_crash_report_with(
+        &self,
+        records: &[rivulet_core::crash_record::CrashRecord],
+    ) -> rivulet_core::crash_report::CrashReport {
         let mut log = std::fs::read_to_string(crate::logging::log_path(
             &crate::logging::LogConfig::default_directory(),
             rivulet_core::local_now().date(),
         ))
         .unwrap_or_default();
-        // A pending crash record is appended as a crash block. It is the only
-        // trace a run that died before it could write a log line left behind,
-        // and going through the block means the existing redaction pass covers
-        // it exactly like the rest of the log.
-        if let Some(record) = &self.crash_record_pending {
+        // Pending crash records are appended as crash blocks. They are the
+        // only trace runs that died before they could write a log line left
+        // behind, and going through the block means the existing redaction
+        // pass covers them exactly like the rest of the log.
+        for record in records {
             if !log.is_empty() {
                 log.push('\n');
             }
@@ -7354,7 +7368,7 @@ impl RivuletApp {
         }
         // Whether this run answers for a crash or for "today's log" decides
         // both the wording and whether the record is cleared below.
-        let from_previous_crash = self.crash_record_pending.is_some();
+        let from_previous_crash = !self.crash_record_pending.is_empty();
         let report = self.build_crash_report();
         let prefilled_issue =
             rivulet_core::crash_report::issue_url(CRASH_REPORT_REPOSITORY, &report);
@@ -7413,7 +7427,7 @@ impl RivuletApp {
         // not offer a crash the user already dealt with. Best effort — a
         // record that survives is an annoyance, not a failure.
         if from_previous_crash {
-            self.crash_record_pending = None;
+            self.crash_record_pending.clear();
             if let Err(error) = rivulet_core::crash_record::clear(&self.crash_record_dir) {
                 tracing::warn!(%error, "Could not clear the reported crash records");
             }
@@ -9456,12 +9470,13 @@ impl RivuletApp {
         // process, so there was no chance to offer the report then; this is
         // the next launch, which is where OBS offers its upload too.
         app.crash_record_dir = crate::logging::crash_record_directory();
-        app.crash_record_pending = rivulet_core::crash_record::read_latest(&app.crash_record_dir);
-        if let Some(record) = &app.crash_record_pending {
+        app.crash_record_pending = rivulet_core::crash_record::read_all(&app.crash_record_dir);
+        for record in &app.crash_record_pending {
             tracing::warn!(
                 fingerprint = %record.fingerprint(),
                 location = %record.location,
-                "The previous session crashed; Help -> Crash reports can report it"
+                crashes = app.crash_record_pending.len(),
+                "An earlier session crashed; Help -> Crash reports can report it"
             );
         }
         // Deferred upload: adopt the persisted queue next to the records. The
@@ -9935,7 +9950,7 @@ impl eframe::App for RivuletApp {
                     // offered here on the next launch, and only on a click.
                     ui.menu_button(self.tr("help_menu"), |ui| {
                         ui.menu_button(self.tr("crash_report_menu"), |ui| {
-                            let crashed = self.crash_record_pending.is_some();
+                            let crashed = !self.crash_record_pending.is_empty();
                             let upload = egui::Button::new(self.tr("crash_upload_previous"));
                             if ui.add_enabled(crashed, upload).clicked() {
                                 self.request_crash_report();
@@ -11002,9 +11017,64 @@ mod tests {
         rivulet_core::crash_record::write_record(dir, &record).expect("seed record");
         RivuletApp {
             crash_record_dir: dir.to_path_buf(),
-            crash_record_pending: rivulet_core::crash_record::read_latest(dir),
+            crash_record_pending: rivulet_core::crash_record::read_all(dir),
             ..Default::default()
         }
+    }
+
+    /// A transport that accepts everything, so an offer can be counted
+    /// without a reviewed sender being installed.
+    struct AcceptingTransport;
+
+    impl rivulet_core::CrashUploadTransport for AcceptingTransport {
+        fn upload(
+            &mut self,
+            _envelope: &rivulet_core::CrashEnvelope,
+        ) -> rivulet_core::UploadOutcome {
+            rivulet_core::UploadOutcome::Delivered {
+                url: "https://example.invalid/reports/1".to_owned(),
+            }
+        }
+    }
+
+    /// A crash loop leaves a record per crash behind. The deferred upload
+    /// must offer every one of them: with one report per launch, all but the
+    /// last crash of a loop would be lost as soon as the loop stops.
+    #[test]
+    fn every_crash_of_a_loop_is_offered() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        for (index, timestamp) in [1_700_000_000u64, 1_700_000_001, 1_700_000_002]
+            .into_iter()
+            .enumerate()
+        {
+            let record = rivulet_core::CrashRecord {
+                timestamp_unix: timestamp,
+                location: "rivulet_core::capture::run:412".to_owned(),
+                message: format!("crash number {index}"),
+                backtrace: vec!["   0: rivulet_core::capture::run".to_owned()],
+            };
+            rivulet_core::crash_record::write_record(dir.path(), &record).expect("seed record");
+        }
+        let mut app = RivuletApp {
+            crash_record_dir: dir.path().to_path_buf(),
+            crash_record_pending: rivulet_core::crash_record::read_all(dir.path()),
+            // The queue file lives next to the records, as in `new()`: a
+            // default host would save it into the test process's working
+            // directory.
+            crash_upload: crash_upload::CrashUploadHost::load(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        app.install_crash_upload_transport(Box::new(AcceptingTransport));
+        app.reconcile_crash_upload();
+
+        let offered = app
+            .crash_upload
+            .queue()
+            .entries()
+            .iter()
+            .filter(|entry| entry.state == rivulet_core::EntryState::AwaitingConsent)
+            .count();
+        assert_eq!(offered, 3, "every crash of the loop needs its own report");
     }
 
     /// The OBS path, end to end and without a sink in the build: the record
@@ -11044,7 +11114,7 @@ mod tests {
         let expected = app.tr("crash_upload_local");
         assert_eq!(app.crash_report_status.as_deref(), Some(expected));
         assert!(
-            app.crash_record_pending.is_none(),
+            app.crash_record_pending.is_empty(),
             "a reported crash must not stay offered"
         );
         assert!(
