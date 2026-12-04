@@ -549,11 +549,17 @@ impl UploadQueue {
     /// `next_attempt_at`. A delivery moves the entry to the ledger and drops
     /// the queued body. A rejection ends retries and drops the body, which is
     /// a duplicate: the crash record stays for the manual path.
+    ///
+    /// Only an outcome for a queued entry spends the per-launch budget: an
+    /// id that is no longer queued made no request in this launch.
     pub fn record_outcome(&mut self, id: &str, outcome: &UploadOutcome, now_unix: u64) {
-        self.attempts_this_launch = self.attempts_this_launch.saturating_add(1);
         let Some(index) = self.entries.iter().position(|entry| entry.id == id) else {
+            // An orphaned in-flight id (the entry was dropped meanwhile, or a
+            // transport from an earlier launch answered late) must not spend
+            // one of the three attempts: this launch made no request for it.
             return;
         };
+        self.attempts_this_launch = self.attempts_this_launch.saturating_add(1);
         match outcome {
             UploadOutcome::Delivered { url } => {
                 let entry = self.entries.remove(index);
@@ -1141,6 +1147,30 @@ mod tests {
         );
         // The entry survives, so the next launch tries again.
         assert_eq!(queue.entries().len(), 1);
+    }
+
+    #[test]
+    fn an_orphaned_outcome_does_not_spend_the_attempt_budget() {
+        let mut queue = queued("orphaned");
+        let id = queue.entries()[0].id.clone();
+        // A transport from an earlier launch answers for an id that is no
+        // longer queued (the entry was dropped meanwhile): it must not spend
+        // one of the three attempts, since this launch made no request.
+        for _ in 0..10 {
+            queue.record_outcome("unknown", &UploadOutcome::Retry { after: None }, 1_000);
+        }
+        assert_eq!(queue.attempts_this_launch(), 0);
+        queue.grant(&id, 1_000);
+        assert!(
+            queue.due(1_000).is_some(),
+            "the budget must still allow the queued report"
+        );
+        queue.record_outcome(&id, &UploadOutcome::Retry { after: None }, 1_000);
+        assert_eq!(
+            queue.attempts_this_launch(),
+            1,
+            "an outcome for a queued entry still counts"
+        );
     }
 
     #[test]
