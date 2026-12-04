@@ -301,6 +301,10 @@ pub enum EntryState {
     /// Consent given (or already recorded); waiting for `next_attempt_at`.
     Pending,
     /// Rejected by the service, or dropped by [`Consent::Never`]. Terminal.
+    ///
+    /// Such an entry never stays in the queue: it leaves it and its id is
+    /// remembered in the declined list, so it cannot take a queue slot. The
+    /// variant stays because an older or hand-edited queue file still loads.
     Abandoned,
 }
 
@@ -582,11 +586,14 @@ impl UploadQueue {
                 entry.next_attempt_at = now_unix.saturating_add(delay.min(MAX_BACKOFF_SECONDS));
             }
             UploadOutcome::Rejected { .. } => {
-                let entry = &mut self.entries[index];
-                entry.state = EntryState::Abandoned;
                 // The queued copy goes: the crash record on disk is the
-                // authoritative copy, and a second one has no purpose.
-                entry.body.clear();
+                // authoritative copy, and a second one has no purpose. The
+                // entry leaves the queue as well, so a refused report frees
+                // its slot instead of filling [`MAX_QUEUE_ENTRIES`] with dead
+                // entries, and the id is remembered so the same crash is
+                // never offered again.
+                let entry = self.entries.remove(index);
+                self.remember_declined(&entry.id);
             }
         }
     }
@@ -608,12 +615,15 @@ impl UploadQueue {
     /// Drop every queued report body and end its attempts.
     ///
     /// Exactly what disabling telemetry does to pending events: the text goes
-    /// now, not at the next attempt. Entry metadata stays, so a later
-    /// "report this by hand" still knows a crash is pending.
+    /// now, not at the next attempt. The entries leave the queue too, so a
+    /// disabled queue does not hold slots a new report needs, and their ids
+    /// are remembered as declined, so enabling `Ask` again never offers a
+    /// report that no longer has text. The crash record on disk is what
+    /// still names the pending crash for the manual path.
     pub fn clear_bodies(&mut self) {
-        for entry in &mut self.entries {
-            entry.body.clear();
-            entry.state = EntryState::Abandoned;
+        let entries = std::mem::take(&mut self.entries);
+        for entry in entries {
+            self.remember_declined(&entry.id);
         }
     }
 
@@ -659,11 +669,20 @@ impl UploadQueue {
     fn from_state(state: StateFile) -> Self {
         let mut queue = Self {
             consent: state.consent,
-            entries: state.entries,
+            entries: Vec::new(),
             ledger: state.ledger,
             declined: state.declined,
             attempts_this_launch: 0,
         };
+        // An older file can still hold an abandoned entry: it has no body and
+        // no attempt left, so it must not take a slot in this launch either.
+        for entry in state.entries {
+            if entry.state == EntryState::Abandoned {
+                queue.remember_declined(&entry.id);
+            } else {
+                queue.entries.push(entry);
+            }
+        }
         // A hand-edited file must not grow the queue past its bound. Newest
         // kept, like the crash records themselves.
         trim_start(&mut queue.ledger, MAX_LEDGER_ENTRIES);
@@ -970,20 +989,35 @@ mod tests {
     #[test]
     fn consent_never_suppresses_the_queue_and_drops_the_bodies() {
         let mut queue = queued("never");
+        let id = queue.entries()[0].id.clone();
         queue.set_consent(Consent::Never);
         assert_eq!(queue.consent(), Consent::Never);
         assert!(
-            queue.entries().iter().all(|entry| entry.body.is_empty()),
-            "Never must drop the queued report text immediately"
+            queue.entries().is_empty(),
+            "Never must drop the queued report text and its entry immediately"
         );
-        assert_eq!(
-            queue.entries()[0].state,
-            EntryState::Abandoned,
-            "a dropped body must not be offered as due"
-        );
+        assert_eq!(queue.declined(), [id.clone()].as_slice());
         assert_eq!(queue.due(1_790_000_000), None);
         assert_eq!(queue.enqueue(envelope("later")), Enqueue::Suppressed);
-        assert_eq!(queue.entries().len(), 1);
+        assert_eq!(queue.entries().len(), 0);
+    }
+
+    #[test]
+    fn asking_again_after_never_never_offers_a_body_less_report() {
+        // `Never` drops the body and marks the entry abandoned. Asking again
+        // must not resurrect a decision from an entry that no longer has a
+        // report: the dialog may only offer what could actually be sent.
+        let mut queue = queued("never-then-ask");
+        let id = queue.entries()[0].id.clone();
+        queue.set_consent(Consent::Never);
+        queue.set_consent(Consent::Ask);
+        assert_eq!(queue.consent(), Consent::Ask);
+        assert!(
+            queue.entries().is_empty(),
+            "a report without text must not keep a queue slot"
+        );
+        assert_eq!(queue.declined(), [id].as_slice());
+        assert_eq!(queue.due(1_790_000_000), None);
     }
 
     #[test]
@@ -1116,8 +1150,11 @@ mod tests {
             },
             1_000,
         );
-        assert_eq!(queue.entries()[0].state, EntryState::Abandoned);
-        assert!(queue.entries()[0].body.is_empty());
+        assert!(
+            queue.entries().is_empty(),
+            "a rejection leaves the queue, so it cannot take a slot"
+        );
+        assert_eq!(queue.declined(), [id.clone()].as_slice());
         assert_eq!(queue.due(1_000_000), None, "a rejection is terminal");
 
         queue.save(dir.path()).expect("save");
@@ -1125,6 +1162,57 @@ mod tests {
         assert!(
             !raw.contains("413 payload too large"),
             "transport-supplied text must not be persisted: {raw}"
+        );
+    }
+
+    #[test]
+    fn an_abandoned_entry_from_an_older_file_is_not_queued_again() {
+        let dir = TempDir::new("abandoned-file");
+        let mut queue = queued("abandoned");
+        let id = queue.entries()[0].id.clone();
+        queue.entries[0].state = EntryState::Abandoned;
+        queue.entries[0].body.clear();
+        queue.save(dir.path()).expect("save");
+        let reloaded = UploadQueue::load(dir.path());
+        assert!(
+            reloaded.entries().is_empty(),
+            "an abandoned entry must not take a queue slot"
+        );
+        assert_eq!(reloaded.declined(), [id].as_slice());
+    }
+
+    #[test]
+    fn a_refused_report_frees_its_queue_slot() {
+        let mut queue = UploadQueue::default();
+        let mut ids = Vec::new();
+        for index in 0..MAX_QUEUE_ENTRIES {
+            let envelope = envelope_numbered(index);
+            ids.push(envelope.id.clone());
+            assert_eq!(queue.enqueue(envelope), Enqueue::Queued);
+        }
+        assert_eq!(
+            queue.enqueue(envelope_numbered(MAX_QUEUE_ENTRIES)),
+            Enqueue::Full,
+            "the queue is bounded while its reports are alive"
+        );
+        for id in &ids {
+            queue.record_outcome(
+                id,
+                &UploadOutcome::Rejected {
+                    reason: "413 payload too large".to_owned(),
+                },
+                1_000,
+            );
+        }
+        assert!(
+            queue.entries().is_empty(),
+            "refused reports leave no entries"
+        );
+        assert_eq!(queue.declined().len(), ids.len());
+        assert_eq!(
+            queue.enqueue(envelope_numbered(MAX_QUEUE_ENTRIES)),
+            Enqueue::Queued,
+            "sixteen refusals must not leave the queue full"
         );
     }
 

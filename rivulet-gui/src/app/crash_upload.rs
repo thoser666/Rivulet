@@ -685,7 +685,7 @@ mod tests {
     }
 
     #[test]
-    fn a_rejection_is_terminal_and_keeps_the_report_local() {
+    fn a_rejection_is_terminal_and_frees_its_slot() {
         let (dir, mut host) = host("rejected");
         let calls = Arc::new(AtomicUsize::new(0));
         host.install_transport(Box::new(FakeTransport::new(
@@ -706,9 +706,11 @@ mod tests {
             }
             other => panic!("expected a rejection, got {other:?}"),
         }
-        let entry = &host.queue().entries()[0];
-        assert_eq!(entry.state, EntryState::Abandoned);
-        assert!(entry.body.is_empty(), "a rejection ends the queued text");
+        assert!(
+            host.queue().entries().is_empty(),
+            "a rejection must leave the queue, so it cannot take a slot"
+        );
+        assert_eq!(host.queue().declined(), [id.clone()].as_slice());
         assert!(host.dialog().is_none());
 
         let raw = std::fs::read_to_string(dir.path().join(STATE_FILE_NAME)).expect("read");
@@ -753,14 +755,20 @@ mod tests {
             &Arc::new(AtomicUsize::new(0)),
             delivered(),
         )));
-        assert_eq!(host.offer(envelope("boom")), Enqueue::Queued);
+        let envelope = envelope("boom");
+        let id = envelope.id.clone();
+        assert_eq!(host.offer(envelope), Enqueue::Queued);
         host.pump(NOW);
         assert!(host.dialog().is_some());
 
         host.set_consent(Consent::Never);
         assert_eq!(host.consent(), Consent::Never);
         assert!(host.dialog().is_none());
-        assert!(host.queue().entries()[0].body.is_empty());
+        assert!(
+            host.queue().entries().is_empty(),
+            "Never must drop the queued entry now"
+        );
+        assert_eq!(host.queue().declined(), [id].as_slice());
         let raw = std::fs::read_to_string(dir.path().join(STATE_FILE_NAME)).expect("read");
         assert!(
             !raw.contains("## Crash report"),
