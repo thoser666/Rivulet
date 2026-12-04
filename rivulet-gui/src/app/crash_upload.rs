@@ -780,6 +780,58 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
+    /// Escape is the "Keep local" answer for the consent dialog, and the
+    /// answer has to reach the queue: the dialog closes and the report is
+    /// declined, never uploaded. Driven through `egui_kittest`, so the key
+    /// goes through the real input path and no window is opened.
+    #[test]
+    fn escape_declines_the_report_in_the_consent_dialog() {
+        let dir = TempDir::new("escape");
+        let mut host = CrashUploadHost::load(dir.path().to_path_buf());
+        let calls = Arc::new(AtomicUsize::new(0));
+        host.install_transport(Box::new(FakeTransport::new(&calls, delivered())));
+        let envelope = envelope("boom at <user>/src/main.rs");
+        let id = envelope.id.clone();
+        assert_eq!(host.offer(envelope), Enqueue::Queued);
+        for _ in 0..10 {
+            host.pump(NOW);
+            if host.dialog().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(host.dialog().is_some(), "the dialog must be offered first");
+
+        let app = RivuletApp {
+            crash_upload: host,
+            ..Default::default()
+        };
+        let mut harness = egui_kittest::Harness::new_ui_state(
+            |ui: &mut egui::Ui, app: &mut RivuletApp| {
+                app.draw_crash_upload_dialog(ui.ctx());
+            },
+            app,
+        );
+        harness.key_press(egui::Key::Escape);
+        harness.run();
+
+        let app = harness.into_state();
+        assert!(
+            app.crash_upload.dialog().is_none(),
+            "Escape must close the consent dialog"
+        );
+        assert!(
+            app.crash_upload.queue().entries().is_empty(),
+            "Escape declines the report, so it leaves the queue"
+        );
+        assert_eq!(app.crash_upload.queue().declined(), [id].as_slice());
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "Escape must never upload the report"
+        );
+    }
+
     #[test]
     fn a_rejection_is_terminal_and_frees_its_slot() {
         let (dir, mut host) = host("rejected");
