@@ -254,6 +254,36 @@ pub fn clear(directory: &Path) -> io::Result<usize> {
     Ok(removed)
 }
 
+/// Delete the records for which `remove` returns true.
+///
+/// Parses each file, so a caller decides on the record and not on its file
+/// name: the name only carries the timestamp, and the record is what says
+/// whether the crash was handed over. A file that does not parse stays, so a
+/// half-written record is never deleted by a filter that could not read it.
+///
+/// Returns how many files were removed.
+pub fn remove_where(directory: &Path, remove: impl Fn(&CrashRecord) -> bool) -> io::Result<usize> {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return Ok(0);
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.starts_with(CRASH_RECORD_PREFIX) || !name.ends_with(CRASH_RECORD_SUFFIX) {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        if let Some(record) = CrashRecord::parse(&raw) {
+            if remove(&record) && std::fs::remove_file(entry.path()).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    Ok(removed)
+}
+
 /// Drop the oldest records until at most [`MAX_CRASH_RECORDS`] remain.
 ///
 /// Best-effort by design: a failure to delete must not turn a crash report
@@ -536,6 +566,26 @@ mod tests {
         write_record(dir.path(), &record(1_700_000_000, "first")).unwrap();
         write_record(dir.path(), &record(1_700_000_900, "second")).unwrap();
         assert_eq!(read_latest(dir.path()).unwrap().message, "second");
+    }
+
+    #[test]
+    fn only_the_records_the_filter_names_are_removed() {
+        let dir = TempDir::new("remove-where");
+        write_record(dir.path(), &record(1_700_000_000, "kept")).unwrap();
+        write_record(dir.path(), &record(1_700_000_001, "removed")).unwrap();
+        // A half-written record must survive a deletion pass: it may be the
+        // only copy of a crash, and the filter could not read what it said.
+        let truncated = dir.path().join(record_file_name(1_700_000_002));
+        std::fs::write(&truncated, "timestamp: 17000000").unwrap();
+
+        assert_eq!(
+            remove_where(dir.path(), |record| record.message == "removed").expect("remove"),
+            1
+        );
+        let kept = read_all(dir.path());
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(kept[0].message, "kept");
+        assert!(truncated.exists(), "a record that does not parse must stay");
     }
 
     #[test]

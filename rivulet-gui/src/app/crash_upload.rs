@@ -357,13 +357,18 @@ impl RivuletApp {
             let reports: Vec<_> = self
                 .crash_record_pending
                 .iter()
-                .map(|record| self.build_crash_report_with(std::slice::from_ref(record)))
+                .map(|record| {
+                    (
+                        record.timestamp_unix,
+                        self.build_crash_report_with(std::slice::from_ref(record)),
+                    )
+                })
                 .collect();
             let version = env!("CARGO_PKG_VERSION");
             let platform = rivulet_core::telemetry::platform_code();
             let home = dirs::home_dir();
             let created_unix = now_unix();
-            for report in &reports {
+            for (timestamp_unix, report) in &reports {
                 let envelope = CrashEnvelope::from_report(
                     report,
                     version,
@@ -372,6 +377,11 @@ impl RivuletApp {
                     created_unix,
                 );
                 if let Some(envelope) = envelope {
+                    // Remember which record the id belongs to: a delivery
+                    // may only take the records whose envelope it handed
+                    // over, and it has to know that after the fact.
+                    self.crash_record_envelopes
+                        .push((*timestamp_unix, envelope.id.clone()));
                     self.crash_upload.offer(envelope);
                 }
             }
@@ -380,13 +390,33 @@ impl RivuletApp {
         if let Some(event) = self.crash_upload.take_event() {
             match event {
                 CrashUploadEvent::Delivered { url } => {
-                    // The queue file now carries every offered record,
-                    // so the records have no second purpose: they go, and
-                    // the menu stops offering a crash the user already
-                    // reported. The queued envelopes keep the reports that
-                    // were not delivered yet.
-                    self.crash_record_pending.clear();
-                    if let Err(error) = rivulet_core::crash_record::clear(&self.crash_record_dir) {
+                    // Only the records whose envelope reached the ledger
+                    // were handed over: a record whose report never made
+                    // it into the queue (declined, or refused by the cap)
+                    // still carries the only copy of its crash, because
+                    // declining drops the queued text. It stays, and the
+                    // menu keeps offering it. The queued envelopes keep
+                    // the reports that were not delivered yet anyway.
+                    let ledger: Vec<String> = self
+                        .crash_upload
+                        .queue()
+                        .ledger()
+                        .iter()
+                        .map(|entry| entry.id.clone())
+                        .collect();
+                    let handed_over: Vec<u64> = self
+                        .crash_record_envelopes
+                        .iter()
+                        .filter(|(_, id)| ledger.iter().any(|known| known == id))
+                        .map(|(timestamp_unix, _)| *timestamp_unix)
+                        .collect();
+                    self.crash_record_pending
+                        .retain(|record| !handed_over.contains(&record.timestamp_unix));
+                    if let Err(error) =
+                        rivulet_core::crash_record::remove_where(&self.crash_record_dir, |record| {
+                            handed_over.contains(&record.timestamp_unix)
+                        })
+                    {
                         tracing::warn!(%error, "Could not clear the uploaded crash records");
                     }
                     self.crash_report_status =

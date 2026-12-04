@@ -1457,6 +1457,16 @@ pub struct RivuletApp {
     /// so a test run never touches the developer's own records.
     #[serde(skip)]
     crash_record_dir: std::path::PathBuf,
+    /// The envelope ids this launch computed for the pending records,
+    /// paired with each record's timestamp. Not persisted, for the same
+    /// reason as the records themselves: a delivery can only arrive in the
+    /// launch that made the attempt.
+    ///
+    /// The id cannot be recomputed at delivery time either: the report
+    /// quotes today's log, which grows between the offer and the delivery,
+    /// so a rebuilt id would no longer name the report the service stored.
+    #[serde(skip)]
+    crash_record_envelopes: Vec<(u64, String)>,
     /// Optional upload destination for a rendered crash report.
     ///
     /// The shipping build wires **none**, exactly like the telemetry sink
@@ -2459,6 +2469,7 @@ impl Default for RivuletApp {
             // settings blob can claim a crash that nothing found.
             crash_record_pending: Vec::new(),
             crash_record_dir: std::env::temp_dir().join("rivulet-crash-records"),
+            crash_record_envelopes: Vec::new(),
             crash_report_sink: None,
             crash_upload: crash_upload::CrashUploadHost::default(),
             chat_info_title: Default::default(),
@@ -11075,6 +11086,89 @@ mod tests {
             .filter(|entry| entry.state == rivulet_core::EntryState::AwaitingConsent)
             .count();
         assert_eq!(offered, 3, "every crash of the loop needs its own report");
+    }
+
+    /// A record whose report never reached the ledger was not handed over:
+    /// declining drops the queued text, so the crash record is the only
+    /// copy of that crash left. Delivering another crash must not take it
+    /// along, or the report is gone without ever reaching the service.
+    #[test]
+    fn a_declined_crash_survives_another_reports_delivery() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        for (timestamp_unix, message) in [
+            (1_700_000_000u64, "the delivered crash"),
+            (1_700_000_001, "the declined crash"),
+        ] {
+            let record = rivulet_core::CrashRecord {
+                timestamp_unix,
+                location: "rivulet_core::capture::run:412".to_owned(),
+                message: message.to_owned(),
+                backtrace: vec!["   0: rivulet_core::capture::run".to_owned()],
+            };
+            rivulet_core::crash_record::write_record(dir.path(), &record).expect("seed record");
+        }
+        let mut app = RivuletApp {
+            crash_record_dir: dir.path().to_path_buf(),
+            crash_record_pending: rivulet_core::crash_record::read_all(dir.path()),
+            crash_upload: crash_upload::CrashUploadHost::load(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        app.install_crash_upload_transport(Box::new(AcceptingTransport));
+        app.reconcile_crash_upload();
+        assert_eq!(
+            app.crash_upload.queue().entries().len(),
+            2,
+            "both crashes must be queued before one of them is declined"
+        );
+
+        let declined_id = app
+            .crash_upload
+            .queue()
+            .entries()
+            .iter()
+            .find(|entry| entry.body.contains("the declined crash"))
+            .expect("the declined crash in the queue")
+            .id
+            .clone();
+        app.crash_upload.decline(&declined_id);
+        let delivered_id = app
+            .crash_upload
+            .queue()
+            .entries()
+            .iter()
+            .find(|entry| entry.body.contains("the delivered crash"))
+            .expect("the delivered crash in the queue")
+            .id
+            .clone();
+        app.crash_upload.accept(&delivered_id, 0);
+        for _ in 0..10_000 {
+            app.reconcile_crash_upload();
+            if !app.crash_upload.queue().ledger().is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+
+        assert_eq!(
+            app.crash_upload.queue().ledger().len(),
+            1,
+            "exactly one report was delivered"
+        );
+        let records = rivulet_core::crash_record::read_all(dir.path());
+        let messages: Vec<&str> = records
+            .iter()
+            .map(|record| record.message.as_str())
+            .collect();
+        assert_eq!(
+            messages,
+            ["the declined crash"],
+            "only the record of the delivered report was handed over"
+        );
+        assert_eq!(
+            app.crash_record_pending.len(),
+            1,
+            "the menu must keep offering the crash that was not handed over"
+        );
     }
 
     /// The OBS path, end to end and without a sink in the build: the record
