@@ -37,7 +37,10 @@ send path) from one unified UI.
 - **Kick WebSocket client** (`rivulet-core::kick_chat`): resolves the
   channel slug to its chatroom id via the Kick API, connects to the Pusher
   WebSocket, subscribes to the chatroom channel and parses
-  `App\Events\ChatMessageEvent` payloads (username, color, badges).
+  `App\Events\ChatMessageEvent` payloads (username, color, badges). The
+  endpoint may be `ws://` or `wss://`: a TLS endpoint is wrapped in a rustls
+  stream that trusts the operating system's certificate store, so a machine
+  behind a TLS requirement reaches the same chat.
 - **YouTube client** (`rivulet-core::youtube_chat`): fetches the
   live-chat page to extract the continuation token, then polls the Innertube
   `get_live_chat` endpoint for new messages (author, color, badges). Best

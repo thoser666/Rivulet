@@ -228,6 +228,103 @@ string nor a `Debug` primitive becomes the fixed marker
 `non-string panic payload`, because formatting an arbitrary type would dump
 its fields — application state — into a file that is meant to be shareable.
 
+## Deferred crash-report upload
+
+The menu item above is the manual path. The **deferred** path is what the
+queue exists for: the next launch offers the already-redacted report, asks
+once, and sends it in the background — on a later launch if it fails, never
+twice for the same crash.
+
+The envelope, the queue, the consent dialog and the retry policy exist and are
+unit-tested (`rivulet-core/src/crash_upload.rs`,
+`rivulet-gui/src/app/crash_upload.rs`). What is missing is the sender: **the
+shipped build installs no transport**, so no dialog is offered and nothing
+leaves the machine — the same "contract ships, sender later" split as
+telemetry (see [`telemetry.md`](telemetry.md)).
+
+Why the decision cannot happen at the crash itself: the release profile is
+`panic = "abort"`, so the hook writes the record and the process is gone. The
+decision, the queue and every attempt therefore belong to the *next* launch.
+
+### Consent, per report
+
+When a build has a transport installed, the launch that finds a record offers
+one dialog: the title "Crash report from the previous session", the exact
+body a sender would receive (the same string the manual path copies), its
+size, the counts of replaced stream URLs and home paths, and `Keep local` /
+`Upload` / `Don't ask again`. There is no `Always`: a permanent yes given
+before the first report was ever delivered is a decision on a promise, and
+the per-id decision already makes asking cheap — the same crash is never
+asked twice. `Don't ask again` drops every queued report body immediately; a
+single `Keep local` drops that report and remembers its id. Without a
+transport there is no dialog at all: asking for permission to send something
+that cannot be sent is worse than silence.
+
+### The queue file
+
+`crashes/upload-state.json`, next to the records and **not** in the eframe
+settings blob (that blob is written at shutdown, and a crash never gets
+there): `version: 1`, the consent, the queued entries, the ledger of
+delivered ids and the declined ids. It is written atomically (temp file,
+`sync_all`, rename). A missing file is an empty queue; an unknown version or
+a file that does not parse loads empty and uploads nothing — a report body is
+never deleted because a parser failed, and the unreadable file is renamed
+aside as `upload-state.json.corrupt-<ts>`. The file carries the same redacted
+body a sender would receive, never a raw record, a log path or a token. A
+rejected report keeps its id and title for the manual path, drops its body,
+and the service's reason is shown once and never written to disk.
+
+### One id per defect
+
+The id is `sha256(len(title) ‖ title ‖ len(body) ‖ body ‖ len(version) ‖
+version)` in lowercase hex, computed over the **redacted** text, so the same
+panic on two launches collapses and a different panic does not; the version
+is included, so a crash that survives a build is reported again for the new
+build. The upload is `PUT reports/{id}` — `201` the first time, `200` with
+the same URL when the service already has it — so a retry after a lost
+response cannot duplicate a report. The id is never recomputed per attempt:
+it is the idempotency key. Three scopes keep a crash from being offered
+twice: in the queue (one entry per id), across launches (a ledger of the
+last 32 delivered ids) and within a launch (at most three attempts, one in
+flight).
+
+### Retry, without a held thread
+
+Offline, timeouts, `408`, `425`, `429` and `5xx` are transient; a redirect,
+`400`, `413`, `415`, `422` and other `4xx` are permanent for that id and end
+its retries with the report kept locally. The schedule is 30 s, 2 min and
+8 min (no jitter, clamped to 15 min) and is persisted as an absolute
+`next_attempt_at`, so a failed attempt costs one launch a failed request,
+not a held process. A `Retry-After` overrides the step within that clamp,
+and a `next_attempt_at` more than a day in the future is treated as now. One
+attempt runs on a worker thread at a time; a panic inside the sender is
+caught and mapped to a retry. Success writes the ledger entry, deletes the
+queued body, deletes the crash record (so the menu item stops offering it)
+and shows the returned URL with `Copy link` / `Open report`.
+
+### What the collector has to provide
+
+The endpoint is compiled in (`option_env!("RIVULET_CRASH_UPLOAD_URL")`), not a
+setting or a CLI flag: a user-typed endpoint is one that can point at a host
+nobody reviewed, carrying a report that names their home directory. A build
+without the variable is inert. The collector behind it must:
+
+- accept `PUT reports/{id}` for a 64-hex id and reject anything else with
+  `400` before storing; the body is the JSON envelope, capped at 256 KiB
+  (`413` above), with exactly its eight fields,
+- answer `201` with a `Location` on the first store and `200` with the same
+  URL for the same bytes (`409` for different bytes under the same id),
+- rate-limit with `429` and `Retry-After`, and answer `503` with
+  `Retry-After` when overloaded,
+- store one object per id, with no listing endpoint, no index and no public
+  page; the URL is a capability link, not a counter,
+- keep the object for **90 days** by a lifecycle rule, use the request's IP
+  only for rate limiting and never in the object, and serve TLS only.
+
+Until that endpoint exists, this chapter describes a contract that CI pins
+and a user cannot trigger: the menu item copies the report to the clipboard
+and opens the issue form, exactly as before.
+
 ## Reporting a problem manually
 
 The button is a shortcut, not a requirement — everything below works with a

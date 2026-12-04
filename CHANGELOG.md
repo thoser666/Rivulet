@@ -1,5 +1,67 @@
 ## [Unreleased]
 
+- fix(chat): **Kick chat connects over `wss://` as well as `ws://`.** The Kick
+  worker refused a TLS Pusher endpoint with "Kick wss:// is not supported
+  yet", so an installation behind a TLS requirement could not join Kick chat at
+  all. The socket is now wrapped in a rustls client stream (trusting the OS
+  certificate store) when the endpoint starts with `wss://`; the TLS and
+  WebSocket handshakes run under their own 10 s budget before the loop's 500 ms
+  read timeout applies, and a certificate failure is reported as a TLS error
+  instead of a handshake that never finishes.
+  `wss_endpoint_completes_a_tls_handshake_and_reads_chat` drives the client
+  against a local TLS listener with a self-signed `localhost` certificate and
+  reads a Pusher chat event through the encrypted stream.
+
+- fix(core): **the encoder pins BT.709, so a recording keeps the preview's
+  colours.** The encoder input caps named only the pixel format (I420/NV12), so
+  `videoconvert` chose a matrix from the geometry — BT.601 for SD — and the
+  encoder wrote that into the bitstream; a player assuming BT.709 for the file
+  then showed it paler than the Live picture. Every backend and codec now asks
+  for `colorimetry=bt709` with `range=limited`: the matrix is what lands in the
+  VUI, and the range field keeps the conversion deterministic instead of
+  relying on `videoconvert`'s default. `rivulet-core/tests/encoder_colorimetry.rs`
+  encodes a composed frame with six flat patches (near-black, mid grey,
+  near-white and the three primaries), decodes it again, compares every patch
+  with the composed colour within eight levels and asserts the file declares
+  BT.709 — without the pin an SD file carries BT.601, which is exactly what a
+  BT.709 player renders wrong.
+
+- fix(gui): **the Live picture paints the capture, not the composed frame, and
+  its box is the 1920x1080 canvas.** While a recording ran, the compositor's
+  output frame doubled as the capture thumbnail and the picture used that
+  thumbnail as a capture layer's pixels: the program appeared inside itself,
+  squeezed into the layer box, while the encoder wrote the raw capture there.
+  The output frame and the raw capture now travel in separate previews
+  (`recording_preview` follows what the encoder receives, `capture_preview`
+  holds the frame the picture paints), and the picture box is reserved from the
+  scene canvas instead of the last frame, so a 4:3 monitor preview no longer
+  squashes the 16:9 program or shifts the box when the first composed frame
+  arrives. Tests:
+  `the_program_picture_paints_the_capture_not_the_composed_frame` feeds a scene
+  with a placed capture through `compose_output_frame` like a recording tick and
+  compares the headless picture with the composed frame,
+  `the_preflight_preview_paints_the_raw_capture` does the same for the preflight
+  state through `compose_scene`, and
+  `the_live_picture_box_is_the_scene_canvas_not_the_last_frame` draws the Live
+  picture against a 4:3 capture preview and measures the reserved box. Both
+  comparisons also assert the raw quadrant pixels inside the capture box and the
+  canvas background around it, so a picture painting the composed canvas into
+  the layer cannot pass.
+
+- fix(core): **a scaled layer is filtered bilinearly in the recording and the
+  stream, like the Live picture.** `SceneSnapshot::render_rgba` sampled scaled
+  layers at the nearest texel while the Live picture's textures use `LINEAR`,
+  so every scaled layer was jaggier on air than in the preview — a whole-texel
+  jump at every seam. The compositor now interpolates bilinearly with the
+  mapping the texture filter uses (canvas pixel centre to texel space, indices
+  clamped to the frame), still copies pixels that map onto a single texel
+  unchanged (a 1:1 full-canvas capture stays byte-identical), and blends the
+  interpolated colour premultiplied. The contract is documented in
+  `docs/ui-design.md` ("Picture sampling"); the tolerance test
+  `a_scaled_layer_looks_the_same_in_the_preview_and_the_encoded_frame` doubles a
+  capture layer's footprint and allows two levels of difference, and
+  `a_scaled_layer_samples_bilinearly_between_texels` pins the blended seam.
+
 - ci(deps): **`softprops/action-gh-release` moves to v3.0.5.** Upstream
   published v3.0.5 after the v3.0.4 pin, and the blocking
   `Stale Action Pins (gate)` check fails an open PR on any same-major release
@@ -7,6 +69,32 @@
   has no part in. The pin moves `8a0cd65` -> `88b7839` in `ci.yml` and
   `release.yml`; `docs/ci-action-pins.md` is regenerated and the
   `PINNED_ACTIONS` table in `rivulet-core/tests/ci_pinning.rs` matches.
+
+- feat(gui): **the Live picture has a headless renderer, so the preview can be
+  compared with the encoded frame automatically.** `app/program_picture.rs`
+  runs `draw_program_scene` on an offscreen `egui::Context`, tessellates the
+  result and rasterizes the triangles with a small software rasterizer: no
+  window, GPU or display, so the same picture is produced on a CI runner.
+  `ProgramPicture::to_png_bytes` writes it as a PNG. The picture is drawn
+  without editor chrome (layer outlines and names), which is not program
+  content, and the tile fallback no longer rounds its corners, a shape the
+  encoded frame never had. Tests:
+  `the_headless_program_picture_matches_the_encoded_frame` compares every pixel
+  of a composed scene (1:1 capture, cropped capture, colour tile) with
+  `SceneSnapshot::render_rgba`,
+  `the_headless_program_picture_is_written_as_a_png` round-trips the PNG, and
+  `a_scene_without_a_picture_renders_nothing` pins the "no program" answer.
+
+- feat(core): **a `rivulet render` layer can carry a crop.** A cropped reference
+  frame required the GUI, because `RenderLayerConfig` had a transform but no
+  crop, so a headless render of a cropped scene drew the whole source. The new
+  `crop` field is written onto the scene binding the config builds, which is
+  the same field the compositor reads, so the rendered frame crops exactly like
+  the editor's layer: the region is scaled into the transform rect and the
+  layer does not move. Omitting the key keeps the whole source, so existing
+  configs render unchanged. Tests:
+  `a_configured_crop_reaches_the_composed_layer` and
+  `a_layer_without_a_crop_keeps_the_whole_source`.
 
 - fix(gui): **a browser layer in the Live picture shows its webview frame, not
   a colour tile.** The compositor already had the browser frames, so the

@@ -275,6 +275,19 @@ fn replace_path_aware(input: &str, needle: &str) -> (String, usize) {
     (out, count)
 }
 
+/// Redact text that is written to a crash record.
+///
+/// A record sits on disk until the next launch and is meant to be readable by
+/// hand, so its fields are redacted at capture time. The report builder
+/// redacts the whole log again when the record is handed over; running both is
+/// deliberate (a hand-copied record must already be clean) and idempotent,
+/// because the placeholders contain neither a stream scheme nor a home path.
+pub(crate) fn redact_record_text(input: &str, home_dir: Option<&std::path::Path>) -> String {
+    let (streams, _) = redact_stream_urls(input);
+    let (paths, _) = redact_home_paths(&streams, home_dir);
+    paths
+}
+
 fn redact_home_paths(input: &str, home_dir: Option<&std::path::Path>) -> (String, usize) {
     let Some(home) = home_dir.map(|h| h.as_os_str().to_string_lossy().to_string()) else {
         return (input.to_owned(), 0);

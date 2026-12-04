@@ -1576,8 +1576,36 @@ impl RivuletApp {
                 self.request_crash_report();
             }
             ui.small(crash_note);
+            // Deferred upload: one switch instead of a "don't ask again" box.
+            // Only offered when a transport is installed — a switch that
+            // cannot act is a promise the build does not keep.
+            if self.crash_upload.has_transport() {
+                let mut ask = self.crash_upload.consent() == rivulet_core::Consent::Ask;
+                let ask_label = self.tr("crash_upload_consent_ask_switch");
+                if ui.checkbox(&mut ask, ask_label).changed() {
+                    self.crash_upload.set_consent(if ask {
+                        rivulet_core::Consent::Ask
+                    } else {
+                        rivulet_core::Consent::Never
+                    });
+                }
+                ui.small(self.tr("crash_upload_consent_ask_switch_note"));
+            }
             if let Some(status) = self.crash_report_status.clone() {
                 ui.small(status);
+            }
+            // Deferred upload: the delivered report's link. Two explicit
+            // buttons instead of opening the browser on delivery — the upload
+            // is the whole flow, and opening the report is a separate click.
+            if let Some(url) = self.crash_upload.delivered_url().map(str::to_owned) {
+                ui.horizontal(|ui| {
+                    if ui.button(self.tr("crash_upload_copy_link")).clicked() {
+                        ui.ctx().copy_text(url.clone());
+                    }
+                    if ui.button(self.tr("crash_upload_open_report")).clicked() {
+                        let _ = open::that(&url);
+                    }
+                });
             }
         }
     }

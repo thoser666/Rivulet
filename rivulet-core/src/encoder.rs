@@ -520,11 +520,26 @@ impl VideoEncoder {
     /// Forces a chroma-subsampled input format (I420 for software, NV12 for
     /// hardware) to prevent the encoder from producing 4:4:4 profiles that
     /// muxers cannot store.
+    ///
+    /// The caps also pin the colour contract: BT.709 with limited ("TV")
+    /// range. The compositor hands the pipeline full-range RGBA (the Live
+    /// picture's sRGB values). Without these fields `videoconvert` picks a
+    /// matrix from the geometry - BT.601 for SD - and the encoder writes that
+    /// into the bitstream, so a player assuming BT.709 for the file renders the
+    /// recording paler than the preview. Naming the matrix makes the
+    /// conversion explicit and puts BT.709 into the VUI; the range field keeps
+    /// the conversion deterministic instead of relying on `videoconvert`'s
+    /// default (RGB is converted to TV range today, but only because limited is
+    /// its default). `rivulet-core/tests/encoder_colorimetry.rs` encodes a
+    /// composed frame, decodes it again, compares the patches and asserts the
+    /// bitstream declares BT.709.
     pub fn input_caps_fragment_for_codec(self, codec: VideoCodec) -> &'static str {
         match (self, codec) {
-            (Self::Software, _) => "video/x-raw,format=I420",
-            (_, VideoCodec::H264) | (_, VideoCodec::H265) => "video/x-raw,format=NV12",
-            (_, VideoCodec::VP9) => "video/x-raw,format=I420",
+            (Self::Software, _) => "video/x-raw,format=I420,colorimetry=bt709,range=limited",
+            (_, VideoCodec::H264) | (_, VideoCodec::H265) => {
+                "video/x-raw,format=NV12,colorimetry=bt709,range=limited"
+            }
+            (_, VideoCodec::VP9) => "video/x-raw,format=I420,colorimetry=bt709,range=limited",
         }
     }
 
@@ -1251,7 +1266,7 @@ mod tests {
     fn software_input_caps_force_420_subsampling() {
         assert_eq!(
             VideoEncoder::Software.input_caps_fragment(),
-            "video/x-raw,format=I420"
+            "video/x-raw,format=I420,colorimetry=bt709,range=limited"
         );
     }
 
@@ -1262,7 +1277,30 @@ mod tests {
             VideoEncoder::QuickSync,
             VideoEncoder::Amf,
         ] {
-            assert_eq!(enc.input_caps_fragment(), "video/x-raw,format=NV12");
+            assert_eq!(
+                enc.input_caps_fragment(),
+                "video/x-raw,format=NV12,colorimetry=bt709,range=limited"
+            );
+        }
+    }
+
+    /// Every backend and codec pins the same colour contract, so no encoder can
+    /// silently leave the matrix and range to the player's guesswork.
+    #[test]
+    fn input_caps_pin_bt709_limited_range() {
+        for enc in [
+            VideoEncoder::Nvenc,
+            VideoEncoder::QuickSync,
+            VideoEncoder::Amf,
+            VideoEncoder::Software,
+        ] {
+            for codec in [VideoCodec::H264, VideoCodec::H265, VideoCodec::VP9] {
+                let caps = enc.input_caps_fragment_for_codec(codec);
+                assert!(
+                    caps.contains("colorimetry=bt709") && caps.contains("range=limited"),
+                    "{enc:?} {codec:?} must pin BT.709 limited range: {caps}"
+                );
+            }
         }
     }
 
@@ -1626,21 +1664,21 @@ mod tests {
         // Software always I420
         assert_eq!(
             VideoEncoder::Software.input_caps_fragment_for_codec(VideoCodec::H264),
-            "video/x-raw,format=I420"
+            "video/x-raw,format=I420,colorimetry=bt709,range=limited"
         );
         assert_eq!(
             VideoEncoder::Software.input_caps_fragment_for_codec(VideoCodec::VP9),
-            "video/x-raw,format=I420"
+            "video/x-raw,format=I420,colorimetry=bt709,range=limited"
         );
         // Hardware NV12 for H.264/H.265
         assert_eq!(
             VideoEncoder::Nvenc.input_caps_fragment_for_codec(VideoCodec::H265),
-            "video/x-raw,format=NV12"
+            "video/x-raw,format=NV12,colorimetry=bt709,range=limited"
         );
         // VP9 hardware uses I420
         assert_eq!(
             VideoEncoder::Nvenc.input_caps_fragment_for_codec(VideoCodec::VP9),
-            "video/x-raw,format=I420"
+            "video/x-raw,format=I420,colorimetry=bt709,range=limited"
         );
     }
 

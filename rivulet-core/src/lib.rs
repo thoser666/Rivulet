@@ -98,6 +98,11 @@ pub use crash_record::{
     read_latest as read_latest_crash_record, write_record as write_crash_record, CrashRecord,
     CrashReportSink, MAX_CRASH_RECORDS,
 };
+pub mod crash_upload;
+pub use crash_upload::{
+    Consent, CrashEnvelope, CrashUploadTransport, Enqueue, EntryState, UploadEntry, UploadOutcome,
+    UploadQueue, MAX_ENVELOPE_BYTES, MAX_LEDGER_ENTRIES,
+};
 pub mod youtube_chat;
 pub use youtube_chat::{
     chat_auth_matrix, form_encode_component, youtube_insert_body, youtube_quota_exhausted,
@@ -4802,7 +4807,7 @@ mod tests {
         let pipeline_str = engine.build_recording_pipeline_str("/tmp/enc.mp4");
         assert!(
             pipeline_str.contains(
-                "video/x-raw,format=I420 ! x264enc name=video_enc bitrate=6000 tune=zerolatency"
+                "video/x-raw,format=I420,colorimetry=bt709,range=limited ! x264enc name=video_enc bitrate=6000 tune=zerolatency"
             ),
             "{}",
             pipeline_str
@@ -5074,7 +5079,7 @@ mod tests {
         let pipeline_str = engine.build_streaming_pipeline_str();
         assert!(
             pipeline_str.contains(
-                "video/x-raw,format=I420 ! x264enc name=video_enc bitrate=5000 tune=zerolatency"
+                "video/x-raw,format=I420,colorimetry=bt709,range=limited ! x264enc name=video_enc bitrate=5000 tune=zerolatency"
             ),
             "{}",
             pipeline_str
@@ -5095,7 +5100,7 @@ mod tests {
         let pipeline_str = engine.build_dual_output_pipeline_str();
         assert!(
             pipeline_str.contains(
-                "video/x-raw,format=I420 ! x264enc name=video_enc bitrate=5000 tune=zerolatency"
+                "video/x-raw,format=I420,colorimetry=bt709,range=limited ! x264enc name=video_enc bitrate=5000 tune=zerolatency"
             ),
             "{}",
             pipeline_str
