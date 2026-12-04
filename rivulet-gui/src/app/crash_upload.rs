@@ -247,6 +247,11 @@ impl CrashUploadHost {
     /// Only with a transport installed and consent `Ask`: a dialog without a
     /// destination, or under `Never`, would ask for a decision that cannot be
     /// honoured.
+    ///
+    /// Only an entry that still carries its report text is offered. A body
+    /// `Never` cleared — or a hand-edited queue file — must never show a
+    /// preview of an empty report: there would be nothing to send and nothing
+    /// to decide about.
     fn show_dialog(&mut self) {
         if self.dialog.is_some() || self.transport.is_none() {
             return;
@@ -258,7 +263,7 @@ impl CrashUploadHost {
             .queue
             .entries()
             .iter()
-            .find(|entry| entry.state == EntryState::AwaitingConsent)
+            .find(|entry| entry.state == EntryState::AwaitingConsent && !entry.body.is_empty())
         else {
             return;
         };
@@ -589,6 +594,81 @@ mod tests {
         );
         assert!(host.take_event().is_none());
         assert_eq!(host.queue().entries()[0].attempts, 0);
+    }
+
+    /// A queue file with one entry in `state` that carries `body`.
+    fn queue_file(state: &str, body: &str) -> String {
+        serde_json::json!({
+            "version": 1,
+            "consent": "ask",
+            "entries": [{
+                "id": "9f2c4b1a7d3e",
+                "title": "Crash report from the previous session",
+                "body": body,
+                "app_version": VERSION,
+                "platform": "linux",
+                "created_unix": NOW,
+                "redacted_stream_urls": 0,
+                "redacted_home_paths": 0,
+                "state": state,
+                "attempts": 0,
+                "next_attempt_at": 0,
+            }],
+            "ledger": [],
+            "declined": [],
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn a_body_less_entry_is_never_offered() {
+        // A hand-edited or older queue file can hold `awaiting_consent` with
+        // no text, e.g. after `Never` cleared the body. Offering it would
+        // ask to upload an empty report, which the service rightly refuses.
+        let dir = TempDir::new("body-less");
+        std::fs::write(
+            dir.path().join(STATE_FILE_NAME),
+            queue_file("awaiting_consent", ""),
+        )
+        .expect("seed the queue file");
+        let mut host = CrashUploadHost::load(dir.path().to_path_buf());
+        host.install_transport(Box::new(FakeTransport::new(
+            &Arc::new(AtomicUsize::new(0)),
+            delivered(),
+        )));
+        for _ in 0..10 {
+            host.pump(NOW);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            host.dialog().is_none(),
+            "an empty report must never be offered for consent"
+        );
+        assert!(host.take_event().is_none());
+    }
+
+    #[test]
+    fn an_entry_with_a_body_is_still_offered() {
+        let dir = TempDir::new("body");
+        std::fs::write(
+            dir.path().join(STATE_FILE_NAME),
+            queue_file("awaiting_consent", "## Crash report\n\nboom\n"),
+        )
+        .expect("seed the queue file");
+        let mut host = CrashUploadHost::load(dir.path().to_path_buf());
+        host.install_transport(Box::new(FakeTransport::new(
+            &Arc::new(AtomicUsize::new(0)),
+            delivered(),
+        )));
+        for _ in 0..10 {
+            host.pump(NOW);
+            if host.dialog().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let dialog = host.dialog().expect("a dialog for a queued report");
+        assert_eq!(dialog.body, "## Crash report\n\nboom\n");
     }
 
     #[test]
