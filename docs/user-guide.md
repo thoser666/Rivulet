@@ -36,6 +36,12 @@ Die linke Sidebar ist in folgende Bereiche aufgeteilt:
 - **Assistant** – derzeit vorbereitet
 - **Settings** – Sprache, Theme, Codec, Presets, Hotkeys und Updates
 
+Jeder Bereich hat ein Tastenkürzel: `Ctrl+1` bis `Ctrl+8` (macOS: `Cmd+1` bis `Cmd+8`) in der
+Reihenfolge der Sidebar — `Ctrl+1` öffnet die Live-Ansicht, `Ctrl+8` die Hilfe. Das Kürzel steht
+rechts im Sidebar-Eintrag als gedämpfter Hinweis. Die Ziffern sind bewusst mit Strg/Cmd belegt:
+ohne Modifier bleiben sie der Zifferneingabe und die `F1`–`F8` den Szenen-Hotkeys vorbehalten, und
+in Textfeldern greifen die Kürzel nicht.
+
 Am unteren Rand der Sidebar zeigt Rivulet eine **globale Statusmeldung**: Treten in einem Hintergrund-Tab
 Probleme auf (z. B. fehlgeschlagener Chat-/Plugin-Ladevorgang, OBS-WebSocket-Verbindung, Szenen-Export oder
 Keyring-Zugriff), erscheint die schwerwiegendste Meldung dort als Spiegel des zuständigen Bereichs — gekennzeichnet
@@ -59,6 +65,10 @@ Bei schmalen Fenstern kann die Sidebar eingeklappt werden. Alle wichtigen Aktion
 7. Klicke **Start Recording**.
 8. Kontrolliere Timer, FPS, Encoderlast und Dateigröße im Statusbereich.
 9. Klicke **Stop Recording**. Die MP4-Datei wird am konfigurierten Ausgabeort gespeichert.
+
+Die Aufnahme-Schaltflächen folgen der Oberflächensprache: **Aufnahme starten/stoppen**,
+**Pausieren/Fortsetzen** und **Stummschalten/Ton einschalten** (englisch: *Start/Stop
+recording*, *Pause/Resume*, *Mute/Unmute*). Die Live-Ansicht nutzt dieselben Beschriftungen.
 
 Standardmäßig wird nicht das rohe Capture-Bild aufgenommen, sondern die aktive
 Szene — die Komposition ist an, und die Aufnahme läuft deshalb in 1920×1080. Der
@@ -168,6 +178,16 @@ Die Vorschau zeigt vor der Aufnahme das ausgewählte Capture-Ziel und während d
 - **Fallback:** bevorzugtes Backend war nicht verfügbar; der verwendete Ersatz wird angezeigt
 
 Eine Vorschau ist eine Zielkontrolle, kein Qualitätsnachweis für den finalen Encode. Prüfe für wichtige Aufnahmen zusätzlich FPS und Dateigröße.
+
+### Arbeitsfläche und kleine Fenster
+
+Die Live-Ansicht ist auf ein 800×600-Fenster ausgelegt: Die Aufnahme-/Stream-Leiste steht oben,
+Bild und Szenen-Dock teilen sich die obere Reihe (Dock rechts), der Mixer liegt als Leiste darunter.
+Das Bild wird in Breite und Höhe eingepasst und reserviert schon vor dem ersten Frame seinen Platz
+im 16:9-Format, damit das Layout beim Start der Vorschau nicht springt. Nur Dock und Mixer scrollen
+innerhalb ihres Bereichs. Reicht die Höhe nicht — sehr kleines Fenster oder viele Status- und
+Fehlermeldungen —, bekommt die Arbeitsfläche einen eigenen Scrollbereich, statt unten abgeschnitten
+zu werden.
 
 ## 7. Streaming einrichten
 

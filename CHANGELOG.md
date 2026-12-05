@@ -1,17 +1,90 @@
 ## [Unreleased]
 
-- ci(obs): **the candidate sweep re-labels the threads it updates, not only the
-  ones it files.** A repo-wide label deletion strips `obs-upstream` from every
-  issue, and the sync's update path sent a body-only PATCH — so the open
-  candidate threads stayed unlabelled while newly filed ones kept their labels,
-  and the workflow's idempotent `gh label create --force` did not help. The
-  update now sends the labels too, merged with the thread's existing labels
-  because a PATCH replaces the whole set: a maintainer's own triage label (for
-  example `blocked`) survives instead of being replaced by the candidate pair.
-  The self-test asserts the update payload and the merge, and
-  `obs_upstream_candidate_issues_are_deduplicated_by_title` pins both payloads
-  so a body-only PATCH cannot come back; `docs/obs-upstream-check.md` records
-  the rule.
+- feat(gui): **the sidebar views have `Ctrl/Cmd+1..8` shortcuts.** The eight
+  `AppView`s in `AppView::all()` order (Live, Record, Mixer, Scenes, Stream,
+  Assistant, Settings, Help) switch on the platform command modifier plus their
+  position, and each sidebar entry shows its combo as a dimmed hint
+  (`Ctrl+1`…`Ctrl+8`, `Cmd+1`… on macOS, matching the modifier that is actually
+  dispatched). The digits are modified on purpose: plain `1`..`8` stay with text
+  input and the unmodified `F1`..`F8` scene hotkeys keep their keys, so nothing
+  is shadowed. Dispatch shares the scene shortcuts' text-input guard, so typing
+  in the chat or a rename field never changes the view; the `ui_smoke` contract
+  test `view_shortcuts_bind_ctrl_digits_without_colliding_with_scene_keys` pins
+  the mapping, the modifier guard, the sidebar hint and the F-key separation.
+
+- fix(gui): **the record view's transport buttons are translated.** Stop, pause
+  and mute were hard-coded English ("⏹ Stop Recording", "⏸ Pause", "▶ Resume",
+  "🔇 Mute", "🔊 Unmute") while every other label in the same panel went through
+  `tr()`, so a German UI mixed both languages. They now use `stop_recording` and
+  the new `pause_recording` / `resume_recording` / `mute_recording` /
+  `unmute_recording` keys (EN+DE), and the stop button is built like the Live
+  and non-Windows record views' one (`⏹ <label>`), so the same button reads the
+  same in every view; the non-Windows record view's four hard-coded labels moved
+  to the shared keys as well.
+
+- feat(gui): **the Live workspace is laid out for an 800x600 window.** The view
+  used to stack picture, scene dock and mixer in the page's scroll area, so the
+  dock started below the fold and the preview was scaled by width only
+  (clamped to 50 %) and could overrun the viewport height. The picture and the
+  scene dock now share the top row (dock on the right), the mixer is a strip
+  below, and the preview fits the remaining width *and* height
+  (`fit_preview_size`). The page's scroll area is skipped for this view (every
+  other view keeps it), so the heading, the record/stream bar and the whole
+  workspace stay on screen at 800x600 without scrolling; only the dock and the
+  mixer scroll inside themselves. When the remaining height drops below what the
+  layout needs (small window, several status/error lines), the view falls back
+  to a scroll area at its minimum height instead of clipping the mixer
+  (`live_workspace_needs_scroll` / `live_workspace_min_height`, unit-tested). The preview also reserves its box before the
+  first frame — the last frame's aspect ratio, 16:9 while none has arrived — and
+  keeps the outline while empty, so the workspace no longer jumps when a frame
+  stream starts late or stalls; the Record view keeps its width-only sizing.
+  New unit test
+  `live_preview_fits_both_dimensions_and_reserves_before_the_first_frame`.
+
+- ci(deps): **`cargo-deny-action` moves to v2.1.5.** Upstream published
+  v2.1.4 and then v2.1.5 after the v2.1.3 pin, and the blocking
+  `Stale Action Pins (gate)` check fails an open PR on any same-major release
+  it has not taken, so the gate would redden this PR for a reason its change
+  has no part in. The pin moves `17aeb3c` -> `bb119f7`;
+  `docs/ci-action-pins.md` is regenerated and the `PINNED_ACTIONS` table in
+  `rivulet-core/tests/ci_pinning.rs` matches.
+
+- ci(scorecard): **the required `OpenSSF Scorecard` check no longer runs from a
+  Docker image.** The workflow used `ossf/scorecard-action`, so every run pulled
+  `ghcr.io/ossf/scorecard-action:v2.6.0`; on 2026-11-26 that image's multi-arch
+  index pointed at two platform manifests that both returned 404, `docker pull`
+  failed, and the required check reddened every branch — including PRs that never
+  touched the workflow — before a line of repository code ran. `scorecard.yml` now
+  downloads the pinned `scorecard` CLI release, verifies the tarball against the
+  SHA-256 published with that release, and runs it with `--format=sarif
+  --show-details` (the action always rendered finding details; without the flag
+  each alert would fall back to a placeholder location instead of the workflow
+  line). The SARIF
+  writer needs a per-check policy, which the image used to ship as `/policy.yml`,
+  so the same policy now lives in `.github/scorecard-policy.yml`. The SARIF
+  artifact, the `openssf-scorecard` Code Scanning category and the read-only
+  workflow token are unchanged. Publishing to the OpenSSF API moves to a separate,
+  **not-required** `OpenSSF Scorecard (publish)` job in the same workflow: only
+  `ossf/scorecard-action` can publish (it signs the results with the OIDC token and
+  the CLI has no publish mode), so the action stays pinned there with
+  `id-token: write`, but the weekly scheduled run is its only trigger: the API
+  keeps one record per project (last write wins), so publishing on every
+  `develop` push would only overwrite it while re-pulling the image. A broken
+  action image now costs at most a week of badge/API freshness, never the
+  required check.
+  Version and checksum are pinned in the workflow and bumped by hand, because
+  Dependabot only updates `uses:` pins;
+  `scorecard_workflow_runs_the_pinned_cli_without_a_docker_image` pins the setup
+  and `docs/security.md` records the bump rule.
+
+- ci(deps): **`github/codeql-action` moves to v4.39.5.** Upstream published
+  v4.39.5 after the previous bump to v4.39.4, and the blocking
+  `Stale Action Pins (gate)` check fails an open PR on any same-major release
+  it has not taken, so every PR stayed red until the pin moved. The four
+  sub-actions (`init`, `autobuild`, `analyze`, `upload-sarif`) share one SHA,
+  `1bd86f2` -> `915412f`; `security.yml` and `scorecard.yml` both point at the
+  released commit, `docs/ci-action-pins.md` is regenerated and the
+  `PINNED_ACTIONS` table in `rivulet-core/tests/ci_pinning.rs` matches.
 
 - fix(deps): **`cookie` moves to 0.18.3, clearing `RUSTSEC-2026-0594`** — a
   medium (6.5) advisory published on 2026-11-23: private cookies took their
