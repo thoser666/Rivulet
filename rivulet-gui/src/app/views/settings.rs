@@ -1594,21 +1594,33 @@ impl RivuletApp {
             if let Some(status) = self.crash_report_status.clone() {
                 ui.small(status);
             }
-            // Deferred upload: every delivered report, newest first. The
-            // links come from the ledger, which lives in the queue file, so
-            // they outlive a restart — the last delivery's in-memory copy
-            // did not, and after a restart the report had no link anywhere.
-            // A row carries the delivery time and the report title, and the
-            // URL stays its tooltip: two reports of one day share the date,
-            // and two crashes of one build even share the title.
-            let delivered = self.crash_upload.queue().ledger();
-            if !delivered.is_empty() {
-                ui.label(self.tr("crash_upload_delivered_list"));
-                for entry in delivered.iter().rev() {
-                    ui.horizontal(|ui| {
-                        let delivered_at = time::OffsetDateTime::from_unix_timestamp(
-                            entry.delivered_unix as i64,
-                        )
+            // Deferred upload: every delivered report, newest first.
+            self.draw_crash_upload_delivered_list(ui);
+        }
+    }
+
+    /// Draw the delivered reports of the deferred upload, newest first.
+    ///
+    /// Split out of the crash-report section so a kittest test can render the
+    /// rows alone: the surrounding Settings page enumerates MIDI devices and
+    /// starts an update check on its first frame.
+    ///
+    /// The links come from the ledger, which lives in the queue file, so they
+    /// outlive a restart — the last delivery's in-memory copy did not, and
+    /// after a restart the report had no link anywhere. A row carries the
+    /// delivery time and the report title, and the URL stays its tooltip: two
+    /// reports of one day share the date, and two crashes of one build even
+    /// share the title.
+    pub(crate) fn draw_crash_upload_delivered_list(&self, ui: &mut egui::Ui) {
+        let delivered = self.crash_upload.queue().ledger();
+        if delivered.is_empty() {
+            return;
+        }
+        ui.label(self.tr("crash_upload_delivered_list"));
+        for entry in delivered.iter().rev() {
+            ui.horizontal(|ui| {
+                let delivered_at =
+                    time::OffsetDateTime::from_unix_timestamp(entry.delivered_unix as i64)
                         .ok()
                         .and_then(|at| {
                             at.format(time::macros::format_description!(
@@ -1617,45 +1629,42 @@ impl RivuletApp {
                             .ok()
                         })
                         .unwrap_or_default();
-                        ui.label(delivered_at);
-                        // Truncated instead of wrapped, so a long title does
-                        // not push the two buttons out of the column; an
-                        // entry written before the ledger kept a title falls
-                        // back to the host.
-                        let title = if entry.title.is_empty() {
-                            entry.host()
-                        } else {
-                            entry.title.as_str()
-                        };
-                        ui.add(egui::Label::new(title).truncate())
-                            .on_hover_text(entry.url.as_str());
-                        // Both buttons act only on a stored `https://` link:
-                        // the ledger is a file another process can write,
-                        // and opening a tampered path would start a program
-                        // instead of a report. A disabled button says why.
-                        let link_ok = entry.is_https();
-                        let copy = ui.add_enabled(
-                            link_ok,
-                            egui::Button::new(self.tr("crash_upload_copy_link")),
-                        );
-                        if copy.clicked() {
-                            ui.ctx().copy_text(entry.url.clone());
-                        }
-                        let open = ui.add_enabled(
-                            link_ok,
-                            egui::Button::new(self.tr("crash_upload_open_report")),
-                        );
-                        if open.clicked() {
-                            let _ = open::that(&entry.url);
-                        }
-                        if !link_ok {
-                            let why = self.tr("crash_upload_link_not_https");
-                            copy.on_disabled_hover_text(why);
-                            open.on_disabled_hover_text(why);
-                        }
-                    });
+                ui.label(delivered_at);
+                // Truncated instead of wrapped, so a long title does not push
+                // the two buttons out of the column; an entry written before
+                // the ledger kept a title falls back to the host.
+                let title = if entry.title.is_empty() {
+                    entry.host()
+                } else {
+                    entry.title.as_str()
+                };
+                ui.add(egui::Label::new(title).truncate())
+                    .on_hover_text(entry.url.as_str());
+                // Both buttons act only on a stored `https://` link: the
+                // ledger is a file another process can write, and opening a
+                // tampered path would start a program instead of a report. A
+                // disabled button says why.
+                let link_ok = entry.is_https();
+                let copy = ui.add_enabled(
+                    link_ok,
+                    egui::Button::new(self.tr("crash_upload_copy_link")),
+                );
+                if copy.clicked() {
+                    ui.ctx().copy_text(entry.url.clone());
                 }
-            }
+                let open = ui.add_enabled(
+                    link_ok,
+                    egui::Button::new(self.tr("crash_upload_open_report")),
+                );
+                if open.clicked() {
+                    let _ = open::that(&entry.url);
+                }
+                if !link_ok {
+                    let why = self.tr("crash_upload_link_not_https");
+                    copy.on_disabled_hover_text(why);
+                    open.on_disabled_hover_text(why);
+                }
+            });
         }
     }
 }

@@ -224,9 +224,7 @@ impl CrashUploadHost {
             .record_outcome(&attempt.id, &attempt.outcome, now_unix);
         self.save();
         self.event = Some(match &attempt.outcome {
-            UploadOutcome::Delivered { url } => CrashUploadEvent::Delivered {
-                url: url.clone(),
-            },
+            UploadOutcome::Delivered { url } => CrashUploadEvent::Delivered { url: url.clone() },
             UploadOutcome::Retry { .. } => CrashUploadEvent::Retry,
             UploadOutcome::Rejected { reason } => CrashUploadEvent::Rejected {
                 reason: reason.clone(),
@@ -507,6 +505,7 @@ fn now_unix() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui_kittest::kittest::Queryable;
     use rivulet_core::crash_upload::STATE_FILE_NAME;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
@@ -856,6 +855,82 @@ mod tests {
             0,
             "Escape must never upload the report"
         );
+    }
+
+    /// The Settings list is the only place a delivered report's link lives
+    /// after a restart, so a row that showed nothing but the date made two
+    /// reports of one day look identical. Driven through the real widget tree
+    /// from a seeded `upload-state.json`, so the assertions cover what a
+    /// screen reader and a screenshot see: a stored title, and the host for
+    /// an entry written before the ledger kept one.
+    #[test]
+    fn the_settings_rows_show_the_title_and_fall_back_to_the_host() {
+        let dir = TempDir::new("ledger-rows");
+        std::fs::write(
+            dir.path().join(STATE_FILE_NAME),
+            serde_json::json!({
+                "version": 1,
+                "consent": "ask",
+                "entries": [],
+                "ledger": [
+                    {
+                        "id": "9f2c4b1a7d3e",
+                        "title": "Crash report (panic) on v0.65.0-alpha.55",
+                        "delivered_unix": 1_800_000_000u64,
+                        "url": "https://example.invalid/reports/1",
+                    },
+                    {
+                        // An entry written before the ledger kept a title.
+                        "id": "5c0d8e2f4a1b",
+                        "delivered_unix": 1_800_003_600u64,
+                        "url": "https://legacy.invalid:8443/reports/2",
+                    },
+                ],
+                "declined": [],
+            })
+            .to_string(),
+        )
+        .expect("seed the ledger file");
+
+        let app = RivuletApp {
+            crash_upload: CrashUploadHost::load(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        let mut harness = egui_kittest::Harness::new_ui_state(
+            |ui: &mut egui::Ui, app: &mut RivuletApp| {
+                app.draw_crash_upload_delivered_list(ui);
+            },
+            app,
+        );
+        harness.set_size(egui::vec2(900.0, 400.0));
+        harness.run();
+
+        let root = harness.root();
+        assert!(
+            root.query_by_label("Uploaded reports").is_some(),
+            "the rows need their own label above them"
+        );
+        assert!(
+            root.query_by_label("Crash report (panic) on v0.65.0-alpha.55")
+                .is_some(),
+            "a stored title must label its row"
+        );
+        assert!(
+            root.query_by_label("legacy.invalid:8443").is_some(),
+            "an entry without a title must fall back to the host of its URL"
+        );
+        assert_eq!(
+            root.get_all_by_label("Copy link").count(),
+            2,
+            "each seeded delivery needs its own buttons"
+        );
+        assert_eq!(root.get_all_by_label("Open report").count(), 2);
+        for label in ["2027-01-15 08:00 UTC", "2027-01-15 09:00 UTC"] {
+            assert!(
+                root.query_by_label(label).is_some(),
+                "each row needs its own delivery time: {label}"
+            );
+        }
     }
 
     #[test]
