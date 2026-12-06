@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+- fix(crash-upload): **a waiting report that expires unsent no longer
+  disappears without a word.** Settings → Crash report now says how many
+  waiting reports expired unsent, and the queue file keeps their ids apart
+  from a deliberate decline; the crash record stays for the manual path.
 - fix(crash-upload): **expiry cannot strand a running attempt, an open
   dialog, or a clock that jumped.** A queued report past its month now
   expires only between attempts, so a delivery still reaches the ledger and

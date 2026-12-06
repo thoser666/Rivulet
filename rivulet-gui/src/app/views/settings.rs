@@ -1608,7 +1608,8 @@ impl RivuletApp {
     }
 
     /// Draw the reports of the deferred upload: the ones still waiting on a
-    /// decision or a retry, then the delivered links, then the last refusal.
+    /// decision or a retry, then the ones that expired unsent, then the
+    /// delivered links, then the last refusal.
     ///
     /// Without the waiting reports a crash that keeps failing is invisible:
     /// only the delivered links would be listed, so the first real failure
@@ -1628,6 +1629,16 @@ impl RivuletApp {
                 ui.add(egui::Label::new(entry.title.as_str()).truncate());
                 ui.small(self.crash_upload_waiting_text(entry));
             }
+        }
+        // A report past its month leaves the queue without a decision: its
+        // row would vanish without a word. The queue file keeps those ids
+        // apart from declined ones, so this names an expiry, not a "no".
+        let expired_unsent = self.crash_upload.queue().expired().len();
+        if expired_unsent > 0 {
+            ui.colored_label(
+                theme::StatusColors::for_ui(ui).warning,
+                self.tr_fmt("crash_upload_expired_unsent", &[expired_unsent.to_string()]),
+            );
         }
         self.draw_crash_upload_delivered_list(ui);
         if let Some(reason) = self.crash_upload.last_rejection() {

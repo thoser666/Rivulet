@@ -286,7 +286,8 @@ that cannot be sent is worse than silence.
 `crashes/upload-state.json`, next to the records and **not** in the eframe
 settings blob (that blob is written at shutdown, and a crash never gets
 there): `version: 1`, the consent, the queued entries, the ledger of
-delivered reports (id, title, URL, delivery time) and the declined ids. It
+delivered reports (id, title, URL, delivery time), the declined ids and the
+ids of reports that expired unsent. It
 is written atomically (temp file, `sync_all`, rename). A missing file is an
 empty queue; an unknown version or
 a file that does not parse loads empty and uploads nothing — a report body is
@@ -300,9 +301,11 @@ report until the next refusal, never written to disk.
 
 A queued report also **expires**: thirty days after the crash, not after the
 launch that offered it, the queued body and its slot go, whether or not a
-decision was made. The id is remembered, so a crash record that outlives the
-queue cannot offer the same report again, and the record itself stays for the
-manual path. The envelope's `created_unix` is the record's `timestamp_unix`,
+decision was made. The id is remembered as expired rather than declined, so a
+crash record that outlives the queue cannot offer the same report again, the
+record itself stays for the manual path, and **Settings → Crash report** can
+say the report expired unsent instead of implying a decision that never
+happened. The envelope's `created_unix` is the record's `timestamp_unix`,
 so an old crash is reported — and expires — as old, not as new.
 
 ### One id per defect

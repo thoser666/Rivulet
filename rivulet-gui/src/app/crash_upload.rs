@@ -1205,6 +1205,90 @@ mod tests {
         );
     }
 
+    /// A waiting report that expires unsent must not vanish without a word:
+    /// the section names the expiry, so the empty list is explained.
+    #[test]
+    fn the_settings_section_says_a_report_expired_unsent() {
+        let dir = TempDir::new("expired-row");
+        std::fs::write(
+            dir.path().join(STATE_FILE_NAME),
+            serde_json::json!({
+                "version": 1,
+                "consent": "ask",
+                "entries": [],
+                "ledger": [],
+                "declined": [],
+                "expired": ["9f2c4b1a7d3e"],
+            })
+            .to_string(),
+        )
+        .expect("seed the queue file");
+        let app = RivuletApp {
+            crash_upload: CrashUploadHost::load(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        let mut harness = egui_kittest::Harness::new_ui_state(
+            |ui: &mut egui::Ui, app: &mut RivuletApp| {
+                app.draw_crash_upload_reports(ui);
+            },
+            app,
+        );
+        harness.set_size(egui::vec2(900.0, 400.0));
+        harness.run();
+        assert!(
+            harness
+                .root()
+                .query_by_label_contains("Expired unsent")
+                .is_some(),
+            "an expired waiting report must be named instead of vanishing"
+        );
+        assert!(
+            harness
+                .root()
+                .query_by_label_contains("1 waiting report")
+                .is_some(),
+            "the note must say how many reports expired unsent"
+        );
+    }
+
+    /// A deliberate decline is not an expiry: the section must not claim a
+    /// report expired when the user said no.
+    #[test]
+    fn a_decline_is_not_reported_as_an_expiry() {
+        let dir = TempDir::new("declined-row");
+        std::fs::write(
+            dir.path().join(STATE_FILE_NAME),
+            serde_json::json!({
+                "version": 1,
+                "consent": "ask",
+                "entries": [],
+                "ledger": [],
+                "declined": ["9f2c4b1a7d3e"],
+            })
+            .to_string(),
+        )
+        .expect("seed the queue file");
+        let app = RivuletApp {
+            crash_upload: CrashUploadHost::load(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        let mut harness = egui_kittest::Harness::new_ui_state(
+            |ui: &mut egui::Ui, app: &mut RivuletApp| {
+                app.draw_crash_upload_reports(ui);
+            },
+            app,
+        );
+        harness.set_size(egui::vec2(900.0, 400.0));
+        harness.run();
+        assert!(
+            harness
+                .root()
+                .query_by_label_contains("Expired unsent")
+                .is_none(),
+            "a decline must not read as an expiry"
+        );
+    }
+
     /// A sender that never returns must not park the report: after the
     /// deadline the attempt counts as a retry, the slot frees and the late
     /// answer is dropped instead of applied twice.
@@ -1500,7 +1584,11 @@ mod tests {
             host.dialog().is_none(),
             "an expired report must not be offered: the expiry has to run before show_dialog"
         );
-        assert_eq!(host.queue().declined(), ["9f2c4b1a7d3e"].as_slice());
+        assert_eq!(host.queue().expired(), ["9f2c4b1a7d3e"].as_slice());
+        assert!(
+            host.queue().declined().is_empty(),
+            "an expiry must not be recorded as a decline"
+        );
         let raw = std::fs::read_to_string(dir.path().join(STATE_FILE_NAME)).expect("read");
         assert!(
             !raw.contains("## Crash report"),

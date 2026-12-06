@@ -89,6 +89,9 @@ pub const MAX_LEDGER_ENTRIES: usize = 32;
 /// How many declined ids are remembered, newest kept.
 pub const MAX_DECLINED_IDS: usize = 32;
 
+/// How many expired-unsent ids are remembered, newest kept.
+pub const MAX_EXPIRED_IDS: usize = 32;
+
 /// How many reports are queued at once, newest kept.
 pub const MAX_QUEUE_ENTRIES: usize = 16;
 
@@ -463,6 +466,10 @@ struct StateFile {
     /// Ids the user declined, newest last.
     #[serde(default)]
     declined: Vec<String>,
+    /// Ids whose queued body expired unsent, newest last. Kept apart from
+    /// `declined`: an expiry is not a decision, and Settings has to say so.
+    #[serde(default)]
+    expired: Vec<String>,
 }
 
 /// Only the version, so an unknown format is recognized before its fields
@@ -482,6 +489,7 @@ pub struct UploadQueue {
     entries: Vec<UploadEntry>,
     ledger: Vec<LedgerEntry>,
     declined: Vec<String>,
+    expired: Vec<String>,
     /// Attempts started in this launch, for [`MAX_ATTEMPTS_PER_LAUNCH`].
     /// Not persisted: a launch is a session, not a file.
     attempts_this_launch: u8,
@@ -540,6 +548,7 @@ impl UploadQueue {
             entries: self.entries.clone(),
             ledger: self.ledger.clone(),
             declined: self.declined.clone(),
+            expired: self.expired.clone(),
         };
         let json = serde_json::to_string_pretty(&state)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
@@ -560,8 +569,9 @@ impl UploadQueue {
     /// Offer one envelope to the queue.
     ///
     /// The three dedupe scopes in one place: an id already queued
-    /// ([`Enqueue::Duplicate`]), an id already delivered (the ledger) and an
-    /// id the user declined. Consent is applied here as well, so a caller
+    /// ([`Enqueue::Duplicate`]), an id already delivered (the ledger), and an
+    /// id the user declined or whose queued report expired unsent. Consent is
+    /// applied here as well, so a caller
     /// cannot queue under [`Consent::Never`] by forgetting to check.
     pub fn enqueue(&mut self, envelope: CrashEnvelope) -> Enqueue {
         if envelope.bytes() > MAX_ENVELOPE_BYTES {
@@ -714,9 +724,11 @@ impl UploadQueue {
     /// Expiry is about the text on disk: the body goes whether the report was
     /// offered, granted or never decided, and the entry leaves the queue so a
     /// dead report does not hold one of [`MAX_QUEUE_ENTRIES`] slots. The id is
-    /// remembered as declined, so a crash record that outlives its queued
-    /// report cannot queue it again. The crash record itself is never touched
-    /// here — it is the manual path's copy.
+    /// remembered as expired, not as declined, so a crash record that outlives
+    /// its queued report cannot queue it again, and Settings can say the
+    /// report expired unsent instead of implying a decision that never
+    /// happened. The crash record itself is never touched here — it is the
+    /// manual path's copy.
     ///
     /// A `created_unix` more than [`MAX_CLOCK_SKEW_SECONDS`] in the future is
     /// not an age at all — it is a clock that jumped — so the report expires
@@ -739,7 +751,7 @@ impl UploadQueue {
             !stale
         });
         for id in &expired {
-            self.remember_declined(id);
+            self.remember_expired(id);
         }
         !expired.is_empty()
     }
@@ -764,6 +776,14 @@ impl UploadQueue {
         &self.declined
     }
 
+    /// The ids whose queued report expired unsent, oldest first.
+    ///
+    /// Kept apart from [`Self::declined`] so a caller can say a report expired
+    /// instead of implying the user decided against it.
+    pub fn expired(&self) -> &[String] {
+        &self.expired
+    }
+
     /// How many attempts this launch has made.
     pub fn attempts_this_launch(&self) -> u8 {
         self.attempts_this_launch
@@ -773,6 +793,7 @@ impl UploadQueue {
         self.entries.iter().any(|entry| entry.id == id)
             || self.ledger.iter().any(|entry| entry.id == id)
             || self.declined.iter().any(|known| known.as_str() == id)
+            || self.expired.iter().any(|known| known.as_str() == id)
     }
 
     fn remember_declined(&mut self, id: &str) {
@@ -783,12 +804,21 @@ impl UploadQueue {
         trim_start(&mut self.declined, MAX_DECLINED_IDS);
     }
 
+    fn remember_expired(&mut self, id: &str) {
+        if self.expired.iter().any(|known| known.as_str() == id) {
+            return;
+        }
+        self.expired.push(id.to_owned());
+        trim_start(&mut self.expired, MAX_EXPIRED_IDS);
+    }
+
     fn from_state(state: StateFile) -> Self {
         let mut queue = Self {
             consent: state.consent,
             entries: Vec::new(),
             ledger: state.ledger,
             declined: state.declined,
+            expired: state.expired,
             attempts_this_launch: 0,
         };
         // An older file can still hold an abandoned entry: it has no body and
@@ -804,6 +834,7 @@ impl UploadQueue {
         // kept, like the crash records themselves.
         trim_start(&mut queue.ledger, MAX_LEDGER_ENTRIES);
         trim_start(&mut queue.declined, MAX_DECLINED_IDS);
+        trim_start(&mut queue.expired, MAX_EXPIRED_IDS);
         trim_start(&mut queue.entries, MAX_QUEUE_ENTRIES);
         queue
     }
@@ -1399,7 +1430,11 @@ mod tests {
             queue.entries().is_empty(),
             "the queued text must go, so it cannot hold a slot or be sent"
         );
-        assert_eq!(queue.declined(), [id.clone()].as_slice());
+        assert_eq!(queue.expired(), [id.clone()].as_slice());
+        assert!(
+            queue.declined().is_empty(),
+            "an expiry is not a decline: the user decided nothing"
+        );
         assert_eq!(
             queue.due(created.saturating_add(MAX_QUEUE_AGE_SECONDS + 1)),
             None
@@ -1438,7 +1473,8 @@ mod tests {
         queue.entries[0].created_unix = seen.saturating_add(365 * 24 * 60 * 60);
         assert!(queue.expire_stale(seen));
         assert!(queue.entries().is_empty());
-        assert_eq!(queue.declined(), [id].as_slice());
+        assert_eq!(queue.expired(), [id].as_slice());
+        assert!(queue.declined().is_empty());
     }
 
     #[test]
@@ -1454,7 +1490,11 @@ mod tests {
             loaded.entries().is_empty(),
             "a month-old body must not be loadable into the queue"
         );
-        assert_eq!(loaded.declined(), [id].as_slice());
+        assert_eq!(loaded.expired(), [id].as_slice());
+        assert!(
+            loaded.declined().is_empty(),
+            "loading an expiry must not record a decline"
+        );
         let raw = std::fs::read_to_string(dir.path().join(STATE_FILE_NAME)).expect("read");
         assert!(
             !raw.contains("\"body\": \"old\""),
@@ -1650,11 +1690,58 @@ mod tests {
         assert_eq!(loaded.entries(), queue.entries());
         assert_eq!(loaded.ledger(), queue.ledger());
         assert_eq!(loaded.declined(), queue.declined());
+        assert_eq!(loaded.expired(), queue.expired());
         assert_eq!(
             loaded.attempts_this_launch(),
             0,
             "the per-launch budget must not be inherited from a file"
         );
+    }
+
+    #[test]
+    fn an_expiry_is_not_a_decline_in_the_file() {
+        let dir = TempDir::new("expired-declined");
+        let mut queue = queued("expired-declined");
+        let id = queue.entries()[0].id.clone();
+        let created = queue.entries()[0].created_unix;
+
+        queue.decline("declined-on-purpose");
+        queue.entries[0].created_unix = created.saturating_sub(MAX_QUEUE_AGE_SECONDS + 1);
+        assert!(queue.expire_stale(created));
+
+        assert_eq!(queue.declined(), ["declined-on-purpose"].as_slice());
+        assert_eq!(queue.expired(), [id.clone()].as_slice());
+        assert_eq!(
+            queue.enqueue(envelope("expired-declined")),
+            Enqueue::Duplicate,
+            "an expired report must not be queued again"
+        );
+
+        queue.save(dir.path()).expect("save");
+        let raw = std::fs::read_to_string(dir.path().join(STATE_FILE_NAME)).expect("read");
+        assert!(
+            raw.contains("\"expired\""),
+            "the file must name the expiry, not fold it into `declined`: {raw}"
+        );
+        let loaded = UploadQueue::load(dir.path());
+        assert_eq!(loaded.declined(), ["declined-on-purpose"].as_slice());
+        assert_eq!(loaded.expired(), [id].as_slice());
+    }
+
+    #[test]
+    fn a_queue_file_without_the_expired_ids_still_loads() {
+        // The field is new: a file from before it keeps its declines and loads
+        // with an empty expiry list instead of being treated as corrupt.
+        let dir = TempDir::new("legacy-expired");
+        std::fs::write(
+            dir.path().join(STATE_FILE_NAME),
+            r#"{"version":1,"consent":"ask","entries":[],"ledger":[],"declined":["abc"]}"#,
+        )
+        .expect("write the older file");
+        let queue = UploadQueue::load(dir.path());
+        assert_eq!(queue.declined(), ["abc"].as_slice());
+        assert!(queue.expired().is_empty());
+        assert_eq!(queue.consent(), Consent::Ask);
     }
 
     #[test]
