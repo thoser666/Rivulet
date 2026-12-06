@@ -298,6 +298,13 @@ crash is not offered again; its crash record stays, so the manual path
 still has it, and the service's reason is shown in Settings → Crash
 report until the next refusal, never written to disk.
 
+A queued report also **expires**: thirty days after the crash, not after the
+launch that offered it, the queued body and its slot go, whether or not a
+decision was made. The id is remembered, so a crash record that outlives the
+queue cannot offer the same report again, and the record itself stays for the
+manual path. The envelope's `created_unix` is the record's `timestamp_unix`,
+so an old crash is reported — and expires — as old, not as new.
+
 ### One id per defect
 
 The id is `sha256(len(title) ‖ title ‖ len(body) ‖ body ‖ len(version) ‖

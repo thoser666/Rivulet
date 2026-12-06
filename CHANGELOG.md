@@ -1,5 +1,16 @@
 ## [Unreleased]
 
+- fix(crash-upload): **a queued report expires after 30 days and carries the
+  crash's own time.** The queue kept every queued body on disk until it was
+  delivered or declined, and stamped `created_unix` with the launch that
+  offered it, so a report found a week after the crash looked a week younger
+  and a body nobody ever sent stayed forever. A queued report now expires 30
+  days after the crash: the queued text and its slot go, the id is remembered
+  so the crash record cannot queue it again, and the record itself stays for
+  the manual path. The envelope's `created_unix` is the record's
+  `timestamp_unix`, not the offering launch's clock, and loading a queue file
+  rewrites it without the expired bodies.
+
 - feat(crash-upload): **a build can carry a crash-report sender.** The queue,
   the consent dialog and the retry policy existed without anything on the
   wire. `rivulet-core/src/crash_upload_http.rs` now sends one

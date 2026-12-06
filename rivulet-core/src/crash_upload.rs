@@ -41,6 +41,12 @@
 //! read the records anyway. [`STATE_VERSION`] leaves room for a different
 //! answer later without guessing at the file's contents.
 //!
+//! A queued body also ages out: thirty days after the crash
+//! ([`MAX_QUEUE_AGE_SECONDS`]) the queued text goes, whether or not anyone
+//! decided about it. The crash record stays, so the manual path still has
+//! the only copy that matters, and the id is remembered so that record cannot
+//! put the same report back in the queue.
+//!
 //! Uploading and opening a public issue are **alternatives, not steps**: a
 //! delivered report is reported by URL, and filing an issue stays the manual,
 //! reviewed path. Nothing here files an issue, and nothing opens a browser.
@@ -85,6 +91,13 @@ pub const MAX_DECLINED_IDS: usize = 32;
 
 /// How many reports are queued at once, newest kept.
 pub const MAX_QUEUE_ENTRIES: usize = 16;
+
+/// How long a queued report may wait before it expires locally, in seconds.
+///
+/// Thirty days after the crash, not after the launch that offered it: a
+/// report found late must not get a fresh month. What expires is the queued
+/// text and its slot; the crash record and the manual path are untouched.
+pub const MAX_QUEUE_AGE_SECONDS: u64 = 30 * 24 * 60 * 60;
 
 /// A `next_attempt_at` this far past `now` is treated as `now`.
 ///
@@ -481,7 +494,10 @@ impl UploadQueue {
     /// [`STATE_VERSION`] is left untouched and loads as empty. A file that
     /// does not parse is renamed to `upload-state.json.corrupt-<ts>` and loads
     /// as empty — a report body is never deleted because a parser failed, and
-    /// nothing is uploaded from a file that could not be read.
+    /// nothing is uploaded from a file that could not be read. A file that
+    /// loads also expires its old reports (see [`Self::expire_stale`]) and is
+    /// rewritten without their bodies, so a body past
+    /// [`MAX_QUEUE_AGE_SECONDS`] does not wait for the next unrelated save.
     pub fn load(directory: &Path) -> Self {
         let path = directory.join(STATE_FILE_NAME);
         let Ok(raw) = std::fs::read_to_string(&path) else {
@@ -493,7 +509,17 @@ impl UploadQueue {
             }
         }
         match serde_json::from_str::<StateFile>(&raw) {
-            Ok(state) => Self::from_state(state),
+            Ok(state) => {
+                let mut queue = Self::from_state(state);
+                if queue.expire_stale(now_unix()) {
+                    // The point of the expiry is the text on disk: drop it
+                    // here instead of on the next unrelated save. A failed
+                    // save leaves the longer file behind, and the next load
+                    // expires it again.
+                    let _ = queue.save(directory);
+                }
+                queue
+            }
             Err(_) => {
                 let aside = directory.join(format!("{STATE_FILE_NAME}.corrupt-{}", now_unix()));
                 let _ = std::fs::rename(&path, aside);
@@ -683,6 +709,36 @@ impl UploadQueue {
         }
     }
 
+    /// Drop the queued reports older than [`MAX_QUEUE_AGE_SECONDS`].
+    ///
+    /// Expiry is about the text on disk: the body goes whether the report was
+    /// offered, granted or never decided, and the entry leaves the queue so a
+    /// dead report does not hold one of [`MAX_QUEUE_ENTRIES`] slots. The id is
+    /// remembered as declined, so a crash record that outlives its queued
+    /// report cannot queue it again. The crash record itself is never touched
+    /// here — it is the manual path's copy.
+    ///
+    /// An attempt already on the wire is not cancelled: its envelope was
+    /// handed over before this ran, and its answer finds no entry, which
+    /// [`Self::record_outcome`] already ignores.
+    ///
+    /// Returns whether anything was dropped, so a caller can persist.
+    pub fn expire_stale(&mut self, now_unix: u64) -> bool {
+        let before = self.entries.len();
+        let mut expired = Vec::new();
+        self.entries.retain(|entry| {
+            let stale = now_unix.saturating_sub(entry.created_unix) > MAX_QUEUE_AGE_SECONDS;
+            if stale {
+                expired.push(entry.id.clone());
+            }
+            !stale
+        });
+        for id in &expired {
+            self.remember_declined(id);
+        }
+        self.entries.len() != before
+    }
+
     /// The recorded consent decision.
     pub fn consent(&self) -> Consent {
         self.consent
@@ -850,7 +906,7 @@ mod tests {
             body: body.to_owned(),
             app_version: VERSION.to_owned(),
             platform: "linux".to_owned(),
-            created_unix: 1_790_000_000,
+            created_unix: now_unix(),
             redacted_stream_urls: 0,
             redacted_home_paths: 0,
         }
@@ -1305,6 +1361,64 @@ mod tests {
             "an abandoned entry must not take a queue slot"
         );
         assert_eq!(reloaded.declined(), [id].as_slice());
+    }
+
+    #[test]
+    fn a_queued_report_expires_after_thirty_days() {
+        let dir = TempDir::new("expiry");
+        let mut queue = queued("expires");
+        let id = queue.entries()[0].id.clone();
+        let created = queue.entries()[0].created_unix;
+
+        assert!(
+            !queue.expire_stale(created.saturating_add(MAX_QUEUE_AGE_SECONDS)),
+            "thirty days is the deadline, not the first expired second"
+        );
+        assert_eq!(queue.entries().len(), 1);
+
+        assert!(queue.expire_stale(created.saturating_add(MAX_QUEUE_AGE_SECONDS + 1)));
+        assert!(
+            queue.entries().is_empty(),
+            "the queued text must go, so it cannot hold a slot or be sent"
+        );
+        assert_eq!(queue.declined(), [id.clone()].as_slice());
+        assert_eq!(
+            queue.due(created.saturating_add(MAX_QUEUE_AGE_SECONDS + 1)),
+            None
+        );
+
+        queue.save(dir.path()).expect("save");
+        let raw = std::fs::read_to_string(dir.path().join(STATE_FILE_NAME)).expect("read");
+        assert!(
+            !raw.contains("\"body\": \"expires\""),
+            "an expired body must not stay in the queue file: {raw}"
+        );
+        assert_eq!(
+            queue.enqueue(envelope("expires")),
+            Enqueue::Duplicate,
+            "the crash record that outlives the queue must not put it back"
+        );
+    }
+
+    #[test]
+    fn loading_expires_a_body_past_its_month_and_rewrites_the_file() {
+        let dir = TempDir::new("expiry-load");
+        let mut queue = queued("old");
+        let id = queue.entries()[0].id.clone();
+        queue.entries[0].created_unix = now_unix().saturating_sub(MAX_QUEUE_AGE_SECONDS + 1);
+        queue.save(dir.path()).expect("save");
+
+        let loaded = UploadQueue::load(dir.path());
+        assert!(
+            loaded.entries().is_empty(),
+            "a month-old body must not be loadable into the queue"
+        );
+        assert_eq!(loaded.declined(), [id].as_slice());
+        let raw = std::fs::read_to_string(dir.path().join(STATE_FILE_NAME)).expect("read");
+        assert!(
+            !raw.contains("\"body\": \"old\""),
+            "loading must persist the shorter file, not only drop it in memory: {raw}"
+        );
     }
 
     #[test]

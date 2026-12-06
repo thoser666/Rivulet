@@ -10920,6 +10920,18 @@ fn on_file_dialog_cancelled() {
 
 #[cfg(test)]
 mod tests {
+    /// A crash time comfortably inside the queue's 30-day window.
+    ///
+    /// The queue expires a report by the crash's own time, so a fixture with
+    /// a fixed date would stop being offered once that date is a month old.
+    fn recent_crash_time() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("the clock must be after the epoch")
+            .as_secs()
+            .saturating_sub(60)
+    }
+
     /// The GUI sources as one text: the per-view modules first (sorted by name),
     /// then `src/app.rs`. The drawing code now lives in `src/app/views`, so the
     /// source contracts below read all of it; the order is fixed so
@@ -11205,10 +11217,10 @@ mod tests {
     #[test]
     fn every_crash_of_a_loop_is_offered() {
         let dir = tempfile::tempdir().expect("temp dir");
-        for (index, timestamp) in [1_700_000_000u64, 1_700_000_001, 1_700_000_002]
-            .into_iter()
-            .enumerate()
-        {
+        // Recent, because the queue expires a report by the crash's own time:
+        // a loop whose records are older than that is no longer offered.
+        let base = recent_crash_time();
+        for (index, timestamp) in [base, base + 1, base + 2].into_iter().enumerate() {
             let record = rivulet_core::CrashRecord {
                 timestamp_unix: timestamp,
                 location: "rivulet_core::capture::run:412".to_owned(),
@@ -11246,9 +11258,11 @@ mod tests {
     #[test]
     fn a_declined_crash_survives_another_reports_delivery() {
         let dir = tempfile::tempdir().expect("temp dir");
+        // Recent, because the queue expires a report by the crash's own time.
+        let base = recent_crash_time();
         for (timestamp_unix, message) in [
-            (1_700_000_000u64, "the delivered crash"),
-            (1_700_000_001, "the declined crash"),
+            (base, "the delivered crash"),
+            (base + 1, "the declined crash"),
         ] {
             let record = rivulet_core::CrashRecord {
                 timestamp_unix,

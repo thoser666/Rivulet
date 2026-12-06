@@ -219,6 +219,7 @@ impl CrashUploadHost {
     /// dialog and start the next due attempt, at most one in flight.
     pub(crate) fn pump(&mut self, now_unix: u64) {
         self.poll(now_unix);
+        self.expire_stale(now_unix);
         self.show_dialog();
         self.start_due(now_unix);
     }
@@ -232,6 +233,20 @@ impl CrashUploadHost {
     fn save(&mut self) {
         if let Err(error) = self.queue.save(&self.directory) {
             tracing::warn!(%error, "Could not save the crash-upload queue");
+        }
+    }
+
+    /// Drop the queued text of reports older than
+    /// `rivulet_core::crash_upload::MAX_QUEUE_AGE_SECONDS`.
+    ///
+    /// After the poll, so a finished attempt is recorded before its entry can
+    /// expire, and before `show_dialog`, so a report past its month is never
+    /// offered. The crash records stay on disk: they are the manual path's
+    /// copy, and expiring a queued body is not deleting the crash.
+    fn expire_stale(&mut self, now_unix: u64) {
+        if self.queue.expire_stale(now_unix) {
+            tracing::debug!("Expired a queued crash report past its month");
+            self.save();
         }
     }
 
@@ -469,14 +484,16 @@ impl RivuletApp {
             let version = env!("CARGO_PKG_VERSION");
             let platform = rivulet_core::telemetry::platform_code();
             let home = dirs::home_dir();
-            let created_unix = now_unix();
             for (timestamp_unix, report) in &reports {
+                // The envelope's time is the crash's own, not this launch's:
+                // a report offered days after the crash must not look days
+                // younger, and the queue expires by that time.
                 let envelope = CrashEnvelope::from_report(
                     report,
                     version,
                     platform,
                     home.as_deref(),
-                    created_unix,
+                    *timestamp_unix,
                 );
                 if let Some(envelope) = envelope {
                     // Remember which record the id belongs to: a delivery
@@ -660,6 +677,7 @@ mod tests {
     struct FakeTransport {
         calls: Arc<AtomicUsize>,
         bodies: Arc<Mutex<Vec<String>>>,
+        created: Arc<Mutex<Vec<u64>>>,
         reply: UploadOutcome,
     }
 
@@ -668,8 +686,14 @@ mod tests {
             Self {
                 calls: calls.clone(),
                 bodies: Arc::new(Mutex::new(Vec::new())),
+                created: Arc::new(Mutex::new(Vec::new())),
                 reply,
             }
+        }
+
+        /// The `created_unix` of every envelope this transport received.
+        fn created_handle(&self) -> Arc<Mutex<Vec<u64>>> {
+            self.created.clone()
         }
     }
 
@@ -680,6 +704,10 @@ mod tests {
                 .lock()
                 .expect("lock the recorded bodies")
                 .push(envelope.body.clone());
+            self.created
+                .lock()
+                .expect("lock the recorded times")
+                .push(envelope.created_unix);
             self.reply.clone()
         }
     }
@@ -773,8 +801,14 @@ mod tests {
         assert_eq!(host.queue().entries()[0].attempts, 0);
     }
 
-    /// A queue file with one entry in `state` that carries `body`.
+    /// A queue file with one entry in `state` that carries `body`, created
+    /// at [`NOW`].
     fn queue_file(state: &str, body: &str) -> String {
+        queue_file_created(state, body, NOW)
+    }
+
+    /// A queue file with one entry in `state`, created at `created_unix`.
+    fn queue_file_created(state: &str, body: &str, created_unix: u64) -> String {
         serde_json::json!({
             "version": 1,
             "consent": "ask",
@@ -784,7 +818,7 @@ mod tests {
                 "body": body,
                 "app_version": VERSION,
                 "platform": "linux",
-                "created_unix": NOW,
+                "created_unix": created_unix,
                 "redacted_stream_urls": 0,
                 "redacted_home_paths": 0,
                 "state": state,
@@ -1404,5 +1438,82 @@ mod tests {
         }
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert_eq!(host.queue().ledger().len(), 2);
+    }
+
+    /// A queued body past its month must not wait for a delivery or a
+    /// decision: the pump expires it and writes the shorter file, and the
+    /// crash record stays for the manual path.
+    #[test]
+    fn a_report_past_its_month_expires_and_its_body_leaves_the_file() {
+        let dir = TempDir::new("expired");
+        let created = NOW.saturating_sub(rivulet_core::crash_upload::MAX_QUEUE_AGE_SECONDS + 1);
+        std::fs::write(
+            dir.path().join(STATE_FILE_NAME),
+            queue_file_created("pending", "## Crash report\n\nold\n", created),
+        )
+        .expect("seed the queue file");
+        let mut host = CrashUploadHost::load(dir.path().to_path_buf());
+
+        let after = created.saturating_add(rivulet_core::crash_upload::MAX_QUEUE_AGE_SECONDS + 1);
+        host.pump(after);
+        assert!(
+            host.queue().entries().is_empty(),
+            "an expired report must leave the queue, not wait forever"
+        );
+        assert_eq!(host.queue().declined().len(), 1);
+        assert!(
+            host.dialog().is_none(),
+            "an expired report must not be offered"
+        );
+        let raw = std::fs::read_to_string(dir.path().join(STATE_FILE_NAME)).expect("read");
+        assert!(
+            !raw.contains("## Crash report"),
+            "the pump must persist the expired body's removal: {raw}"
+        );
+    }
+
+    /// The envelope's time is the crash's, not the launch's: the queue
+    /// expires by it, so a report found days later must not get a fresh month.
+    #[test]
+    fn a_report_carries_the_crash_time_not_the_launch_time() {
+        let (dir, mut host) = host("crash-time");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let transport = FakeTransport::new(&calls, delivered());
+        let created = transport.created_handle();
+        host.install_transport(Box::new(transport));
+
+        let crash_time = NOW - 3 * 24 * 60 * 60;
+        let mut app = RivuletApp {
+            crash_upload: host,
+            crash_record_dir: dir.path().to_path_buf(),
+            crash_record_pending: vec![rivulet_core::crash_record::CrashRecord {
+                timestamp_unix: crash_time,
+                location: "src/main.rs:1".to_owned(),
+                message: "boom".to_owned(),
+                backtrace: Vec::new(),
+            }],
+            ..Default::default()
+        };
+        app.reconcile_crash_upload();
+        let id = app
+            .crash_upload
+            .dialog()
+            .expect("a dialog for the pending record")
+            .id
+            .clone();
+        app.crash_upload.accept(&id, NOW);
+
+        for _ in 0..10_000 {
+            app.reconcile_crash_upload();
+            if !created.lock().expect("lock the times").is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            created.lock().expect("lock the times").as_slice(),
+            [crash_time],
+            "the envelope must carry the crash's own time, not the offering launch's"
+        );
     }
 }
