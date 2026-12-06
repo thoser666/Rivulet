@@ -91,8 +91,6 @@ pub(crate) struct CrashUploadHost {
     rx: Option<Receiver<Attempt>>,
     /// The last finished attempt, until the app takes it.
     event: Option<CrashUploadEvent>,
-    /// Where the last delivered report lives, for the link buttons.
-    delivered_url: Option<String>,
     /// Whether the previous crash was already offered in this launch.
     offered: bool,
 }
@@ -146,11 +144,6 @@ impl CrashUploadHost {
     /// The dialog currently offered, if any.
     pub(crate) fn dialog(&self) -> Option<&ConsentDialog> {
         self.dialog.as_ref()
-    }
-
-    /// Where the last delivered report lives, for `Copy link` / `Open report`.
-    pub(crate) fn delivered_url(&self) -> Option<&str> {
-        self.delivered_url.as_deref()
     }
 
     /// The recorded consent decision.
@@ -231,10 +224,9 @@ impl CrashUploadHost {
             .record_outcome(&attempt.id, &attempt.outcome, now_unix);
         self.save();
         self.event = Some(match &attempt.outcome {
-            UploadOutcome::Delivered { url } => {
-                self.delivered_url = Some(url.clone());
-                CrashUploadEvent::Delivered { url: url.clone() }
-            }
+            UploadOutcome::Delivered { url } => CrashUploadEvent::Delivered {
+                url: url.clone(),
+            },
             UploadOutcome::Retry { .. } => CrashUploadEvent::Retry,
             UploadOutcome::Rejected { reason } => CrashUploadEvent::Rejected {
                 reason: reason.clone(),
@@ -759,10 +751,14 @@ mod tests {
             other => panic!("expected a delivery, got {other:?}"),
         }
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert_eq!(host.delivered_url(), Some(DELIVERED_URL));
         assert!(host.queue().entries().is_empty(), "a delivery is not due");
         assert_eq!(host.queue().ledger().len(), 1);
         assert_eq!(host.queue().ledger()[0].id, id);
+        assert_eq!(
+            host.queue().ledger()[0].url,
+            DELIVERED_URL,
+            "the ledger is what the settings list shows after a restart"
+        );
 
         let raw = std::fs::read_to_string(dir.path().join(STATE_FILE_NAME)).expect("read");
         assert!(

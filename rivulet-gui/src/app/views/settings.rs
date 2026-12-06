@@ -1594,18 +1594,31 @@ impl RivuletApp {
             if let Some(status) = self.crash_report_status.clone() {
                 ui.small(status);
             }
-            // Deferred upload: the delivered report's link. Two explicit
-            // buttons instead of opening the browser on delivery — the upload
-            // is the whole flow, and opening the report is a separate click.
-            if let Some(url) = self.crash_upload.delivered_url().map(str::to_owned) {
-                ui.horizontal(|ui| {
-                    if ui.button(self.tr("crash_upload_copy_link")).clicked() {
-                        ui.ctx().copy_text(url.clone());
-                    }
-                    if ui.button(self.tr("crash_upload_open_report")).clicked() {
-                        let _ = open::that(&url);
-                    }
-                });
+            // Deferred upload: every delivered report, newest first. The
+            // links come from the ledger, which lives in the queue file, so
+            // they outlive a restart — the last delivery's in-memory copy
+            // did not, and after a restart the report had no link anywhere.
+            // The date is the label and the URL the tooltip, because a URL
+            // does not fit the settings column.
+            let delivered = self.crash_upload.queue().ledger();
+            if !delivered.is_empty() {
+                ui.label(self.tr("crash_upload_delivered_list"));
+                for entry in delivered.iter().rev() {
+                    ui.horizontal(|ui| {
+                        let date = time::OffsetDateTime::from_unix_timestamp(
+                            entry.delivered_unix as i64,
+                        )
+                        .map(|delivered_at| delivered_at.date().to_string())
+                        .unwrap_or_default();
+                        ui.label(date).on_hover_text(entry.url.as_str());
+                        if ui.button(self.tr("crash_upload_copy_link")).clicked() {
+                            ui.ctx().copy_text(entry.url.clone());
+                        }
+                        if ui.button(self.tr("crash_upload_open_report")).clicked() {
+                            let _ = open::that(&entry.url);
+                        }
+                    });
+                }
             }
         }
     }
