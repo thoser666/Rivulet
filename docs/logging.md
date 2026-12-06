@@ -264,11 +264,12 @@ decision, the queue and every attempt therefore belong to the *next* launch.
 
 ### Consent, per report
 
-When a build has a transport installed, the launch that finds a record offers
-one dialog: the title "Crash report from the previous session", the exact
-body a sender would receive (the same string the manual path copies), its
-size, the counts of replaced stream URLs and home paths, and `Keep local` /
-`Upload` / `Don't ask again`. There is no `Always`: a permanent yes given
+When a build has a transport installed, the launch that finds records
+offers one dialog per report, one at a time: the title "Crash report from
+the previous session", the exact body a sender would receive (the same
+string the manual path copies), its size, the counts of replaced stream
+URLs and home paths, and `Keep local` / `Upload` / `Don't ask again`.
+There is no `Always`: a permanent yes given
 before the first report was ever delivered is a decision on a promise, and
 the per-id decision already makes asking cheap — the same crash is never
 asked twice. `Don't ask again` drops every queued report body immediately; a
@@ -281,14 +282,17 @@ that cannot be sent is worse than silence.
 `crashes/upload-state.json`, next to the records and **not** in the eframe
 settings blob (that blob is written at shutdown, and a crash never gets
 there): `version: 1`, the consent, the queued entries, the ledger of
-delivered ids and the declined ids. It is written atomically (temp file,
-`sync_all`, rename). A missing file is an empty queue; an unknown version or
+delivered reports (id, title, URL, delivery time) and the declined ids. It
+is written atomically (temp file, `sync_all`, rename). A missing file is an
+empty queue; an unknown version or
 a file that does not parse loads empty and uploads nothing — a report body is
 never deleted because a parser failed, and the unreadable file is renamed
 aside as `upload-state.json.corrupt-<ts>`. The file carries the same redacted
 body a sender would receive, never a raw record, a log path or a token. A
-rejected report keeps its id and title for the manual path, drops its body,
-and the service's reason is shown once and never written to disk.
+rejected report drops its queued body and remembers its id, so the same
+crash is not offered again; its crash record stays, so the manual path
+still has it, and the service's reason is shown once and never written to
+disk.
 
 ### One id per defect
 
@@ -301,8 +305,8 @@ the same URL when the service already has it — so a retry after a lost
 response cannot duplicate a report. The id is never recomputed per attempt:
 it is the idempotency key. Three scopes keep a crash from being offered
 twice: in the queue (one entry per id), across launches (a ledger of the
-last 32 delivered ids) and within a launch (at most three attempts, one in
-flight).
+last 32 delivered reports) and within a launch (at most three attempts,
+one in flight).
 
 ### Retry, without a held thread
 
@@ -315,8 +319,23 @@ not a held process. A `Retry-After` overrides the step within that clamp,
 and a `next_attempt_at` more than a day in the future is treated as now. One
 attempt runs on a worker thread at a time; a panic inside the sender is
 caught and mapped to a retry. Success writes the ledger entry, deletes the
-queued body, deletes the crash record (so the menu item stops offering it)
-and shows the returned URL with `Copy link` / `Open report`.
+queued body, and deletes the crash records whose envelope reached that
+ledger, so the menu item stops offering them. A record whose report never
+entered the queue — declined, dropped by `Don't ask again`, or refused by
+the queue cap — is kept: it is the only copy of that crash left, and the
+menu keeps offering it.
+
+### The delivered reports, after a restart
+
+The returned URL is a capability link, so it has to outlive the launch that
+delivered it. The ledger keeps it next to the report's id, title and
+delivery time, and **Settings → Crash report** lists the ledger newest
+first: the delivery time (UTC) and the redacted report title per row, the
+host of the URL for an entry written before the title was stored, and
+`Copy link` / `Open report` per row. The URL itself is the row's tooltip,
+because it does not fit the column. The list is not gated on a transport:
+a link that was already delivered stays valid in a build that can no longer
+send.
 
 ### What the collector has to provide
 
