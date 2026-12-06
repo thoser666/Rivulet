@@ -381,10 +381,34 @@ impl UploadEntry {
 pub struct LedgerEntry {
     /// The envelope's id, kept so the same crash is never queued again.
     pub id: String,
+    /// The report title, redacted. Empty in an entry written before the
+    /// ledger kept it; [`Self::host`] is the label for such a row.
+    #[serde(default)]
+    pub title: String,
     /// Seconds since the Unix epoch of the delivery.
     pub delivered_unix: u64,
     /// Where the service stored the report.
     pub url: String,
+}
+
+impl LedgerEntry {
+    /// The host of the report, for a row whose entry carries no title.
+    pub fn host(&self) -> &str {
+        host_of(&self.url)
+    }
+}
+
+/// The host of `url`: no scheme, path, query or fragment.
+///
+/// The port stays, because it is part of which destination answered; the
+/// rest is what a settings row cannot show next to the buttons.
+fn host_of(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    // Scanned instead of split so the MSRV stays at 1.70: a char-array
+    // pattern for `split` needs 1.71.
+    rest.char_indices()
+        .find(|(_, c)| matches!(c, '/' | '?' | '#'))
+        .map_or(rest, |(index, _)| &rest[..index])
 }
 
 /// Persisted state of the queue.
@@ -569,6 +593,7 @@ impl UploadQueue {
                 let entry = self.entries.remove(index);
                 self.ledger.push(LedgerEntry {
                     id: entry.id,
+                    title: entry.title,
                     delivered_unix: now_unix,
                     url: url.clone(),
                 });
@@ -1123,6 +1148,10 @@ mod tests {
         assert!(queue.entries().is_empty(), "a delivered report is not due");
         assert_eq!(queue.ledger().len(), 1);
         assert_eq!(queue.ledger()[0].id, id);
+        assert_eq!(
+            queue.ledger()[0].title, TITLE,
+            "the settings list labels a row with the report title"
+        );
         assert_eq!(queue.ledger()[0].url, "https://example.invalid/crash/1");
 
         queue.save(dir.path()).expect("save");
@@ -1135,6 +1164,47 @@ mod tests {
         let mut reloaded = UploadQueue::load(dir.path());
         assert_eq!(reloaded.enqueue(envelope("delivered")), Enqueue::Duplicate);
         assert_eq!(reloaded.ledger(), queue.ledger());
+    }
+
+    #[test]
+    fn an_older_ledger_entry_without_a_title_shows_its_host() {
+        // The ledger gained the title after releases shipped a ledger
+        // without it, so an older file still has to load: its row falls
+        // back to the host instead of showing an empty label.
+        let dir = TempDir::new("ledger-title");
+        std::fs::write(
+            dir.path().join(STATE_FILE_NAME),
+            serde_json::json!({
+                "version": 1,
+                "consent": "ask",
+                "entries": [],
+                "ledger": [{
+                    "id": "9f2c4b1a7d3e",
+                    "delivered_unix": 1_100,
+                    "url": "https://example.invalid/report/1",
+                }],
+                "declined": [],
+            })
+            .to_string(),
+        )
+        .expect("seed the queue file");
+        let queue = UploadQueue::load(dir.path());
+        assert_eq!(queue.ledger().len(), 1, "an older ledger must load");
+        assert_eq!(queue.ledger()[0].title, "");
+        assert_eq!(queue.ledger()[0].host(), "example.invalid");
+    }
+
+    #[test]
+    fn the_host_of_a_url_is_the_part_a_row_shows() {
+        assert_eq!(host_of("https://example.invalid/report/1"), "example.invalid");
+        assert_eq!(
+            host_of("https://example.invalid:8443/report"),
+            "example.invalid:8443"
+        );
+        assert_eq!(host_of("example.invalid/report"), "example.invalid");
+        assert_eq!(host_of("https://example.invalid?report=1"), "example.invalid");
+        assert_eq!(host_of("https://example.invalid#top"), "example.invalid");
+        assert_eq!(host_of(""), "");
     }
 
     #[test]
