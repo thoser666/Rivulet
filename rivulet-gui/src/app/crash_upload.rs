@@ -241,13 +241,23 @@ impl CrashUploadHost {
     ///
     /// After the poll, so a finished attempt is recorded before its entry can
     /// expire, and before `show_dialog`, so a report past its month is never
-    /// offered. The crash records stay on disk: they are the manual path's
-    /// copy, and expiring a queued body is not deleting the crash.
+    /// offered. An attempt that is still running is left alone: expiring its
+    /// entry would orphan the answer it is about to hand over, the delivery
+    /// would miss the ledger, and the crash record would stay even though the
+    /// service has the report. It expires one frame after the attempt
+    /// resolves.
+    ///
+    /// The crash records stay on disk: they are the manual path's copy, and
+    /// expiring a queued body is not deleting the crash.
     fn expire_stale(&mut self, now_unix: u64) {
-        if self.queue.expire_stale(now_unix) {
-            tracing::debug!("Expired a queued crash report past its month");
-            self.save();
+        if self.in_flight.is_some() {
+            return;
         }
+        if !self.queue.expire_stale(now_unix) {
+            return;
+        }
+        tracing::debug!("Expired a queued crash report past its month");
+        self.save();
     }
 
     /// Pick up a finished attempt and record its outcome.
@@ -325,6 +335,21 @@ impl CrashUploadHost {
     /// preview of an empty report: there would be nothing to send and nothing
     /// to decide about.
     fn show_dialog(&mut self) {
+        // A dialog must not outlive the entry it asks about: an expiry (or a
+        // hand-edited queue file) can take the entry away, and approving a
+        // report that is no longer queued would silently do nothing. This
+        // runs after the expiry, so it is also what keeps a report past its
+        // month from being offered at all.
+        let stale_dialog = self.dialog.as_ref().is_some_and(|dialog| {
+            !self
+                .queue
+                .entries()
+                .iter()
+                .any(|entry| entry.id == dialog.id)
+        });
+        if stale_dialog {
+            self.dialog = None;
+        }
         if self.dialog.is_some() || self.transport.is_none() {
             return;
         }
@@ -637,7 +662,7 @@ fn now_unix() -> u64 {
 mod tests {
     use super::*;
     use egui_kittest::kittest::Queryable;
-    use rivulet_core::crash_upload::STATE_FILE_NAME;
+    use rivulet_core::crash_upload::{MAX_QUEUE_AGE_SECONDS, STATE_FILE_NAME};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
 
@@ -802,9 +827,10 @@ mod tests {
     }
 
     /// A queue file with one entry in `state` that carries `body`, created
-    /// at [`NOW`].
+    /// now: the queue expires by the crash time, so a fixture with a fixed
+    /// date would age out of its month.
     fn queue_file(state: &str, body: &str) -> String {
-        queue_file_created(state, body, NOW)
+        queue_file_created(state, body, now_unix())
     }
 
     /// A queue file with one entry in `state`, created at `created_unix`.
@@ -848,7 +874,7 @@ mod tests {
             delivered(),
         )));
         for _ in 0..10 {
-            host.pump(NOW);
+            host.pump(now_unix());
             std::thread::sleep(Duration::from_millis(1));
         }
         assert!(
@@ -872,7 +898,7 @@ mod tests {
             delivered(),
         )));
         for _ in 0..10 {
-            host.pump(NOW);
+            host.pump(now_unix());
             if host.dialog().is_some() {
                 break;
             }
@@ -1125,7 +1151,7 @@ mod tests {
                     "body": "## Crash report\n\nboom\n",
                     "app_version": VERSION,
                     "platform": "linux",
-                    "created_unix": NOW,
+                    "created_unix": now_unix(),
                     "redacted_stream_urls": 0,
                     "redacted_home_paths": 0,
                     "state": "pending",
@@ -1236,7 +1262,11 @@ mod tests {
         let (dir, mut holding) = host("in-flight-row");
         let (transport, release) = HangingTransport::hanging();
         holding.install_transport(Box::new(transport));
-        let report = envelope("boom");
+        let mut report = envelope("boom");
+        // From this launch, not from the helper's fixed date: the queue
+        // expires by the crash time, and a timestamp beyond the tolerated
+        // skew is a clock that jumped.
+        report.created_unix = now;
         let id = report.id.clone();
         assert_eq!(holding.offer(report), Enqueue::Queued);
         holding.pump(now);
@@ -1272,10 +1302,11 @@ mod tests {
             &Arc::new(AtomicUsize::new(0)),
             UploadOutcome::Retry { after: None },
         )));
-        let report = envelope("boom");
+        let base = now.saturating_sub(10_000);
+        let mut report = envelope("boom");
+        report.created_unix = base;
         let id = report.id.clone();
         assert_eq!(busy.offer(report), Enqueue::Queued);
-        let base = now.saturating_sub(10_000);
         busy.pump(base);
         busy.accept(&id, base);
         let mut at = base;
@@ -1440,31 +1471,36 @@ mod tests {
         assert_eq!(host.queue().ledger().len(), 2);
     }
 
-    /// A queued body past its month must not wait for a delivery or a
-    /// decision: the pump expires it and writes the shorter file, and the
-    /// crash record stays for the manual path.
+    /// The pump must expire a report *before* offering it: a report old
+    /// enough to expire must never reach the consent dialog. The fixture is
+    /// relative to the real clock, so only the pump can satisfy this — the
+    /// load path sees a report inside its month — and the installed transport
+    /// is what makes the dialog observable at all.
     #[test]
-    fn a_report_past_its_month_expires_and_its_body_leaves_the_file() {
+    fn the_pump_expires_a_report_before_it_is_offered() {
         let dir = TempDir::new("expired");
-        let created = NOW.saturating_sub(rivulet_core::crash_upload::MAX_QUEUE_AGE_SECONDS + 1);
+        let created = now_unix().saturating_sub(24 * 60 * 60);
         std::fs::write(
             dir.path().join(STATE_FILE_NAME),
-            queue_file_created("pending", "## Crash report\n\nold\n", created),
+            queue_file_created("awaiting_consent", "## Crash report\n\nold\n", created),
         )
         .expect("seed the queue file");
         let mut host = CrashUploadHost::load(dir.path().to_path_buf());
+        host.install_transport(Box::new(FakeTransport::new(
+            &Arc::new(AtomicUsize::new(0)),
+            delivered(),
+        )));
 
-        let after = created.saturating_add(rivulet_core::crash_upload::MAX_QUEUE_AGE_SECONDS + 1);
-        host.pump(after);
+        host.pump(created.saturating_add(MAX_QUEUE_AGE_SECONDS + 1));
         assert!(
             host.queue().entries().is_empty(),
-            "an expired report must leave the queue, not wait forever"
+            "only the pump can expire this report; the load path saw it inside its month"
         );
-        assert_eq!(host.queue().declined().len(), 1);
         assert!(
             host.dialog().is_none(),
-            "an expired report must not be offered"
+            "an expired report must not be offered: the expiry has to run before show_dialog"
         );
+        assert_eq!(host.queue().declined(), ["9f2c4b1a7d3e"].as_slice());
         let raw = std::fs::read_to_string(dir.path().join(STATE_FILE_NAME)).expect("read");
         assert!(
             !raw.contains("## Crash report"),
@@ -1472,8 +1508,78 @@ mod tests {
         );
     }
 
+    /// A dialog that is already on screen must not outlive its report: the
+    /// buttons would act on an entry that is no longer queued.
+    #[test]
+    fn an_open_dialog_goes_when_its_report_expires() {
+        let dir = TempDir::new("expired-dialog");
+        let created = now_unix().saturating_sub(24 * 60 * 60);
+        std::fs::write(
+            dir.path().join(STATE_FILE_NAME),
+            queue_file_created("awaiting_consent", "## Crash report\n\nold\n", created),
+        )
+        .expect("seed the queue file");
+        let mut host = CrashUploadHost::load(dir.path().to_path_buf());
+        host.install_transport(Box::new(FakeTransport::new(
+            &Arc::new(AtomicUsize::new(0)),
+            delivered(),
+        )));
+
+        host.pump(now_unix());
+        assert!(
+            host.dialog().is_some(),
+            "a report inside its month is offered first"
+        );
+
+        host.pump(created.saturating_add(MAX_QUEUE_AGE_SECONDS + 1));
+        assert!(host.queue().entries().is_empty());
+        assert!(
+            host.dialog().is_none(),
+            "the dialog must go with the entry it asks about"
+        );
+    }
+
+    /// An attempt that is running must not have its entry expired underneath
+    /// it: its answer would be dropped, the delivery would miss the ledger
+    /// and the crash record would stay even though the service has it.
+    #[test]
+    fn a_running_attempt_is_not_expired_underneath_itself() {
+        let (_dir, mut host) = host("in-flight-expiry");
+        let (transport, release) = HangingTransport::hanging();
+        host.install_transport(Box::new(transport));
+        let created = now_unix().saturating_sub(24 * 60 * 60);
+        let mut report = envelope("boom");
+        report.created_unix = created;
+        let id = report.id.clone();
+        assert_eq!(host.offer(report), Enqueue::Queued);
+        host.pump(created);
+        host.accept(&id, created);
+        assert_eq!(host.in_flight(), Some(id.as_str()));
+
+        host.pump(created.saturating_add(MAX_QUEUE_AGE_SECONDS + 1));
+        assert_eq!(
+            host.queue().entries().len(),
+            1,
+            "an in-flight report must not expire until its attempt resolves"
+        );
+        assert_eq!(host.in_flight(), Some(id.as_str()));
+
+        release.store(true, Ordering::SeqCst);
+        match wait_for_event(&mut host) {
+            CrashUploadEvent::Delivered { url } => assert_eq!(url, DELIVERED_URL),
+            other => panic!("expected the attempt's answer, got {other:?}"),
+        }
+        assert_eq!(
+            host.queue().ledger().len(),
+            1,
+            "the answer must still reach the ledger once the attempt resolves"
+        );
+    }
+
     /// The envelope's time is the crash's, not the launch's: the queue
     /// expires by it, so a report found days later must not get a fresh month.
+    /// The crash time is relative to the real clock, so the queue's own
+    /// expiry cannot take the report before the dialog is read.
     #[test]
     fn a_report_carries_the_crash_time_not_the_launch_time() {
         let (dir, mut host) = host("crash-time");
@@ -1482,7 +1588,7 @@ mod tests {
         let created = transport.created_handle();
         host.install_transport(Box::new(transport));
 
-        let crash_time = NOW - 3 * 24 * 60 * 60;
+        let crash_time = now_unix().saturating_sub(3 * 24 * 60 * 60);
         let mut app = RivuletApp {
             crash_upload: host,
             crash_record_dir: dir.path().to_path_buf(),
@@ -1501,7 +1607,7 @@ mod tests {
             .expect("a dialog for the pending record")
             .id
             .clone();
-        app.crash_upload.accept(&id, NOW);
+        app.crash_upload.accept(&id, now_unix());
 
         for _ in 0..10_000 {
             app.reconcile_crash_upload();

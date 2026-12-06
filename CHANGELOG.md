@@ -1,5 +1,13 @@
 ## [Unreleased]
 
+- fix(crash-upload): **expiry cannot strand a running attempt, an open
+  dialog, or a clock that jumped.** A queued report past its month now
+  expires only between attempts, so a delivery still reaches the ledger and
+  its crash record is removed; a consent dialog closes with its report
+  instead of offering buttons that cannot act; and a crash record whose
+  timestamp lies more than a day in the future expires instead of keeping
+  its body until that timestamp plus a month.
+
 - feat(gui): **Settings can file a feature request on the same local-only
   path as a crash report.** The crash-report section gained a title and a
   description field: the text is redacted for stream URLs and home paths

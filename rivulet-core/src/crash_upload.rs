@@ -718,16 +718,21 @@ impl UploadQueue {
     /// report cannot queue it again. The crash record itself is never touched
     /// here — it is the manual path's copy.
     ///
-    /// An attempt already on the wire is not cancelled: its envelope was
-    /// handed over before this ran, and its answer finds no entry, which
-    /// [`Self::record_outcome`] already ignores.
+    /// A `created_unix` more than [`MAX_CLOCK_SKEW_SECONDS`] in the future is
+    /// not an age at all — it is a clock that jumped — so the report expires
+    /// instead of keeping its body until that timestamp plus a month. A skew
+    /// inside the tolerance is treated like any other clock difference,
+    /// exactly as [`Self::due`] treats a `next_attempt_at`.
     ///
-    /// Returns whether anything was dropped, so a caller can persist.
+    /// The core cannot know whether an attempt is running, so it drops the
+    /// entry either way; a caller that owns the attempt should not call this
+    /// while one is in flight, or the answer it is about to receive becomes
+    /// orphaned. Returns whether anything was dropped, so a caller can
+    /// persist.
     pub fn expire_stale(&mut self, now_unix: u64) -> bool {
-        let before = self.entries.len();
         let mut expired = Vec::new();
         self.entries.retain(|entry| {
-            let stale = now_unix.saturating_sub(entry.created_unix) > MAX_QUEUE_AGE_SECONDS;
+            let stale = is_stale(entry.created_unix, now_unix);
             if stale {
                 expired.push(entry.id.clone());
             }
@@ -736,7 +741,7 @@ impl UploadQueue {
         for id in &expired {
             self.remember_declined(id);
         }
-        self.entries.len() != before
+        !expired.is_empty()
     }
 
     /// The recorded consent decision.
@@ -810,6 +815,19 @@ impl UploadQueue {
 /// clock that jumped forwards must not park a report forever.
 fn is_due(next_attempt_at: u64, now_unix: u64) -> bool {
     next_attempt_at <= now_unix || next_attempt_at > now_unix.saturating_add(MAX_CLOCK_SKEW_SECONDS)
+}
+
+/// Whether a queued report created at `created_unix` has expired at `now`.
+///
+/// Two cases: an age past [`MAX_QUEUE_AGE_SECONDS`], and a timestamp more
+/// than [`MAX_CLOCK_SKEW_SECONDS`] in the future. The second is not an age —
+/// a report cannot be that young — but a clock that jumped, and a timestamp
+/// that cannot be trusted must not keep the body: the crash record stays for
+/// the manual path. A skew inside the tolerance is an ordinary clock
+/// difference, so a machine an hour ahead still gets its month.
+fn is_stale(created_unix: u64, now_unix: u64) -> bool {
+    created_unix > now_unix.saturating_add(MAX_CLOCK_SKEW_SECONDS)
+        || now_unix.saturating_sub(created_unix) > MAX_QUEUE_AGE_SECONDS
 }
 
 /// Keep the newest `keep` entries, dropping the oldest.
@@ -1398,6 +1416,29 @@ mod tests {
             Enqueue::Duplicate,
             "the crash record that outlives the queue must not put it back"
         );
+    }
+
+    #[test]
+    fn a_crash_time_in_the_future_does_not_keep_the_body_forever() {
+        // An age cannot be negative: a timestamp beyond the tolerated skew is
+        // a clock that jumped, not a young report, and it must not keep the
+        // body until that timestamp plus a month.
+        let mut queue = queued("future-clock");
+        let id = queue.entries()[0].id.clone();
+        let seen = queue.entries()[0].created_unix;
+
+        // A skew inside the tolerance is an ordinary clock difference.
+        queue.entries[0].created_unix = seen.saturating_add(3_600);
+        assert!(
+            !queue.expire_stale(seen),
+            "an hour ahead is still a report from now, not an expiry"
+        );
+
+        // A year ahead is not: the report expires instead of never.
+        queue.entries[0].created_unix = seen.saturating_add(365 * 24 * 60 * 60);
+        assert!(queue.expire_stale(seen));
+        assert!(queue.entries().is_empty());
+        assert_eq!(queue.declined(), [id].as_slice());
     }
 
     #[test]
