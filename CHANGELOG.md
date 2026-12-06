@@ -3,8 +3,8 @@
 - feat(crash-upload): **a build can carry a crash-report sender.** The queue,
   the consent dialog and the retry policy existed without anything on the
   wire. `rivulet-core/src/crash_upload_http.rs` now sends one
-  `PUT {endpoint}/reports/{id}` with the JSON envelope (30 s overall, 10 s
-  connect, no redirects followed), maps `2xx` to a delivered link — the
+  `PUT {endpoint}/reports/{id}` with the JSON envelope (one 30 s budget, no
+  redirects followed), maps `2xx` to a delivered link — the
   `Location` header when it is an absolute `https://` URL, the request URL
   otherwise — `408`/`425`/`429`/`5xx` to a retry with `Retry-After` in
   seconds, and a redirect or any other status to a permanent refusal that

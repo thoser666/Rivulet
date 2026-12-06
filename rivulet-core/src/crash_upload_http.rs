@@ -17,13 +17,12 @@ use crate::crash_upload::{CrashEnvelope, CrashUploadTransport, UploadOutcome};
 
 /// Longest one attempt may take, in seconds.
 ///
-/// The GUI's attempt deadline is 60 s, so a request that gives up here leaves
-/// the deadline as the safety net for a transport that ignores its own clock,
-/// not as the normal path.
-pub const UPLOAD_TIMEOUT_SECONDS: u64 = 30;
-
-/// How long a connection may take to establish, in seconds.
-pub const CONNECT_TIMEOUT_SECONDS: u64 = 10;
+/// One budget instead of separate connect and read timeouts: ureq's global
+/// timeout is end-to-end and already covers the connect, and a collector that
+/// answers in 25 s is as dead to the queue as one that never connects. The
+/// GUI's 60 s attempt deadline stays as the net for a transport that ignores
+/// this one.
+const UPLOAD_TIMEOUT_SECONDS: u64 = 30;
 
 /// Sends envelopes to `{endpoint}/reports/{id}`.
 ///
@@ -41,10 +40,13 @@ pub struct HttpCrashUploadTransport {
 impl HttpCrashUploadTransport {
     /// The transport for `endpoint`, or `None` if the endpoint is unusable.
     ///
-    /// Only `https://` is accepted: the envelope names the user's home
-    /// directory and the report's text, so a plaintext endpoint would leak
-    /// more than the report. `http://` on the loopback interface is the one
-    /// exception — it cannot leave the machine, and it is what a test needs.
+    /// Only `https://` with a host is accepted: the envelope names the user's
+    /// home directory and the report's text, so a plaintext endpoint would
+    /// leak more than the report. `http://` on the loopback interface is the
+    /// one exception — it cannot leave the machine, and it is what a test
+    /// needs. A query, a fragment, a userinfo or whitespace is refused
+    /// outright: the path is fixed by the contract, so an endpoint that
+    /// already carries one would put a different URL on the wire.
     pub fn new(endpoint: &str) -> Option<Self> {
         let endpoint = endpoint.trim().trim_end_matches('/');
         if !is_acceptable_endpoint(endpoint) {
@@ -53,7 +55,6 @@ impl HttpCrashUploadTransport {
         let config = ureq::config::Config::builder()
             .http_status_as_error(false)
             .max_redirects(0)
-            .timeout_connect(Some(Duration::from_secs(CONNECT_TIMEOUT_SECONDS)))
             .timeout_global(Some(Duration::from_secs(UPLOAD_TIMEOUT_SECONDS)))
             .build();
         Some(Self {
@@ -165,23 +166,40 @@ fn retry_after_seconds(value: Option<&str>) -> Option<u64> {
 }
 
 /// Whether a compiled endpoint may carry a report.
+///
+/// The whole authority is checked, not just the scheme: `https:///reports`
+/// has no host, and a URL with a query, a fragment or a userinfo would put
+/// something other than `{endpoint}/reports/{id}` on the wire.
 fn is_acceptable_endpoint(endpoint: &str) -> bool {
-    if let Some(rest) = endpoint.strip_prefix("https://") {
-        return !rest.is_empty();
+    let (secure, rest) = match endpoint.strip_prefix("https://") {
+        Some(rest) => (true, rest),
+        None => match endpoint.strip_prefix("http://") {
+            Some(rest) => (false, rest),
+            None => return false,
+        },
+    };
+    if rest.contains(['?', '#', '@']) || rest.contains(char::is_whitespace) {
+        return false;
     }
-    endpoint.strip_prefix("http://").is_some_and(is_loopback)
+    let host = host_of(rest);
+    if host.is_empty() {
+        return false;
+    }
+    secure || is_loopback_host(host)
 }
 
-/// Whether the authority of `url` is the loopback interface.
-fn is_loopback(url: &str) -> bool {
-    let authority = url.split('/').next().unwrap_or_default();
-    // A userinfo part is legal but never useful here; strip it so
-    // `user@127.0.0.1` is still recognised.
-    let host = authority.rsplit('@').next().unwrap_or(authority);
-    let host = match host.strip_prefix('[') {
-        Some(rest) => rest.split(']').next().unwrap_or(rest),
-        None => host.split(':').next().unwrap_or(host),
-    };
+/// The host part of `rest` — scheme remainder, path included — without the
+/// port or the IPv6 brackets. Empty when there is no host at all.
+fn host_of(rest: &str) -> &str {
+    let authority = rest.split('/').next().unwrap_or_default();
+    match authority.strip_prefix('[') {
+        Some(bracketed) => bracketed.split(']').next().unwrap_or_default(),
+        None => authority.split(':').next().unwrap_or_default(),
+    }
+}
+
+/// Whether `host` is the loopback interface.
+fn is_loopback_host(host: &str) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "::1")
 }
 
@@ -371,6 +389,7 @@ mod tests {
             "http://127.0.0.1:8080",
             "http://localhost:8080/",
             "http://[::1]:8080",
+            "https://reports.example.invalid:8443/base",
         ] {
             assert!(
                 HttpCrashUploadTransport::new(accepted).is_some(),
@@ -383,12 +402,47 @@ mod tests {
             "http://reports.example.invalid",
             "reports.example.invalid",
             "ftp://reports.example.invalid",
+            // No host at all: the old check only looked for a non-empty
+            // remainder, so these reached ureq and failed as a retry forever.
+            "https:///reports",
+            "http:///reports",
+            // Anything that would end up on the wire next to the contract
+            // path, or in front of the host, is refused instead of appended.
+            "https://reports.example.invalid/?a=1",
+            "https://reports.example.invalid/#frag",
+            "https://user:pass@reports.example.invalid",
+            "https://reports example.invalid",
+            "http://localhost:8080?x=1",
         ] {
             assert!(
                 HttpCrashUploadTransport::new(refused).is_none(),
                 "{refused} must be refused: a report does not travel in the clear"
             );
         }
+    }
+
+    /// The agent, not just `classify`: a `3xx` must come back as a response
+    /// the classifier can refuse. If ureq turned the refused redirect into an
+    /// error instead, the queue would read it as a transient failure and retry
+    /// the same hop three times a launch, forever.
+    #[test]
+    fn a_redirect_from_the_service_is_a_refusal() {
+        let response = concat!(
+            "HTTP/1.1 302 Found\r\n",
+            "Location: https://elsewhere.invalid/r\r\n",
+            "Content-Length: 0\r\n",
+            "Connection: close\r\n\r\n"
+        );
+        let (base, received) = serve_once(response);
+        let mut transport = HttpCrashUploadTransport::new(&base).expect("a loopback endpoint");
+        assert_eq!(
+            transport.upload(&envelope(&"f".repeat(64))),
+            UploadOutcome::Rejected {
+                reason: "HTTP 302".to_owned(),
+            },
+            "a redirect must be refused, not retried and not followed"
+        );
+        let _ = request_of(&received);
     }
 
     #[test]

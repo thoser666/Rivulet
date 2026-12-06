@@ -362,9 +362,9 @@ nothing happened.
 
 The sender is `rivulet-core/src/crash_upload_http.rs`. One attempt is a single
 `PUT {endpoint}/reports/{id}` carrying the JSON envelope with
-`content-type: application/json`. Redirects are **not** followed: a `3xx` is a
-refusal, because following one would re-send a report to a host nobody
-reviewed. A `2xx` is a delivery — the `Location` header is the capability link
+`content-type: application/json`, and one 30 s budget for the whole attempt.
+Redirects are **not** followed: a `3xx` is a refusal, because following one
+would re-send a report to a host nobody reviewed. A `2xx` is a delivery — the `Location` header is the capability link
 when it is an absolute `https://` URL, and the request URL otherwise.
 `408`, `425`, `429` and `5xx` are retries, with `Retry-After` in seconds where
 the service sent a number; everything else, `400`, `409`, `413` included, is a
