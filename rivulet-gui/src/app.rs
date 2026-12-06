@@ -9546,9 +9546,18 @@ impl RivuletApp {
             );
         }
         // Deferred upload: adopt the persisted queue next to the records. The
-        // shipping build installs no transport, so nothing is offered from it
-        // (step 4 owns the transport).
+        // sender is compiled in or absent: without the endpoint the queue stays
+        // inert (no dialog, no attempt), and with one it sends nothing until a
+        // consent dialog said yes.
         app.crash_upload = crash_upload::CrashUploadHost::load(app.crash_record_dir.clone());
+        if let Some(endpoint) = option_env!("RIVULET_CRASH_UPLOAD_URL") {
+            match rivulet_core::crash_upload_http::HttpCrashUploadTransport::new(endpoint) {
+                Some(transport) => app.install_crash_upload_transport(Box::new(transport)),
+                None => tracing::warn!(
+                    "RIVULET_CRASH_UPLOAD_URL is not an https endpoint; the crash upload stays inert"
+                ),
+            }
+        }
         app
     }
 }

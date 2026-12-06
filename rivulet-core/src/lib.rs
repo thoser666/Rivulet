@@ -99,6 +99,8 @@ pub use crash_record::{
     CrashReportSink, MAX_CRASH_RECORDS,
 };
 pub mod crash_upload;
+/// The sender for the deferred crash upload: one `PUT reports/{id}`.
+pub mod crash_upload_http;
 pub use crash_upload::{
     Consent, CrashEnvelope, CrashUploadTransport, Enqueue, EntryState, UploadEntry, UploadOutcome,
     UploadQueue, MAX_ENVELOPE_BYTES, MAX_LEDGER_ENTRIES,

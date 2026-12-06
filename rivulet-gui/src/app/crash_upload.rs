@@ -5,11 +5,13 @@
 //! queue file next to the crash records, shows the consent dialog, and runs
 //! one attempt at a time on a background thread.
 //!
-//! Deliberately inert in a shipped build: [`CrashUploadHost::install_transport`]
-//! is never called until step 4 wires a reviewed sender, and without a
-//! transport there is **no dialog** — asking for permission to send something
-//! that cannot be sent is worse than silence. The same rule is what makes the
-//! tests below the only place a transport exists: they drive a fake one.
+//! Inert unless the build compiled an endpoint in:
+//! [`CrashUploadHost::install_transport`] is called from `RivuletApp::new` with
+//! [`rivulet_core::crash_upload_http::HttpCrashUploadTransport`] only when
+//! `RIVULET_CRASH_UPLOAD_URL` was set at build time, and without a transport
+//! there is **no dialog** — asking for permission to send something that cannot
+//! be sent is worse than silence. The tests below are the other place a
+//! transport exists: they drive a fake one.
 
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};

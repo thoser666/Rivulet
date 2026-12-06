@@ -2,11 +2,13 @@
 //!
 //! Design: per-report consent, the client id as the service's idempotency
 //! key, no encryption at rest, and uploading as the whole flow (filing an
-//! issue stays manual). This module is the **core** half of that design, and it is
-//! deliberately inert: there is no transport implementation here, no endpoint,
-//! no worker, and nothing calls into it. The shipping build still installs no
-//! sink (`docs/telemetry.md`), so "the seam exists" and "data leaves the
-//! device" stay separate facts — exactly like [`crate::crash_record`].
+//! issue stays manual). This module is the **policy** half of that design:
+//! the envelope, the queue, the backoff and the consent. It holds no network
+//! code and no worker — the sender is [`crate::crash_upload_http`], and the
+//! thread, the dialogs and the queue file belong to `rivulet-gui`. A build
+//! installs a sender only when it compiled an endpoint in, so "the policy
+//! exists" and "data leaves the device" stay separate facts — exactly like
+//! [`crate::crash_record`].
 //!
 //! Five properties matter, and tests pin all five:
 //!
@@ -268,9 +270,11 @@ pub enum UploadOutcome {
 
 /// Sends one envelope and classifies the result.
 ///
-/// Mirrors [`crate::crash_record::CrashReportSink`] on purpose, and ships
-/// with **no implementation**: wiring a transport is step 4 of the rollout
-/// and needs a reviewed endpoint and retention policy.
+/// Mirrors [`crate::crash_record::CrashReportSink`] on purpose. It has exactly
+/// one implementation in the workspace,
+/// [`crate::crash_upload_http::HttpCrashUploadTransport`], and a build
+/// installs it only when it compiled an endpoint in — so a shipped build has
+/// no way to send a report at all.
 pub trait CrashUploadTransport {
     /// Send one envelope. Called off the UI thread, at most once at a time.
     fn upload(&mut self, envelope: &CrashEnvelope) -> UploadOutcome;

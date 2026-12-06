@@ -253,12 +253,14 @@ queue exists for: the next launch offers the already-redacted report, asks
 once, and sends it in the background — on a later launch if it fails, never
 twice for the same crash.
 
-The envelope, the queue, the consent dialog and the retry policy exist and are
-unit-tested (`rivulet-core/src/crash_upload.rs`,
-`rivulet-gui/src/app/crash_upload.rs`). What is missing is the sender: **the
-shipped build installs no transport**, so no dialog is offered and nothing
-leaves the machine — the same "contract ships, sender later" split as
-telemetry (see [`telemetry.md`](telemetry.md)).
+The envelope, the queue, the consent dialog, the retry policy and the sender
+are unit-tested (`rivulet-core/src/crash_upload.rs`,
+`rivulet-core/src/crash_upload_http.rs`, `rivulet-gui/src/app/crash_upload.rs`).
+**The sender is compiled in or absent**: `RIVULET_CRASH_UPLOAD_URL` at build
+time decides, and the shipped build leaves it unset, so no dialog is offered
+and nothing leaves the machine — the same split as telemetry (see
+[`telemetry.md`](telemetry.md)). A build that has one sends nothing until a
+consent dialog said yes, and then one report at a time.
 
 Why the decision cannot happen at the crash itself: the release profile is
 `panic = "abort"`, so the hook writes the record and the process is gone. The
@@ -323,8 +325,10 @@ not a held process. A `Retry-After` overrides the step within that clamp,
 and a `next_attempt_at` more than a day in the future is treated as now. One
 attempt runs on a worker thread at a time, with a 60 s deadline: a sender
 that never returns is recorded as a retry, so the backoff grows and its
-late answer is dropped. A panic inside the sender is caught and mapped to
-a retry. Success writes the ledger entry, deletes the
+late answer is dropped. The sender itself gives up after 30 s, so the
+deadline is the safety net for a transport that ignores its own clock, not
+the normal path. A panic inside the sender is caught and mapped to a retry.
+Success writes the ledger entry, deletes the
 queued body, and deletes the crash records whose envelope reached that
 ledger, so the menu item stops offering them. A record whose report never
 entered the queue — declined, dropped by `Don't ask again`, or refused by
@@ -354,12 +358,26 @@ Without those rows a report that keeps failing would be invisible: only
 successes would appear, and the first real failure would look like
 nothing happened.
 
+### What the sender does
+
+The sender is `rivulet-core/src/crash_upload_http.rs`. One attempt is a single
+`PUT {endpoint}/reports/{id}` carrying the JSON envelope with
+`content-type: application/json`. Redirects are **not** followed: a `3xx` is a
+refusal, because following one would re-send a report to a host nobody
+reviewed. A `2xx` is a delivery — the `Location` header is the capability link
+when it is an absolute `https://` URL, and the request URL otherwise.
+`408`, `425`, `429` and `5xx` are retries, with `Retry-After` in seconds where
+the service sent a number; everything else, `400`, `409`, `413` included, is a
+permanent refusal whose reason is the status alone — an error body is not shown
+and nothing a service says is written to disk.
+
 ### What the collector has to provide
 
 The endpoint is compiled in (`option_env!("RIVULET_CRASH_UPLOAD_URL")`), not a
 setting or a CLI flag: a user-typed endpoint is one that can point at a host
 nobody reviewed, carrying a report that names their home directory. A build
-without the variable is inert. The collector behind it must:
+without the variable is inert: it compiles no sender, offers no dialog and
+cannot upload anything. The collector behind it must:
 
 - accept `PUT reports/{id}` for a 64-hex id and reject anything else with
   `400` before storing; the body is the JSON envelope, capped at 256 KiB
@@ -373,9 +391,10 @@ without the variable is inert. The collector behind it must:
 - keep the object for **90 days** by a lifecycle rule, use the request's IP
   only for rate limiting and never in the object, and serve TLS only.
 
-Until that endpoint exists, this chapter describes a contract that CI pins
-and a user cannot trigger: the menu item copies the report to the clipboard
-and opens the issue form, exactly as before.
+A build without the variable — the shipped default — cannot trigger an upload
+at all: the menu item copies the report to the clipboard and opens the issue
+form, exactly as before. A build with one uploads only what a consent dialog
+approved, one report at a time, and never on its own.
 
 ## Reporting a problem manually
 
