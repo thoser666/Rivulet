@@ -321,8 +321,10 @@ its retries with the report kept locally. The schedule is 30 s, 2 min and
 `next_attempt_at`, so a failed attempt costs one launch a failed request,
 not a held process. A `Retry-After` overrides the step within that clamp,
 and a `next_attempt_at` more than a day in the future is treated as now. One
-attempt runs on a worker thread at a time; a panic inside the sender is
-caught and mapped to a retry. Success writes the ledger entry, deletes the
+attempt runs on a worker thread at a time, with a 60 s deadline: a sender
+that never returns is recorded as a retry, so the backoff grows and its
+late answer is dropped. A panic inside the sender is caught and mapped to
+a retry. Success writes the ledger entry, deletes the
 queued body, and deletes the crash records whose envelope reached that
 ledger, so the menu item stops offering them. A record whose report never
 entered the queue — declined, dropped by `Don't ask again`, or refused by
@@ -344,10 +346,13 @@ a link that was already delivered stays valid in a build that can no longer
 send.
 
 Above the delivered links the section lists the reports still waiting —
-their title, the next attempt in UTC with the attempt count, or that the
-decision is missing — and the last refusal of the service. Without those
-rows a report that keeps failing would be invisible: only successes would
-appear, and the first real failure would look like nothing happened.
+their title and the next attempt in UTC with the attempt count, or why no
+attempt starts: the decision is missing, an attempt is running, the
+launch's three attempts are spent (the next start tries again), or the
+attempt starts in the next frame — and the last refusal of the service.
+Without those rows a report that keeps failing would be invisible: only
+successes would appear, and the first real failure would look like
+nothing happened.
 
 ### What the collector has to provide
 

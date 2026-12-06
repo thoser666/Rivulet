@@ -1619,19 +1619,7 @@ impl RivuletApp {
             ui.label(self.tr("crash_upload_waiting_list"));
             for entry in waiting {
                 ui.add(egui::Label::new(entry.title.as_str()).truncate());
-                let state = match entry.state {
-                    rivulet_core::EntryState::AwaitingConsent => {
-                        self.tr("crash_upload_waiting_awaiting").to_owned()
-                    }
-                    _ => self.tr_fmt(
-                        "crash_upload_waiting_next",
-                        &[
-                            Self::crash_upload_time(entry.next_attempt_at),
-                            entry.attempts.to_string(),
-                        ],
-                    ),
-                };
-                ui.small(state);
+                ui.small(self.crash_upload_waiting_text(entry));
             }
         }
         self.draw_crash_upload_delivered_list(ui);
@@ -1700,19 +1688,5 @@ impl RivuletApp {
                 }
             });
         }
-    }
-
-    /// A timestamp as the report lists show it: UTC, so a row does not move
-    /// with the machine's time zone.
-    fn crash_upload_time(timestamp_unix: u64) -> String {
-        time::OffsetDateTime::from_unix_timestamp(timestamp_unix as i64)
-            .ok()
-            .and_then(|at| {
-                at.format(time::macros::format_description!(
-                    "[year]-[month]-[day] [hour]:[minute] UTC"
-                ))
-                .ok()
-            })
-            .unwrap_or_default()
     }
 }

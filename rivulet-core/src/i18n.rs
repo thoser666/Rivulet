@@ -499,6 +499,9 @@ Discord Rich Presence. Never includes stream keys, URLs, paths or window titles.
                 ("crash_upload_link_not_https", "The stored link is not an https address, so it is neither copied nor opened."),
                 ("crash_upload_waiting_list", "Waiting reports"),
                 ("crash_upload_waiting_awaiting", "waiting for your decision"),
+                ("crash_upload_waiting_attempt", "attempt running"),
+                ("crash_upload_waiting_next_launch", "spent all attempts for this start"),
+                ("crash_upload_waiting_due", "starts in a moment"),
                 ("crash_upload_waiting_next", "next attempt {0} · attempt {1}"),
 
                 ("discord_client_id", "Application client ID"),
@@ -1446,6 +1449,9 @@ Discord Rich Presence. Enthält nie Stream-Keys, URLs, Pfade oder Fenstertitel."
                 ("crash_upload_link_not_https", "Der gespeicherte Link ist keine https-Adresse und wird deshalb weder kopiert noch geöffnet."),
                 ("crash_upload_waiting_list", "Wartende Reports"),
                 ("crash_upload_waiting_awaiting", "wartet auf deine Entscheidung"),
+                ("crash_upload_waiting_attempt", "Versuch läuft"),
+                ("crash_upload_waiting_next_launch", "alle Versuche für diesen Start verbraucht"),
+                ("crash_upload_waiting_due", "startet gleich"),
                 ("crash_upload_waiting_next", "nächster Versuch {0} · Versuch {1}"),
 
                 ("discord_client_id", "Anwendungs-Client-ID"),

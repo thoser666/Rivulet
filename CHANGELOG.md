@@ -1,5 +1,15 @@
 ## [Unreleased]
 
+- fix(gui): **a waiting report says why no attempt starts, and a sender
+  that never returns is a retry.** A due report whose launch had spent
+  its three attempts, or whose attempt was stuck in a sender that never
+  came back, showed a next-attempt time that had already passed and then
+  nothing happened. The row now says that an attempt is running, that the
+  launch's attempts are spent (the next start tries again), or that the
+  attempt starts in the next frame, and an attempt without an answer
+  after 60 s is recorded as a retry, so the backoff grows and the late
+  answer is dropped instead of applied twice.
+
 - feat(gui): **the crash-report section shows what is still waiting.** The
   section listed only the delivered links, so a report that kept failing
   was invisible — the first real failure looked like nothing happened.

@@ -16,6 +16,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 
 use eframe::egui;
+use rivulet_core::crash_upload::MAX_CLOCK_SKEW_SECONDS;
 use rivulet_core::{
     Consent, CrashEnvelope, CrashUploadTransport, Enqueue, EntryState, UploadOutcome, UploadQueue,
 };
@@ -36,6 +37,14 @@ struct Attempt {
 /// when a thread cannot be started, and a panic inside `upload` is caught in
 /// the worker, never in the frame loop.
 type SharedTransport = Arc<Mutex<Box<dyn CrashUploadTransport + Send>>>;
+
+/// How long one attempt may run before the worker counts as lost.
+///
+/// The transport has its own timeouts, but a sender that never returns
+/// would park the report for the rest of the launch: the host would hold an
+/// `in_flight` id that no frame can clear, and the queue would look stuck
+/// without a row saying why.
+const ATTEMPT_DEADLINE_SECONDS: u64 = 60;
 
 /// The redacted report the consent dialog offers, exactly as it would be sent.
 #[derive(Debug, Clone)]
@@ -87,6 +96,8 @@ pub(crate) struct CrashUploadHost {
     dialog: Option<ConsentDialog>,
     /// The id of the attempt running on the worker thread.
     in_flight: Option<String>,
+    /// When that attempt started, for [`ATTEMPT_DEADLINE_SECONDS`].
+    in_flight_started: Option<u64>,
     /// The worker's result channel for that attempt.
     rx: Option<Receiver<Attempt>>,
     /// The last finished attempt, until the app takes it.
@@ -157,6 +168,16 @@ impl CrashUploadHost {
         self.last_rejection.as_deref()
     }
 
+    /// The id of the attempt running right now, if any.
+    pub(crate) fn in_flight(&self) -> Option<&str> {
+        self.in_flight.as_deref()
+    }
+
+    /// Whether this launch already made its attempts.
+    pub(crate) fn launch_budget_spent(&self) -> bool {
+        self.queue.launch_budget_spent()
+    }
+
     /// The recorded consent decision.
     pub(crate) fn consent(&self) -> Consent {
         self.queue.consent()
@@ -217,6 +238,18 @@ impl CrashUploadHost {
     /// A dropped sender is a lost worker, not a decision: the entry keeps its
     /// state and the next `pump` starts it again.
     fn poll(&mut self, now_unix: u64) {
+        if let Some(started) = self.in_flight_started {
+            // The same bound the queue uses for a clock that jumped: a
+            // start time a day behind the frame clock does not describe
+            // one attempt (a test's fixed time, or a clock that moved),
+            // so it is re-anchored instead of expiring on arrival.
+            if now_unix.saturating_sub(started) > MAX_CLOCK_SKEW_SECONDS {
+                self.in_flight_started = Some(now_unix);
+            } else if now_unix.saturating_sub(started) >= ATTEMPT_DEADLINE_SECONDS {
+                self.expire_attempt(now_unix);
+                return;
+            }
+        }
         let Some(rx) = &self.rx else {
             return;
         };
@@ -226,11 +259,13 @@ impl CrashUploadHost {
             Err(mpsc::TryRecvError::Disconnected) => {
                 self.rx = None;
                 self.in_flight = None;
+                self.in_flight_started = None;
                 return;
             }
         };
         self.rx = None;
         self.in_flight = None;
+        self.in_flight_started = None;
         if let UploadOutcome::Rejected { reason } = &attempt.outcome {
             self.last_rejection = Some(reason.clone());
         }
@@ -242,6 +277,24 @@ impl CrashUploadHost {
             UploadOutcome::Retry { .. } => CrashUploadEvent::Retry,
             UploadOutcome::Rejected { .. } => CrashUploadEvent::Rejected,
         });
+    }
+
+    /// Give up on an attempt that never returned.
+    ///
+    /// The worker thread cannot be killed, so its late answer is dropped:
+    /// the channel goes, the id leaves `in_flight` and the queue records
+    /// the retry, so the backoff grows and the row stops looking stuck.
+    fn expire_attempt(&mut self, now_unix: u64) {
+        let Some(id) = self.in_flight.take() else {
+            return;
+        };
+        tracing::warn!(id = %id, "The crash-upload attempt did not finish in time");
+        self.rx = None;
+        self.in_flight_started = None;
+        self.queue
+            .record_outcome(&id, &UploadOutcome::Retry { after: None }, now_unix);
+        self.save();
+        self.event = Some(CrashUploadEvent::Retry);
     }
 
     /// Offer the next report waiting for consent, if any.
@@ -320,6 +373,7 @@ impl CrashUploadHost {
         match spawned {
             Ok(_) => {
                 self.in_flight = Some(id);
+                self.in_flight_started = Some(now_unix);
                 self.rx = Some(rx);
             }
             Err(error) => {
@@ -339,6 +393,50 @@ impl RivuletApp {
         transport: Box<dyn CrashUploadTransport + Send>,
     ) {
         self.crash_upload.install_transport(transport);
+    }
+
+    /// A timestamp as the report lists show it: UTC, so a row does not
+    /// move with the machine's time zone.
+    pub(crate) fn crash_upload_time(timestamp_unix: u64) -> String {
+        time::OffsetDateTime::from_unix_timestamp(timestamp_unix as i64)
+            .ok()
+            .and_then(|at| {
+                at.format(time::macros::format_description!(
+                    "[year]-[month]-[day] [hour]:[minute] UTC"
+                ))
+                .ok()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Why the queued report `entry` is not on the wire right now.
+    ///
+    /// A due report whose launch spent its attempts would otherwise show a
+    /// next-attempt time that already passed, and a stuck attempt would
+    /// show nothing at all: the row says which one it is.
+    pub(crate) fn crash_upload_waiting_text(
+        &self,
+        entry: &rivulet_core::crash_upload::UploadEntry,
+    ) -> String {
+        if entry.state == EntryState::AwaitingConsent {
+            return self.tr("crash_upload_waiting_awaiting").to_owned();
+        }
+        if self.crash_upload.in_flight() == Some(entry.id.as_str()) {
+            return self.tr("crash_upload_waiting_attempt").to_owned();
+        }
+        if !entry.is_due(now_unix()) {
+            return self.tr_fmt(
+                "crash_upload_waiting_next",
+                &[
+                    Self::crash_upload_time(entry.next_attempt_at),
+                    entry.attempts.to_string(),
+                ],
+            );
+        }
+        if self.crash_upload.launch_budget_spent() {
+            return self.tr("crash_upload_waiting_next_launch").to_owned();
+        }
+        self.tr("crash_upload_waiting_due").to_owned()
     }
 
     /// Drive the deferred upload once per frame.
@@ -521,7 +619,7 @@ mod tests {
     use super::*;
     use egui_kittest::kittest::Queryable;
     use rivulet_core::crash_upload::STATE_FILE_NAME;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
 
     const NOW: u64 = 1_800_000_000;
@@ -581,6 +679,32 @@ mod tests {
                 .expect("lock the recorded bodies")
                 .push(envelope.body.clone());
             self.reply.clone()
+        }
+    }
+
+    /// A transport that never answers until the test releases it.
+    struct HangingTransport {
+        release: Arc<AtomicBool>,
+    }
+
+    impl HangingTransport {
+        fn hanging() -> (Self, Arc<AtomicBool>) {
+            let release = Arc::new(AtomicBool::new(false));
+            (
+                Self {
+                    release: release.clone(),
+                },
+                release,
+            )
+        }
+    }
+
+    impl CrashUploadTransport for HangingTransport {
+        fn upload(&mut self, _envelope: &CrashEnvelope) -> UploadOutcome {
+            while !self.release.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            delivered()
         }
     }
 
@@ -953,6 +1077,7 @@ mod tests {
     #[test]
     fn the_settings_section_shows_waiting_reports_and_the_last_refusal() {
         let dir = TempDir::new("waiting-rows");
+        let next = now_unix() + 3_600;
         std::fs::write(
             dir.path().join(STATE_FILE_NAME),
             serde_json::json!({
@@ -969,7 +1094,7 @@ mod tests {
                     "redacted_home_paths": 0,
                     "state": "pending",
                     "attempts": 2,
-                    "next_attempt_at": 1_800_007_200u64,
+                    "next_attempt_at": next,
                 }],
                 "ledger": [],
                 "declined": [],
@@ -1003,7 +1128,7 @@ mod tests {
             "a waiting report is named by its title"
         );
         assert!(
-            root.query_by_label_contains("2027-01-15 10:00 UTC")
+            root.query_by_label_contains(&RivuletApp::crash_upload_time(next))
                 .is_some(),
             "the next attempt must be visible"
         );
@@ -1016,6 +1141,146 @@ mod tests {
                 .is_some(),
             "the last refusal must stay visible, not only in the status line"
         );
+    }
+
+    /// A sender that never returns must not park the report: after the
+    /// deadline the attempt counts as a retry, the slot frees and the late
+    /// answer is dropped instead of applied twice.
+    #[test]
+    fn a_hung_attempt_is_a_retry_after_the_deadline() {
+        let (dir, mut host) = host("hung");
+        let (transport, release) = HangingTransport::hanging();
+        host.install_transport(Box::new(transport));
+        let envelope = envelope("boom");
+        let id = envelope.id.clone();
+        assert_eq!(host.offer(envelope), Enqueue::Queued);
+        host.pump(NOW);
+        host.accept(&id, NOW);
+        host.pump(NOW);
+        assert_eq!(host.in_flight(), Some(id.as_str()));
+
+        host.pump(NOW + ATTEMPT_DEADLINE_SECONDS - 1);
+        assert_eq!(
+            host.in_flight(),
+            Some(id.as_str()),
+            "nothing is given up before the deadline"
+        );
+        assert!(host.take_event().is_none());
+
+        host.pump(NOW + ATTEMPT_DEADLINE_SECONDS);
+        assert!(
+            matches!(host.take_event(), Some(CrashUploadEvent::Retry)),
+            "a lost worker is a retry, not a delivery"
+        );
+        assert_eq!(host.in_flight(), None, "the lost worker must free the slot");
+        let entry = &host.queue().entries()[0];
+        assert_eq!(entry.attempts, 1);
+        assert_eq!(
+            entry.next_attempt_at,
+            NOW + ATTEMPT_DEADLINE_SECONDS + 30,
+            "the retry must grow the backoff from the deadline"
+        );
+
+        release.store(true, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(20));
+        host.pump(NOW + ATTEMPT_DEADLINE_SECONDS + 1);
+        assert!(host.take_event().is_none(), "a late answer must be ignored");
+        assert_eq!(host.queue().entries()[0].attempts, 1);
+        drop(dir);
+    }
+
+    /// The row must say why nothing is on the wire: the launch's spent
+    /// attempts, or the attempt that is running right now.
+    #[test]
+    fn the_waiting_row_says_why_the_attempt_is_not_running() {
+        let now = now_unix();
+
+        // An attempt is in flight: the row names it, even though the next
+        // attempt time is already behind us.
+        let (dir, mut holding) = host("in-flight-row");
+        let (transport, release) = HangingTransport::hanging();
+        holding.install_transport(Box::new(transport));
+        let report = envelope("boom");
+        let id = report.id.clone();
+        assert_eq!(holding.offer(report), Enqueue::Queued);
+        holding.pump(now);
+        holding.accept(&id, now);
+        holding.pump(now);
+        assert_eq!(holding.in_flight(), Some(id.as_str()));
+        let app = RivuletApp {
+            crash_upload: holding,
+            ..Default::default()
+        };
+        let mut harness = egui_kittest::Harness::new_ui_state(
+            |ui: &mut egui::Ui, app: &mut RivuletApp| {
+                app.draw_crash_upload_reports(ui);
+            },
+            app,
+        );
+        harness.set_size(egui::vec2(900.0, 400.0));
+        harness.run();
+        assert!(
+            harness
+                .root()
+                .query_by_label_contains("attempt running")
+                .is_some(),
+            "a running attempt must be named as one"
+        );
+        release.store(true, Ordering::SeqCst);
+        drop(dir);
+
+        // The launch made its three attempts, and the entry is due again
+        // after its backoff: the next start has to try, not this one.
+        let (dir, mut busy) = host("budget-row");
+        busy.install_transport(Box::new(FakeTransport::new(
+            &Arc::new(AtomicUsize::new(0)),
+            UploadOutcome::Retry { after: None },
+        )));
+        let report = envelope("boom");
+        let id = report.id.clone();
+        assert_eq!(busy.offer(report), Enqueue::Queued);
+        let base = now.saturating_sub(10_000);
+        busy.pump(base);
+        busy.accept(&id, base);
+        let mut at = base;
+        for step in 0..rivulet_core::crash_upload::MAX_ATTEMPTS_PER_LAUNCH {
+            loop {
+                busy.pump(at);
+                if busy.take_event().is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            at += if step == 0 { 40 } else { 200 };
+        }
+        assert!(busy.queue().launch_budget_spent());
+        assert!(
+            busy.queue()
+                .entries()
+                .first()
+                .is_some_and(|entry| entry.is_due(now)),
+            "the seeded entry must be due again by the real clock"
+        );
+        let app = RivuletApp {
+            crash_upload: busy,
+            ..Default::default()
+        };
+        let mut harness = egui_kittest::Harness::new_ui_state(
+            |ui: &mut egui::Ui, app: &mut RivuletApp| {
+                app.draw_crash_upload_reports(ui);
+            },
+            app,
+        );
+        harness.set_size(egui::vec2(900.0, 400.0));
+        harness.run();
+        assert!(
+            harness
+                .root()
+                .query_by_label_contains("spent all attempts for this start")
+                .is_some(),
+            "a due report without attempts left must name the next start"
+        );
+        drop(dir);
     }
 
     #[test]

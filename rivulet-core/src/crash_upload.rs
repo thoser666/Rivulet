@@ -360,6 +360,12 @@ impl UploadEntry {
         }
     }
 
+    /// Whether this entry is due at `now_unix`, with the same clock-skew
+    /// rule as [`UploadQueue::due`].
+    pub fn is_due(&self, now_unix: u64) -> bool {
+        is_due(self.next_attempt_at, now_unix)
+    }
+
     /// The envelope this entry would send, for the consent preview and for
     /// the transport.
     pub fn envelope(&self) -> CrashEnvelope {
@@ -579,6 +585,16 @@ impl UploadQueue {
                     .then(left.created_unix.cmp(&right.created_unix))
                     .then_with(|| left.id.cmp(&right.id))
             })
+    }
+
+    /// Whether this launch already made its attempts.
+    ///
+    /// [`UploadQueue::due`] answers `None` from now on, so a due report
+    /// waits for the next launch, not for a moment: a caller that shows
+    /// `next_attempt_at` must say so instead of a time that already
+    /// passed.
+    pub fn launch_budget_spent(&self) -> bool {
+        self.attempts_this_launch >= MAX_ATTEMPTS_PER_LAUNCH
     }
 
     /// Record what the transport did with the entry `id`.
@@ -1327,6 +1343,10 @@ mod tests {
         let mut queue = queued("attempts");
         let id = queue.entries()[0].id.clone();
         queue.grant(&id, 0);
+        assert!(
+            !queue.launch_budget_spent(),
+            "the launch still has attempts"
+        );
         for attempt in 0..MAX_ATTEMPTS_PER_LAUNCH {
             let now = 1_000 * u64::from(attempt + 1);
             let due = queue.due(now).expect("due while attempts remain");
@@ -1338,6 +1358,10 @@ mod tests {
             queue.due(1_000_000),
             None,
             "a crash loop must not hammer the service"
+        );
+        assert!(
+            queue.launch_budget_spent(),
+            "a caller must be able to say the next launch tries again"
         );
         // The entry survives, so the next launch tries again.
         assert_eq!(queue.entries().len(), 1);
@@ -1380,6 +1404,11 @@ mod tests {
         );
 
         queue.entries[0].next_attempt_at = 60;
+        assert!(
+            !queue.entries()[0].is_due(0),
+            "a normal backoff is still respected"
+        );
+        assert!(queue.entries()[0].is_due(60));
         assert_eq!(queue.due(0), None, "a normal backoff is still respected");
         assert_eq!(queue.due(60).map(|entry| entry.id.clone()), Some(id));
     }
