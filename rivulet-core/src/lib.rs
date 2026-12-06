@@ -105,6 +105,7 @@ pub use crash_upload::{
     Consent, CrashEnvelope, CrashUploadTransport, Enqueue, EntryState, UploadEntry, UploadOutcome,
     UploadQueue, MAX_ENVELOPE_BYTES, MAX_LEDGER_ENTRIES,
 };
+pub mod feature_request;
 pub mod youtube_chat;
 pub use youtube_chat::{
     chat_auth_matrix, form_encode_component, youtube_insert_body, youtube_quota_exhausted,

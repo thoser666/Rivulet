@@ -184,12 +184,24 @@ const MIN_BODY_CHARS: usize = 512;
 /// issue composer. Kept here — rather than in the GUI — so the encoding is
 /// covered by tests instead of being trusted at the call site.
 pub fn issue_url(repository: &str, report: &CrashReport) -> String {
+    issue_url_for(repository, "bug", &report.title, &report.body)
+}
+
+/// Build the prefilled GitHub issue URL for a title and a body under `label`.
+///
+/// Shared by the crash report (`bug`) and the feature request
+/// (`enhancement`): one encoder and one URL shape, so the two prefilled
+/// issues cannot drift apart. `label` is a plain GitHub label token and the
+/// repository is trusted the same way — neither comes from user text.
+pub(crate) fn issue_url_for(repository: &str, label: &str, title: &str, body: &str) -> String {
     let mut url = String::from("https://github.com/");
     url.push_str(repository.trim_matches('/'));
-    url.push_str("/issues/new?labels=bug&title=");
-    url.push_str(&percent_encode(&report.title));
+    url.push_str("/issues/new?labels=");
+    url.push_str(label);
+    url.push_str("&title=");
+    url.push_str(&percent_encode(title));
     url.push_str("&body=");
-    url.push_str(&percent_encode(&report.body));
+    url.push_str(&percent_encode(body));
     url
 }
 
@@ -300,9 +312,21 @@ fn replace_path_aware(input: &str, needle: &str) -> (String, usize) {
 /// deliberate (a hand-copied record must already be clean) and idempotent,
 /// because the placeholders contain neither a stream scheme nor a home path.
 pub(crate) fn redact_record_text(input: &str, home_dir: Option<&std::path::Path>) -> String {
-    let (streams, _) = redact_stream_urls(input);
-    let (paths, _) = redact_home_paths(&streams, home_dir);
-    paths
+    redact_counted(input, home_dir).0
+}
+
+/// Redact stream URLs and home paths, and count each replacement.
+///
+/// [`redact_record_text`] keeps no counts because a crash record is read by
+/// hand; the feature-request path does keep them, because its issue body
+/// discloses what was replaced.
+pub(crate) fn redact_counted(
+    input: &str,
+    home_dir: Option<&std::path::Path>,
+) -> (String, usize, usize) {
+    let (streams, stream_urls) = redact_stream_urls(input);
+    let (paths, home_paths) = redact_home_paths(&streams, home_dir);
+    (paths, stream_urls, home_paths)
 }
 
 fn redact_home_paths(input: &str, home_dir: Option<&std::path::Path>) -> (String, usize) {

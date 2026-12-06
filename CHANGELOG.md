@@ -1,5 +1,14 @@
 ## [Unreleased]
 
+- feat(gui): **Settings can file a feature request on the same local-only
+  path as a crash report.** The crash-report section gained a title and a
+  description field: the text is redacted for stream URLs and home paths
+  (with the counts disclosed in the issue), and the button opens a prefilled
+  GitHub issue labeled `enhancement` instead of the crash body. Nothing is
+  transmitted by Rivulet — the text is percent-encoded into the issue
+  composer, and a browser that cannot be opened leaves the URL on the
+  clipboard instead.
+
 - fix(crash-upload): **a queued report expires after 30 days and carries the
   crash's own time.** The queue kept every queued body on disk until it was
   delivered or declined, and stamped `created_unix` with the launch that

@@ -1597,6 +1597,13 @@ impl RivuletApp {
             // Deferred upload: what is waiting, what was delivered, and
             // the last refusal of the service.
             self.draw_crash_upload_reports(ui);
+
+            // Settings: feature requests. The same local contract as the
+            // crash report: the text is redacted, then opened as a prefilled
+            // GitHub issue — nothing is transmitted by Rivulet.
+            let feature_section = self.tr("feature_request_section");
+            self.settings_section_header(ui, "feature_request_section", feature_section);
+            self.draw_feature_request(ui);
         }
     }
 
@@ -1628,6 +1635,46 @@ impl RivuletApp {
                 theme::StatusColors::for_ui(ui).error,
                 self.tr_fmt("crash_upload_rejected", &[reason.to_owned()]),
             );
+        }
+    }
+
+    /// Draw the feature-request draft and its button.
+    ///
+    /// Split out of the Settings page for the same reason as the delivered
+    /// list: a kittest renders this block without the page's device
+    /// enumeration. The button is disabled until both fields hold text, so an
+    /// empty composer never opens; the note names the label and the
+    /// redaction, because that is what the user is agreeing to by clicking.
+    pub(crate) fn draw_feature_request(&mut self, ui: &mut egui::Ui) {
+        let title_label = self.tr("feature_request_title_label");
+        let title_hint = self.tr("feature_request_title_hint");
+        let body_label = self.tr("feature_request_body_label");
+        let body_hint = self.tr("feature_request_body_hint");
+        let button = self.tr("feature_request_button");
+        let note = self.tr("feature_request_note");
+        ui.horizontal(|ui| {
+            ui.label(title_label);
+            ui.add(
+                egui::TextEdit::singleline(&mut self.feature_request_title)
+                    .hint_text(title_hint)
+                    .desired_width(360.0),
+            );
+        });
+        ui.label(body_label);
+        ui.add(
+            egui::TextEdit::multiline(&mut self.feature_request_body)
+                .hint_text(body_hint)
+                .desired_width(f32::INFINITY)
+                .desired_rows(5),
+        );
+        let ready = !self.feature_request_title.trim().is_empty()
+            && !self.feature_request_body.trim().is_empty();
+        if ui.add_enabled(ready, egui::Button::new(button)).clicked() {
+            self.open_feature_request(ui.ctx());
+        }
+        ui.small(note);
+        if let Some(status) = self.feature_request_status.clone() {
+            ui.small(status);
         }
     }
 

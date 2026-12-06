@@ -1194,6 +1194,7 @@ const SETTINGS_SECTIONS: &[(SettingsGroup, &str)] = &[
     (SettingsGroup::Advanced, "discord_section"),
     (SettingsGroup::Advanced, "telemetry_section"),
     (SettingsGroup::Advanced, "crash_report_section"),
+    (SettingsGroup::Advanced, "feature_request_section"),
 ];
 
 /// Every group in sidebar order, so the filter walks them deterministically.
@@ -1441,6 +1442,16 @@ pub struct RivuletApp {
     /// sink returned is only copied, because opening it would take the user
     /// away from the status line that says where the report went.
     crash_report_open_browser: bool,
+    /// Draft title of the feature-request issue. Persisted, so a request the
+    /// user started survives a restart.
+    feature_request_title: String,
+    /// Draft description of the feature request. Persisted for the same
+    /// reason.
+    feature_request_body: String,
+    /// Result of the last "open prefilled issue" click, shown under the
+    /// fields. Not persisted: a status from the last session is stale.
+    #[serde(skip)]
+    feature_request_status: Option<String>,
     /// The crashes previous runs left behind, adopted at startup.
     ///
     /// This is the OBS path: a panic aborts the process, so there was no
@@ -2464,6 +2475,9 @@ impl Default for RivuletApp {
             crash_report_text: None,
             crash_report_url: None,
             crash_report_open_browser: true,
+            feature_request_title: String::new(),
+            feature_request_body: String::new(),
+            feature_request_status: None,
             // `new()` fills the record and its directory from disk. The
             // default leaves both empty, so neither a test nor a restored
             // settings blob can claim a crash that nothing found.
@@ -7314,6 +7328,49 @@ impl RivuletApp {
         self.chat_state = state;
     }
 
+    /// The prefilled GitHub issue URL for the current feature-request draft.
+    ///
+    /// `None` until both fields hold text, which is also what enables the
+    /// button. Pure apart from the home-directory lookup, so the redaction
+    /// and the `enhancement` label are testable without a browser.
+    fn feature_request_url(&self) -> Option<String> {
+        let home = dirs::home_dir();
+        let request = rivulet_core::feature_request::FeatureRequest::build(
+            &rivulet_core::feature_request::FeatureRequestInput {
+                title: &self.feature_request_title,
+                body: &self.feature_request_body,
+                app_version: env!("CARGO_PKG_VERSION"),
+                platform: rivulet_core::telemetry::platform_code(),
+                home_dir: home.as_deref(),
+            },
+        )?;
+        Some(rivulet_core::feature_request::issue_url(
+            CRASH_REPORT_REPOSITORY,
+            &request,
+        ))
+    }
+
+    /// Open the prefilled feature-request issue in the browser.
+    ///
+    /// Opening the issue is the whole point; when that fails, the URL still
+    /// lands on the clipboard, so the draft degrades to "paste it yourself"
+    /// instead of to "nothing happened" — the same fallback the crash report
+    /// uses. Nothing is copied on success: the composer is already open.
+    pub(crate) fn open_feature_request(&mut self, ctx: &egui::Context) {
+        let Some(url) = self.feature_request_url() else {
+            return;
+        };
+        match open::that(&url) {
+            Ok(()) => self.feature_request_status = None,
+            Err(error) => {
+                tracing::warn!(%error, "Could not open the feature-request issue");
+                ctx.copy_text(url);
+                self.feature_request_status =
+                    Some(self.tr("feature_request_open_failed").to_owned());
+            }
+        }
+    }
+
     /// Build a redacted crash report from today's log and return the URL of
     /// a prefilled GitHub issue plus the report body.
     ///
@@ -11208,6 +11265,104 @@ mod tests {
             fallback.body.contains("buffer negotiation failed"),
             "a missing log must still report the record's block: {}",
             fallback.body
+        );
+    }
+
+    /// The feature-request path has the same local contract as the crash
+    /// report: redacted text and a prefilled composer, never a socket. A
+    /// stream URL and the user's home directory in their own words must not
+    /// reach the GitHub URL, and the label must be `enhancement`.
+    #[test]
+    fn the_feature_request_url_is_redacted_and_labeled_enhancement() {
+        let mut app = RivuletApp {
+            feature_request_title: "Add a mixer hotkey".to_owned(),
+            feature_request_body: "I stream to rtmp://live.invalid/app/SECRET.".to_owned(),
+            ..Default::default()
+        };
+        let home = dirs::home_dir();
+        if let Some(home) = &home {
+            app.feature_request_body = format!(
+                "I keep clips in {} and stream to rtmp://live.invalid/app/SECRET.",
+                home.join("clips").display()
+            );
+        }
+
+        let url = app
+            .feature_request_url()
+            .expect("a filled draft must produce an issue URL");
+        assert!(
+            url.starts_with("https://github.com/thoser666/Rivulet/issues/new?"),
+            "{url}"
+        );
+        assert!(url.contains("labels=enhancement"), "{url}");
+        assert!(
+            !url.contains("labels=bug"),
+            "a feature request is not a bug report: {url}"
+        );
+        assert!(
+            !url.contains("SECRET"),
+            "a stream key must not reach the issue URL: {url}"
+        );
+        assert!(
+            !url.split("&body=").nth(1).expect("a body").contains(' '),
+            "the description must stay percent-encoded: {url}"
+        );
+        if let Some(home) = &home {
+            if let Some(user) = home.file_name() {
+                let user = user.to_string_lossy();
+                assert!(
+                    !url.contains(user.as_ref()),
+                    "the home directory must be redacted: {url}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_feature_request_needs_a_title_and_a_description() {
+        let mut app = RivuletApp::default();
+        assert!(app.feature_request_url().is_none());
+        app.feature_request_title = "Add a hotkey".to_owned();
+        assert!(
+            app.feature_request_url().is_none(),
+            "a title alone would open an empty composer"
+        );
+        app.feature_request_body = "   ".to_owned();
+        assert!(app.feature_request_url().is_none());
+        app.feature_request_body = "It would help with mixing.".to_owned();
+        assert!(app.feature_request_url().is_some());
+    }
+
+    /// The Settings block has to be reachable and must show both fields and
+    /// the action; the draft's emptiness is what disables the button.
+    #[test]
+    fn the_feature_request_section_renders_its_fields() {
+        use egui_kittest::kittest::Queryable;
+
+        let app = RivuletApp {
+            feature_request_title: "Add a mixer hotkey".to_owned(),
+            feature_request_body: "It would help with mixing.".to_owned(),
+            ..Default::default()
+        };
+        let mut harness = egui_kittest::Harness::new_ui_state(
+            |ui: &mut egui::Ui, app: &mut RivuletApp| {
+                app.draw_feature_request(ui);
+            },
+            app,
+        );
+        harness.set_size(egui::vec2(900.0, 500.0));
+        harness.run();
+
+        let root = harness.root();
+        for label in ["Title", "Description", "Open prefilled issue"] {
+            assert!(
+                root.query_by_label(label).is_some(),
+                "the feature-request block must render {label}"
+            );
+        }
+        assert!(
+            root.query_by_label_contains("enhancement").is_some(),
+            "the note must name the label the issue gets"
         );
     }
 
