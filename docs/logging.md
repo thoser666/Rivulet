@@ -163,9 +163,11 @@ Default locations:
 ## Crash reports from the Settings tab
 
 **Settings → Crash report → *Copy crash report and open a prefilled issue***
-builds the bug report for you: it reads today's daily log, extracts the
-`RIVULET CRASH` blocks together with the ~50 log lines before each one, and
-then
+builds the bug report for you: it reads the daily log of the day each
+pending crash happened — a crash from yesterday is reported with
+yesterday's lines — or today's log when there is no pending crash, extracts
+the `RIVULET CRASH` blocks together with the ~50 log lines before each
+one, and then
 
 1. **redacts** the result — every `rtmp(s)`/`rtmpt`/`srt` URL (including an
    SRT passphrase) becomes `<redacted stream URL>`, and your home directory
@@ -303,8 +305,10 @@ is included, so a crash that survives a build is reported again for the new
 build. The upload is `PUT reports/{id}` — `201` the first time, `200` with
 the same URL when the service already has it — so a retry after a lost
 response cannot duplicate a report. The id is never recomputed per attempt:
-it is the idempotency key. Three scopes keep a crash from being offered
-twice: in the queue (one entry per id), across launches (a ledger of the
+it is the idempotency key, and the text comes from the log of the crash's
+own day, so the same record rebuilds the same id on the next launch.
+Three scopes keep a crash from being offered twice: in the queue (one entry
+per id), across launches (a ledger of the
 last 32 delivered reports) and within a launch (at most three attempts,
 one in flight).
 

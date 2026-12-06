@@ -7334,16 +7334,57 @@ impl RivuletApp {
         self.build_crash_report_with(&self.crash_record_pending)
     }
 
-    /// Build one report from the daily log plus `records`.
+    /// Build one report from the logs of the days `records` crashed on.
     fn build_crash_report_with(
         &self,
         records: &[rivulet_core::crash_record::CrashRecord],
     ) -> rivulet_core::crash_report::CrashReport {
-        let mut log = std::fs::read_to_string(crate::logging::log_path(
-            &crate::logging::LogConfig::default_directory(),
-            rivulet_core::local_now().date(),
-        ))
-        .unwrap_or_default();
+        Self::crash_report_from_records(&crate::logging::LogConfig::default_directory(), records)
+    }
+
+    /// Build one report from the log of each crash's own day.
+    ///
+    /// Not from today's log: the envelope id is a hash of the report text,
+    /// so a body rebuilt from a log that has grown since is a different id.
+    /// `Keep local` remembers the id it declined and the ledger the id it
+    /// delivered, so a new id means the same crash is asked again and, if
+    /// its record outlived a delivery, uploaded a second time.
+    ///
+    /// A crash's day is its *local* day, because that is what names the log
+    /// file; see [`Self::crash_log_date`].
+    fn crash_report_from_records(
+        log_directory: &std::path::Path,
+        records: &[rivulet_core::crash_record::CrashRecord],
+    ) -> rivulet_core::crash_report::CrashReport {
+        // Without a record the button reports today's log: that is the path
+        // for a crash whose record was already handed over or deleted.
+        let mut days: Vec<time::Date> = if records.is_empty() {
+            vec![rivulet_core::local_now().date()]
+        } else {
+            records
+                .iter()
+                .map(|record| Self::crash_log_date(record.timestamp_unix))
+                .collect()
+        };
+        // Oldest day first, so several records read in the order they
+        // happened. A day whose log the retention already deleted
+        // contributes no lines; the record's own block still carries it.
+        days.sort_unstable();
+        days.dedup();
+        let mut log = String::new();
+        for day in days {
+            let Ok(text) = std::fs::read_to_string(crate::logging::log_path(log_directory, day))
+            else {
+                continue;
+            };
+            if text.is_empty() {
+                continue;
+            }
+            if !log.is_empty() {
+                log.push('\n');
+            }
+            log.push_str(&text);
+        }
         // Pending crash records are appended as crash blocks. They are the
         // only trace runs that died before they could write a log line left
         // behind, and going through the block means the existing redaction
@@ -7360,6 +7401,20 @@ impl RivuletApp {
             home_dir: dirs::home_dir().as_deref(),
             log: &log,
         })
+    }
+
+    /// The local date of the log a crash at `timestamp_unix` was written to.
+    ///
+    /// The log file is named after the local day. The offset at the time of
+    /// the crash is not recoverable without a time-zone database, so the
+    /// current local offset is applied: only a crash within an hour of
+    /// midnight on a DST switch can land on the neighbouring day, and that
+    /// day's log then contributes no lines instead of the wrong ones.
+    fn crash_log_date(timestamp_unix: u64) -> time::Date {
+        let now = rivulet_core::local_now();
+        time::OffsetDateTime::from_unix_timestamp(timestamp_unix as i64)
+            .map(|crashed_at| crashed_at.to_offset(now.offset()).date())
+            .unwrap_or_else(|_| now.date())
     }
 
     /// Drain the pending crash-report request: build the report, put it on
@@ -11046,6 +11101,93 @@ mod tests {
                 url: "https://example.invalid/reports/1".to_owned(),
             }
         }
+    }
+
+    /// The report text is built from the log of the day the crash happened,
+    /// so its id is the same on the next launch: `Keep local` remembers the
+    /// id it declined and the ledger the id it delivered, so a report
+    /// rebuilt from a log that has grown meanwhile is asked again.
+    #[test]
+    fn a_report_is_built_from_the_log_of_the_day_the_crash_happened() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let now = rivulet_core::local_now();
+        let crashed_on = now.date() - time::Duration::days(1);
+        let crashed_at = crashed_on
+            .with_hms(10, 0, 0)
+            .expect("a valid local time")
+            .assume_offset(now.offset());
+        std::fs::write(
+            crate::logging::log_path(dir.path(), crashed_on),
+            "the line before yesterday's crash\n\
+             ===== RIVULET CRASH =====\n\
+             context: recording\n\
+             error: the crash of yesterday\n\
+             ===== END RIVULET CRASH =====\n",
+        )
+        .expect("write the crash day's log");
+        std::fs::write(
+            crate::logging::log_path(dir.path(), now.date()),
+            "===== RIVULET CRASH =====\n\
+             context: startup\n\
+             error: the crash of today\n\
+             ===== END RIVULET CRASH =====\n",
+        )
+        .expect("write today's log");
+
+        let record = rivulet_core::CrashRecord {
+            timestamp_unix: crashed_at.unix_timestamp() as u64,
+            location: "rivulet_core::capture::run:412".to_owned(),
+            message: "buffer negotiation failed".to_owned(),
+            backtrace: vec!["   0: rivulet_core::capture::run".to_owned()],
+        };
+        let report =
+            RivuletApp::crash_report_from_records(dir.path(), std::slice::from_ref(&record));
+        assert!(
+            report.body.contains("the crash of yesterday"),
+            "the crash day's log must become the report: {}",
+            report.body
+        );
+        assert!(
+            !report.body.contains("the crash of today"),
+            "today's log must never become the crash's report: {}",
+            report.body
+        );
+
+        // A later launch appends to today's log before it rebuilds the
+        // report: the text must not move, or the id that `Keep local` and
+        // the ledger remember would not match any more.
+        std::fs::write(
+            crate::logging::log_path(dir.path(), now.date()),
+            "a line the next launch appended\n",
+        )
+        .expect("replace today's log");
+        let rebuilt =
+            RivuletApp::crash_report_from_records(dir.path(), std::slice::from_ref(&record));
+        assert_eq!(rebuilt.body, report.body);
+        let id = |report: &rivulet_core::crash_report::CrashReport| {
+            rivulet_core::CrashEnvelope::id_for(
+                &report.title,
+                &report.body,
+                env!("CARGO_PKG_VERSION"),
+            )
+        };
+        assert_eq!(
+            id(&rebuilt),
+            id(&report),
+            "the id is what Keep local and the ledger remember"
+        );
+
+        // The retention pass can delete the crash day's log before the
+        // record is reported: the record's own block still carries the
+        // crash, instead of borrowing today's unrelated lines.
+        let empty = tempfile::tempdir().expect("temp dir");
+        let fallback =
+            RivuletApp::crash_report_from_records(empty.path(), std::slice::from_ref(&record));
+        assert!(
+            fallback.body.contains("buffer negotiation failed"),
+            "a missing log must still report the record's block: {}",
+            fallback.body
+        );
     }
 
     /// A crash loop leaves a record per crash behind. The deferred upload

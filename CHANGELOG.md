@@ -1,5 +1,18 @@
 ## [Unreleased]
 
+- fix(gui): **a crash report is built from the log of its own day.** The
+  report text — and with it the report id — was built from *today's* log, so
+  the same crash record rebuilt a different id on a later launch: `Keep
+  local` asked about the same crash again, and the ledger of delivered
+  reports no longer recognised the one it had already delivered. The report
+  now reads the daily log of the day each pending crash happened, still
+  appends the record's own `RIVULET CRASH` block, and contributes nothing
+  for a day whose log retention already deleted it — the record alone still
+  carries the crash. Without a pending record the button keeps reporting
+  today's log. Pinned by
+  `a_report_is_built_from_the_log_of_the_day_the_crash_happened`; the
+  manual procedure in `docs/logging.md` says which log it reads.
+
 - feat(chat): **the chat overlay is adjustable from the dock.** Font size, line
   count and panel opacity were baked into `ChatOverlayStyle::default()`, so
   tuning the panel to a stream meant editing code. The chat dock now has a
