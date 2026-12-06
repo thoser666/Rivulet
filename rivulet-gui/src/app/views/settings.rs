@@ -104,6 +104,33 @@ impl RivuletApp {
         });
     }
 
+    /// A quiet hint in the top bar when a newer release is known.
+    ///
+    /// A check that failed, is still running, or found nothing shows nothing:
+    /// the startup check must not nag. A click opens Settings and asks it to
+    /// scroll to the Updates section — no modal, no download, no install.
+    /// Split out so a kittest can render it without the rest of the frame.
+    pub(crate) fn draw_update_hint(&mut self, ui: &mut egui::Ui) {
+        let UpdateUi::Available(info) = self.update_ui_snapshot() else {
+            return;
+        };
+        let colors = theme::StatusColors::for_ui(ui);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let label = self.tr_fmt("update_hint_top_bar", std::slice::from_ref(&info.version));
+            let hover = self.tr_fmt("update_available", std::slice::from_ref(&info.version));
+            let response = ui
+                .add(
+                    egui::Button::new(egui::RichText::new(label).color(colors.warning))
+                        .frame(false),
+                )
+                .on_hover_text(hover);
+            if response.clicked() {
+                self.view = AppView::Settings;
+                self.settings_scroll_updates = true;
+            }
+        });
+    }
+
     /// Render the auto-update section below the recording controls.
     pub(crate) fn draw_update_status(&mut self, ui: &mut egui::Ui) {
         let colors = theme::StatusColors::for_ui(ui);
@@ -299,7 +326,12 @@ impl RivuletApp {
     /// Draw a Settings section header. While the filter is active and this
     /// section's title matches it, the header is framed in the accent color so
     /// the hit stands out inside a group that stayed visible.
-    pub(crate) fn settings_section_header(&self, ui: &mut egui::Ui, key: &str, label: &str) {
+    pub(crate) fn settings_section_header(
+        &self,
+        ui: &mut egui::Ui,
+        key: &str,
+        label: &str,
+    ) -> egui::Response {
         ui.separator();
         let matched = settings_filter_query(&self.settings_filter)
             .is_some_and(|query| settings_section_hits(&query, key));
@@ -311,11 +343,10 @@ impl RivuletApp {
                 .stroke(egui::Stroke::new(1.0, accent))
                 .inner_margin(egui::Margin::symmetric(6, 2))
                 .corner_radius(egui::CornerRadius::same(4))
-                .show(ui, |ui| {
-                    ui.label(text);
-                });
+                .show(ui, |ui| ui.label(text))
+                .inner
         } else {
-            ui.label(text);
+            ui.label(text)
         }
     }
 
@@ -743,7 +774,6 @@ impl RivuletApp {
         // and highlight their sections, non-matching groups
         // vanish from the page.
         let settings_query = self.draw_settings_filter(ui);
-        self.handle_update_actions(ui.ctx().clone());
 
         // Plugin permission-review dialog (drawn on top of
         // the settings view while a review is open).
@@ -1433,7 +1463,10 @@ impl RivuletApp {
                 }
             }
             ui.small(midi_hint);
-            self.settings_section_header(ui, "updates", self.tr("updates"));
+            let updates_header = self.settings_section_header(ui, "updates", self.tr("updates"));
+            if std::mem::take(&mut self.settings_scroll_updates) {
+                ui.scroll_to_rect(updates_header.rect, Some(egui::Align::Center));
+            }
             ui.horizontal(|ui| {
                 ui.label(self.tr_fmt(
                     "updates_current_version",

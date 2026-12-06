@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+- feat(gui): **a newer release is visible from the first frame.** The update
+  check now runs once at startup instead of waiting for Settings to be
+  opened, and a quiet top-bar hint opens Settings → Updates; nothing is
+  downloaded or installed without a click.
 - fix(crash-upload): **a waiting report that expires unsent no longer
   disappears without a word.** Settings → Crash report now says how many
   waiting reports expired unsent, and the queue file keeps their ids apart

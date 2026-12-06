@@ -1268,6 +1268,10 @@ pub struct RivuletApp {
     /// settings the user came back for.
     #[serde(skip)]
     settings_filter: String,
+    /// Set by the top-bar update hint: the next Settings draw scrolls to the
+    /// Updates section. Not persisted.
+    #[serde(skip)]
+    settings_scroll_updates: bool,
     /// Reduce-motion state currently applied to the egui context (`None`
     /// until first applied). Not persisted.
     #[serde(skip)]
@@ -2431,6 +2435,7 @@ impl Default for RivuletApp {
             motion_applied: None,
             settings_groups: SettingsGroupState::default(),
             settings_filter: String::new(),
+            settings_scroll_updates: false,
             os_reduced_motion: None,
             os_reduced_motion_probed_at: None,
             discord_presence_enabled: true,
@@ -9635,6 +9640,11 @@ impl eframe::App for RivuletApp {
         // ── Hotkey handling ────────────────────────────────────────
         let ctx = ui.ctx();
 
+        // One update check per launch, from the first frame on: the top-bar
+        // hint must not wait until Settings is opened. Queued check, download
+        // and install clicks are handled here as well.
+        self.handle_update_actions(ctx.clone());
+
         // Flip "Finalizing recording…" → "Recording saved." as soon as the
         // background stop teardown (EOS, auto-remux, cloud upload) finished.
         self.poll_stop_finalization();
@@ -10096,6 +10106,9 @@ impl eframe::App for RivuletApp {
                             }
                         });
                     });
+                    // Only a hint: the check runs on the first frame, and
+                    // nothing is downloaded or installed without a click.
+                    self.draw_update_hint(ui);
                 });
             });
 
@@ -19694,5 +19707,87 @@ type = {{ kind = "ui_panel", entry_point = "plugin.wasm" }}
             );
         }
         assert_eq!(pushes, 7, "one encoder push per capture drain");
+    }
+
+    fn available_update() -> rivulet_updater::UpdateInfo {
+        rivulet_updater::UpdateInfo {
+            version: "0.66.0".to_owned(),
+            tag: "v0.66.0".to_owned(),
+            html_url: "https://example.invalid/releases/v0.66.0".to_owned(),
+            asset: None,
+        }
+    }
+
+    fn app_with_update(state: UpdateUi) -> RivuletApp {
+        let app = RivuletApp::default();
+        *app.update_ui.lock().unwrap_or_else(|e| e.into_inner()) = state;
+        app
+    }
+
+    #[test]
+    fn the_top_bar_hint_names_an_available_update() {
+        use egui_kittest::kittest::Queryable;
+
+        let app = app_with_update(UpdateUi::Available(available_update()));
+        let mut harness = egui_kittest::Harness::new_ui_state(
+            |ui: &mut egui::Ui, app: &mut RivuletApp| app.draw_update_hint(ui),
+            app,
+        );
+        harness.set_size(egui::vec2(600.0, 80.0));
+        harness.run();
+        assert!(
+            harness.root().query_by_label("Update 0.66.0").is_some(),
+            "a known newer release needs a visible hint"
+        );
+    }
+
+    #[test]
+    fn the_top_bar_hint_opens_settings_updates() {
+        use egui_kittest::kittest::Queryable;
+
+        let app = app_with_update(UpdateUi::Available(available_update()));
+        let opened = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let probe = std::sync::Arc::clone(&opened);
+        let mut harness = egui_kittest::Harness::new_ui_state(
+            move |ui: &mut egui::Ui, app: &mut RivuletApp| {
+                app.draw_update_hint(ui);
+                *probe.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some((app.view, app.settings_scroll_updates));
+            },
+            app,
+        );
+        harness.set_size(egui::vec2(600.0, 80.0));
+        harness.run();
+        harness.root().get_by_label("Update 0.66.0").click();
+        harness.run();
+        assert_eq!(
+            *opened.lock().unwrap_or_else(|e| e.into_inner()),
+            Some((AppView::Settings, true)),
+            "a click must open Settings and ask it to scroll to Updates"
+        );
+    }
+
+    #[test]
+    fn no_hint_without_an_available_update() {
+        use egui_kittest::kittest::Queryable;
+
+        for state in [
+            UpdateUi::Idle,
+            UpdateUi::Checking,
+            UpdateUi::UpToDate,
+            UpdateUi::Error("offline".to_owned()),
+        ] {
+            let app = app_with_update(state);
+            let mut harness = egui_kittest::Harness::new_ui_state(
+                |ui: &mut egui::Ui, app: &mut RivuletApp| app.draw_update_hint(ui),
+                app,
+            );
+            harness.set_size(egui::vec2(600.0, 80.0));
+            harness.run();
+            assert!(
+                harness.root().query_by_label("Update 0.66.0").is_none(),
+                "only an available update may show the hint"
+            );
+        }
     }
 }
