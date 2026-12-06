@@ -496,6 +496,7 @@ Discord Rich Presence. Never includes stream keys, URLs, paths or window titles.
                 ("crash_upload_rejected", "The service refused the report ({0}). It stays local; the manual path is still available."),
                 ("crash_upload_copy_link", "Copy link"),
                 ("crash_upload_open_report", "Open report"),
+                ("crash_upload_link_not_https", "The stored link is not an https address, so it is neither copied nor opened."),
 
                 ("discord_client_id", "Application client ID"),
                 ("discord_client_id_hint", "e.g. 1234567890123456789"),
@@ -1439,6 +1440,7 @@ Discord Rich Presence. Enthält nie Stream-Keys, URLs, Pfade oder Fenstertitel."
                 ("crash_upload_rejected", "Der Dienst hat den Report abgelehnt ({0}). Er bleibt lokal; der manuelle Weg ist weiterhin verfügbar."),
                 ("crash_upload_copy_link", "Link kopieren"),
                 ("crash_upload_open_report", "Report öffnen"),
+                ("crash_upload_link_not_https", "Der gespeicherte Link ist keine https-Adresse und wird deshalb weder kopiert noch geöffnet."),
 
                 ("discord_client_id", "Anwendungs-Client-ID"),
                 ("discord_client_id_hint", "z. B. 1234567890123456789"),

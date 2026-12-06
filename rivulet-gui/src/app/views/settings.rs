@@ -1629,11 +1629,29 @@ impl RivuletApp {
                         };
                         ui.add(egui::Label::new(title).truncate())
                             .on_hover_text(entry.url.as_str());
-                        if ui.button(self.tr("crash_upload_copy_link")).clicked() {
+                        // Both buttons act only on a stored `https://` link:
+                        // the ledger is a file another process can write,
+                        // and opening a tampered path would start a program
+                        // instead of a report. A disabled button says why.
+                        let link_ok = entry.is_https();
+                        let copy = ui.add_enabled(
+                            link_ok,
+                            egui::Button::new(self.tr("crash_upload_copy_link")),
+                        );
+                        if copy.clicked() {
                             ui.ctx().copy_text(entry.url.clone());
                         }
-                        if ui.button(self.tr("crash_upload_open_report")).clicked() {
+                        let open = ui.add_enabled(
+                            link_ok,
+                            egui::Button::new(self.tr("crash_upload_open_report")),
+                        );
+                        if open.clicked() {
                             let _ = open::that(&entry.url);
+                        }
+                        if !link_ok {
+                            let why = self.tr("crash_upload_link_not_https");
+                            copy.on_disabled_hover_text(why);
+                            open.on_disabled_hover_text(why);
                         }
                     });
                 }

@@ -332,7 +332,9 @@ delivered it. The ledger keeps it next to the report's id, title and
 delivery time, and **Settings → Crash report** lists the ledger newest
 first: the delivery time (UTC) and the redacted report title per row, the
 host of the URL for an entry written before the title was stored, and
-`Copy link` / `Open report` per row. The URL itself is the row's tooltip,
+`Copy link` / `Open report` per row for a stored `https://` link — a row
+whose URL is anything else (a local path, another scheme) shows its title
+and time but cannot copy or open it. The URL itself is the row's tooltip,
 because it does not fit the column. The list is not gated on a transport:
 a link that was already delivered stays valid in a build that can no longer
 send.

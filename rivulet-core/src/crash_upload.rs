@@ -396,6 +396,17 @@ impl LedgerEntry {
     pub fn host(&self) -> &str {
         host_of(&self.url)
     }
+
+    /// Whether the stored link may be copied or opened.
+    ///
+    /// Only `https://`. The ledger is a file another process with write
+    /// access to the data directory can edit, and `open::that` starts a
+    /// program when it is handed a path (`ShellExecuteW` on Windows), so a
+    /// tampered `url` must never become a program start. Fails closed:
+    /// anything else is shown, but not acted on.
+    pub fn is_https(&self) -> bool {
+        self.url.starts_with("https://")
+    }
 }
 
 /// The host of `url`: no scheme, path, query or fragment.
@@ -1192,6 +1203,31 @@ mod tests {
         assert_eq!(queue.ledger().len(), 1, "an older ledger must load");
         assert_eq!(queue.ledger()[0].title, "");
         assert_eq!(queue.ledger()[0].host(), "example.invalid");
+    }
+
+    #[test]
+    fn only_an_https_link_may_be_copied_or_opened() {
+        let entry = |url: &str| LedgerEntry {
+            id: "9f2c4b1a7d3e".to_owned(),
+            title: TITLE.to_owned(),
+            delivered_unix: 1_100,
+            url: url.to_owned(),
+        };
+        assert!(entry("https://example.invalid/report/1").is_https());
+        for rejected in [
+            "http://example.invalid/report/1",
+            "HTTPS://example.invalid/report/1",
+            "file:///C:/Windows/System32/calc.exe",
+            r"C:\Windows\System32\calc.exe",
+            "/usr/bin/true",
+            "javascript:alert(1)",
+            "",
+        ] {
+            assert!(
+                !entry(rejected).is_https(),
+                "a stored {rejected:?} must never be opened or copied as a link"
+            );
+        }
     }
 
     #[test]
