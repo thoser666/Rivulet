@@ -63,10 +63,10 @@ pub(crate) enum CrashUploadEvent {
     /// Transient: scheduled again, without asking again.
     Retry,
     /// Refused for good: the report stays local.
-    Rejected {
-        /// Why. Shown once and never persisted.
-        reason: String,
-    },
+    ///
+    /// The reason is not part of the event: the host keeps it for the
+    /// Settings section, and the app only drops its one-shot status.
+    Rejected,
 }
 
 /// The GUI half of the deferred upload: the persisted queue, the consent
@@ -240,9 +240,7 @@ impl CrashUploadHost {
         self.event = Some(match &attempt.outcome {
             UploadOutcome::Delivered { url } => CrashUploadEvent::Delivered { url: url.clone() },
             UploadOutcome::Retry { .. } => CrashUploadEvent::Retry,
-            UploadOutcome::Rejected { reason } => CrashUploadEvent::Rejected {
-                reason: reason.clone(),
-            },
+            UploadOutcome::Rejected { .. } => CrashUploadEvent::Rejected,
         });
     }
 
@@ -429,7 +427,7 @@ impl RivuletApp {
                 CrashUploadEvent::Retry => {
                     self.crash_report_status = Some(self.tr("crash_upload_retry").to_owned());
                 }
-                CrashUploadEvent::Rejected { .. } => {
+                CrashUploadEvent::Rejected => {
                     // The section shows the refusal until the next one;
                     // a status line would only print it a second time and
                     // keep the previous attempt's text next to it.
@@ -1037,8 +1035,8 @@ mod tests {
         host.accept(&id, NOW);
 
         match wait_for_event(&mut host) {
-            CrashUploadEvent::Rejected { reason } => {
-                assert_eq!(reason, "413 payload too large");
+            CrashUploadEvent::Rejected => {
+                assert_eq!(host.last_rejection(), Some("413 payload too large"));
             }
             other => panic!("expected a rejection, got {other:?}"),
         }
