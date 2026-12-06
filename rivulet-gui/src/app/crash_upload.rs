@@ -91,6 +91,12 @@ pub(crate) struct CrashUploadHost {
     rx: Option<Receiver<Attempt>>,
     /// The last finished attempt, until the app takes it.
     event: Option<CrashUploadEvent>,
+    /// Why the service refused the last report, until the next refusal.
+    ///
+    /// In memory only: the reason is text the transport supplied, and the
+    /// rule that it never reaches the disk still holds. Settings → Crash
+    /// report shows it, so a refusal is not a one-shot status line.
+    last_rejection: Option<String>,
     /// Whether the previous crash was already offered in this launch.
     offered: bool,
 }
@@ -144,6 +150,11 @@ impl CrashUploadHost {
     /// The dialog currently offered, if any.
     pub(crate) fn dialog(&self) -> Option<&ConsentDialog> {
         self.dialog.as_ref()
+    }
+
+    /// Why the service refused the last report, until the next refusal.
+    pub(crate) fn last_rejection(&self) -> Option<&str> {
+        self.last_rejection.as_deref()
     }
 
     /// The recorded consent decision.
@@ -220,6 +231,9 @@ impl CrashUploadHost {
         };
         self.rx = None;
         self.in_flight = None;
+        if let UploadOutcome::Rejected { reason } = &attempt.outcome {
+            self.last_rejection = Some(reason.clone());
+        }
         self.queue
             .record_outcome(&attempt.id, &attempt.outcome, now_unix);
         self.save();
@@ -415,9 +429,11 @@ impl RivuletApp {
                 CrashUploadEvent::Retry => {
                     self.crash_report_status = Some(self.tr("crash_upload_retry").to_owned());
                 }
-                CrashUploadEvent::Rejected { reason } => {
-                    self.crash_report_status =
-                        Some(self.tr_fmt("crash_upload_rejected", std::slice::from_ref(&reason)));
+                CrashUploadEvent::Rejected { .. } => {
+                    // The section shows the refusal until the next one;
+                    // a status line would only print it a second time and
+                    // keep the previous attempt's text next to it.
+                    self.crash_report_status = None;
                 }
             }
         }
@@ -931,6 +947,77 @@ mod tests {
                 "each row needs its own delivery time: {label}"
             );
         }
+    }
+
+    /// A crash that keeps failing must not be invisible: the section shows
+    /// the waiting reports with their next attempt, and the last refusal,
+    /// instead of only the links of the reports that made it.
+    #[test]
+    fn the_settings_section_shows_waiting_reports_and_the_last_refusal() {
+        let dir = TempDir::new("waiting-rows");
+        std::fs::write(
+            dir.path().join(STATE_FILE_NAME),
+            serde_json::json!({
+                "version": 1,
+                "consent": "ask",
+                "entries": [{
+                    "id": "9f2c4b1a7d3e",
+                    "title": "Crash report (recording failure) on v0.65.0-alpha.55",
+                    "body": "## Crash report\n\nboom\n",
+                    "app_version": VERSION,
+                    "platform": "linux",
+                    "created_unix": NOW,
+                    "redacted_stream_urls": 0,
+                    "redacted_home_paths": 0,
+                    "state": "pending",
+                    "attempts": 2,
+                    "next_attempt_at": 1_800_007_200u64,
+                }],
+                "ledger": [],
+                "declined": [],
+            })
+            .to_string(),
+        )
+        .expect("seed the queue file");
+
+        let mut app = RivuletApp {
+            crash_upload: CrashUploadHost::load(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        app.crash_upload.last_rejection = Some("413 payload too large".to_owned());
+        let mut harness = egui_kittest::Harness::new_ui_state(
+            |ui: &mut egui::Ui, app: &mut RivuletApp| {
+                app.draw_crash_upload_reports(ui);
+            },
+            app,
+        );
+        harness.set_size(egui::vec2(900.0, 400.0));
+        harness.run();
+
+        let root = harness.root();
+        assert!(
+            root.query_by_label("Waiting reports").is_some(),
+            "the queued reports need their own label"
+        );
+        assert!(
+            root.query_by_label("Crash report (recording failure) on v0.65.0-alpha.55")
+                .is_some(),
+            "a waiting report is named by its title"
+        );
+        assert!(
+            root.query_by_label_contains("2027-01-15 10:00 UTC")
+                .is_some(),
+            "the next attempt must be visible"
+        );
+        assert!(
+            root.query_by_label_contains("attempt 2").is_some(),
+            "how often it already failed must be visible"
+        );
+        assert!(
+            root.query_by_label_contains("413 payload too large")
+                .is_some(),
+            "the last refusal must stay visible, not only in the status line"
+        );
     }
 
     #[test]

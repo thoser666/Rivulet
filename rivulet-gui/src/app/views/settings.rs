@@ -1594,8 +1594,52 @@ impl RivuletApp {
             if let Some(status) = self.crash_report_status.clone() {
                 ui.small(status);
             }
-            // Deferred upload: every delivered report, newest first.
-            self.draw_crash_upload_delivered_list(ui);
+            // Deferred upload: what is waiting, what was delivered, and
+            // the last refusal of the service.
+            self.draw_crash_upload_reports(ui);
+        }
+    }
+
+    /// Draw the reports of the deferred upload: the ones still waiting on a
+    /// decision or a retry, then the delivered links, then the last refusal.
+    ///
+    /// Without the waiting reports a crash that keeps failing is invisible:
+    /// only the delivered links would be listed, so the first real failure
+    /// would look like nothing happened. The refusal is here because the
+    /// status line above the lists is one-shot.
+    pub(crate) fn draw_crash_upload_reports(&self, ui: &mut egui::Ui) {
+        let waiting: Vec<_> = self
+            .crash_upload
+            .queue()
+            .entries()
+            .iter()
+            .filter(|entry| entry.state != rivulet_core::EntryState::Abandoned)
+            .collect();
+        if !waiting.is_empty() {
+            ui.label(self.tr("crash_upload_waiting_list"));
+            for entry in waiting {
+                ui.add(egui::Label::new(entry.title.as_str()).truncate());
+                let state = match entry.state {
+                    rivulet_core::EntryState::AwaitingConsent => {
+                        self.tr("crash_upload_waiting_awaiting").to_owned()
+                    }
+                    _ => self.tr_fmt(
+                        "crash_upload_waiting_next",
+                        &[
+                            Self::crash_upload_time(entry.next_attempt_at),
+                            entry.attempts.to_string(),
+                        ],
+                    ),
+                };
+                ui.small(state);
+            }
+        }
+        self.draw_crash_upload_delivered_list(ui);
+        if let Some(reason) = self.crash_upload.last_rejection() {
+            ui.colored_label(
+                theme::StatusColors::for_ui(ui).error,
+                self.tr_fmt("crash_upload_rejected", &[reason.to_owned()]),
+            );
         }
     }
 
@@ -1619,17 +1663,7 @@ impl RivuletApp {
         ui.label(self.tr("crash_upload_delivered_list"));
         for entry in delivered.iter().rev() {
             ui.horizontal(|ui| {
-                let delivered_at =
-                    time::OffsetDateTime::from_unix_timestamp(entry.delivered_unix as i64)
-                        .ok()
-                        .and_then(|at| {
-                            at.format(time::macros::format_description!(
-                                "[year]-[month]-[day] [hour]:[minute] UTC"
-                            ))
-                            .ok()
-                        })
-                        .unwrap_or_default();
-                ui.label(delivered_at);
+                ui.label(Self::crash_upload_time(entry.delivered_unix));
                 // Truncated instead of wrapped, so a long title does not push
                 // the two buttons out of the column; an entry written before
                 // the ledger kept a title falls back to the host.
@@ -1666,5 +1700,19 @@ impl RivuletApp {
                 }
             });
         }
+    }
+
+    /// A timestamp as the report lists show it: UTC, so a row does not move
+    /// with the machine's time zone.
+    fn crash_upload_time(timestamp_unix: u64) -> String {
+        time::OffsetDateTime::from_unix_timestamp(timestamp_unix as i64)
+            .ok()
+            .and_then(|at| {
+                at.format(time::macros::format_description!(
+                    "[year]-[month]-[day] [hour]:[minute] UTC"
+                ))
+                .ok()
+            })
+            .unwrap_or_default()
     }
 }

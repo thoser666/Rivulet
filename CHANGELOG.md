@@ -1,5 +1,14 @@
 ## [Unreleased]
 
+- feat(gui): **the crash-report section shows what is still waiting.** The
+  section listed only the delivered links, so a report that kept failing
+  was invisible — the first real failure looked like nothing happened.
+  Above the links it now lists the waiting reports with their title and
+  either the next attempt in UTC with the attempt count or the missing
+  consent decision, and below the links the last refusal of the service
+  with its reason (kept in memory only, never written to disk). The
+  one-shot status line no longer duplicates the refusal.
+
 - fix(gui): **a crash report is built from the log of its own day.** The
   report text — and with it the report id — was built from *today's* log, so
   the same crash record rebuilt a different id on a later launch: `Keep

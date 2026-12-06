@@ -293,8 +293,8 @@ aside as `upload-state.json.corrupt-<ts>`. The file carries the same redacted
 body a sender would receive, never a raw record, a log path or a token. A
 rejected report drops its queued body and remembers its id, so the same
 crash is not offered again; its crash record stays, so the manual path
-still has it, and the service's reason is shown once and never written to
-disk.
+still has it, and the service's reason is shown in Settings → Crash
+report until the next refusal, never written to disk.
 
 ### One id per defect
 
@@ -342,6 +342,12 @@ and time but cannot copy or open it. The URL itself is the row's tooltip,
 because it does not fit the column. The list is not gated on a transport:
 a link that was already delivered stays valid in a build that can no longer
 send.
+
+Above the delivered links the section lists the reports still waiting —
+their title, the next attempt in UTC with the attempt count, or that the
+decision is missing — and the last refusal of the service. Without those
+rows a report that keeps failing would be invisible: only successes would
+appear, and the first real failure would look like nothing happened.
 
 ### What the collector has to provide
 
