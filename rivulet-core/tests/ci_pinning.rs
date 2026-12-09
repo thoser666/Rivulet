@@ -117,20 +117,20 @@ const PINNED_ACTIONS: &[(&str, &str)] = &[
         "v3.0.5",
     ),
     (
-        "github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934",
-        "v4.39.5",
+        "github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3",
+        "v4.39.6",
     ),
     (
-        "github/codeql-action/autobuild@915412ff23e8b7659517e607487dbeae018f2934",
-        "v4.39.5",
+        "github/codeql-action/autobuild@819595899d1cfe1cc8699600736abce75d59edb3",
+        "v4.39.6",
     ),
     (
-        "github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934",
-        "v4.39.5",
+        "github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3",
+        "v4.39.6",
     ),
     (
-        "github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934",
-        "v4.39.5",
+        "github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3",
+        "v4.39.6",
     ),
     (
         "actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec",

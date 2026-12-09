@@ -1,5 +1,10 @@
 ## [Unreleased]
 
+- ci(deps): **`github/codeql-action` moves to v4.39.6.** Upstream published
+  v4.39.6 while the branch was in review, and the blocking
+  `Stale Action Pins (gate)` fails a PR on any same-major release it has not
+  taken. The init/autobuild/analyze/upload-sarif pins move together,
+  `docs/ci-action-pins.md` is regenerated and `PINNED_ACTIONS` matches.
 - fix(deps): **wasmtime 51.0.1 and serde_json 1.0.157 clear the December
   RustSec advisories.** Fourteen advisories covered `wasmtime` 49.0.7 (memory
   corruption when a component instantiates a non-exported module, Cranelift
