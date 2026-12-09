@@ -1,5 +1,11 @@
 ## [Unreleased]
 
+- fix(gui): **installing an update waits while a recording or a stream runs.**
+  The installer replaces the running files and the app quits right after it
+  starts, so a live take would be cut off. Settings now disables
+  "Install & Restart" and says why, and a click that arrives anyway is dropped
+  instead of queued, so the install cannot start by itself when the session
+  ends.
 - fix(updater): **a stalled update request gives up instead of hanging.** The
   check stops after 30 seconds (10 to connect) and a package download after
   five minutes; a timed-out attempt shows the usual error and can be retried.

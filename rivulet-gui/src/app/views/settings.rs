@@ -224,7 +224,14 @@ impl RivuletApp {
             UpdateUi::Downloaded { version, .. } => {
                 ui.colored_label(colors.success, self.tr("update_downloaded").to_string());
                 ui.label(self.tr_fmt("updates_new_version", &[version]));
-                if theme::accent_button(ui, self.tr("update_install")).clicked() {
+                // The installer replaces the running files and the app quits,
+                // so a live take would be cut off: the button waits and says
+                // why, and a click that arrives anyway is dropped by
+                // `take_update_install_request`.
+                if self.update_install_blocked() {
+                    ui.add_enabled(false, egui::Button::new(self.tr("update_install")));
+                    ui.small(self.tr("update_install_blocked"));
+                } else if theme::accent_button(ui, self.tr("update_install")).clicked() {
                     self.update_install_clicked = true;
                 }
             }
@@ -841,11 +848,33 @@ impl RivuletApp {
                 }
             }
         }
-        if self.update_install_clicked && !busy {
-            self.update_install_clicked = false;
-            if let UpdateUi::Downloaded { path, version } = self.update_ui_snapshot() {
-                self.spawn_update_install(ctx, path, version);
-            }
+        let install = if busy {
+            None
+        } else {
+            self.take_update_install_request()
+        };
+        if let Some((path, version)) = install {
+            self.spawn_update_install(ctx, path, version);
+        }
+    }
+
+    /// The downloaded update the `Install & Restart` button asked to start.
+    ///
+    /// `None` while a recording or a stream runs: the installer replaces the
+    /// running files and the app quits, so the click is dropped instead of
+    /// queued. It is consumed either way, so an install does not start by
+    /// itself when the session ends; the user clicks again. Free of side
+    /// effects, so a test can prove both answers without starting a thread.
+    pub(crate) fn take_update_install_request(&mut self) -> Option<(std::path::PathBuf, String)> {
+        if !std::mem::take(&mut self.update_install_clicked) {
+            return None;
+        }
+        if self.update_install_blocked() {
+            return None;
+        }
+        match self.update_ui_snapshot() {
+            UpdateUi::Downloaded { path, version } => Some((path, version)),
+            _ => None,
         }
     }
 

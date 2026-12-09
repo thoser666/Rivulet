@@ -49,6 +49,21 @@ fn navigation_contract_covers_all_primary_views() {
 }
 
 #[test]
+fn update_install_is_gated_by_a_running_session() {
+    // A stream cannot be started in a headless test, so its half of the guard
+    // is pinned in the source: an install must wait for a recording AND for a
+    // stream, not only for the flag the widget tests can set.
+    let source = gui_source();
+    let guard = source
+        .split_once("fn update_install_blocked")
+        .and_then(|(_, rest)| rest.split_once("fn is_recording_active"))
+        .map(|(body, _)| body)
+        .expect("the install guard must sit before the recording helper");
+    assert!(guard.contains("is_recording_active()"));
+    assert!(guard.contains("engine.is_streaming()"));
+}
+
+#[test]
 fn empty_preview_hint_leads_to_the_source_picker() {
     // The Live workspace draws the recording preview without owning a source
     // picker, so "Select a source to preview it." used to be dead text there.

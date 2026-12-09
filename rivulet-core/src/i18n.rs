@@ -380,6 +380,10 @@ impl Locale {
                 ("update_downloading", "Downloading {0}..."),
                 ("update_downloaded", "Update downloaded."),
                 ("update_install", "Install & Restart"),
+                (
+                    "update_install_blocked",
+                    "Stop the recording or the stream before you install.",
+                ),
                 ("update_installing", "Installing update..."),
                 (
                     "update_installed_restart",
@@ -1347,6 +1351,10 @@ Discord Rich Presence. Never includes stream keys, URLs, paths or window titles.
                 ("update_downloading", "Lade {0} herunter..."),
                 ("update_downloaded", "Update heruntergeladen."),
                 ("update_install", "Installieren & Neu starten"),
+                (
+                    "update_install_blocked",
+                    "Beende zuerst die Aufnahme oder den Stream, bevor du installierst.",
+                ),
                 ("update_installing", "Installiere Update..."),
                 (
                     "update_installed_restart",

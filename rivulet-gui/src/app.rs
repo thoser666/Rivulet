@@ -6914,6 +6914,16 @@ impl RivuletApp {
             .then_some(snapshot)
     }
 
+    /// Whether installing an update would cut off a running session.
+    ///
+    /// The installer replaces the running files and the app quits right
+    /// after it starts, so an install during a live recording or stream
+    /// would lose the take. Settings disables `Install & Restart` while this
+    /// is true, and the click is dropped instead of queued.
+    pub(crate) fn update_install_blocked(&self) -> bool {
+        self.is_recording_active() || self.engine.is_streaming()
+    }
+
     fn is_recording_active(&self) -> bool {
         #[cfg(target_os = "linux")]
         if self.is_recording {
@@ -19981,6 +19991,80 @@ type = {{ kind = "ui_panel", entry_point = "plugin.wasm" }}
             None,
             "the undo must clear the skipped version"
         );
+    }
+
+    /// The installer replaces the running files and quits the app, so a live
+    /// recording or stream must not lose its take to one click.
+    #[test]
+    fn the_update_install_waits_for_a_running_session() {
+        let downloaded = || UpdateUi::Downloaded {
+            path: std::path::PathBuf::from("C:/nonexistent/rivulet.msi"),
+            version: "0.66.0".to_owned(),
+        };
+
+        let mut recording = app_with_update(downloaded());
+        recording.is_aux_recording = true;
+        recording.update_install_clicked = true;
+        assert!(recording.update_install_blocked());
+        assert_eq!(
+            recording.take_update_install_request(),
+            None,
+            "a click during a recording must not start the installer"
+        );
+        assert!(
+            !recording.update_install_clicked,
+            "the click is consumed, so it cannot fire after the session ends"
+        );
+        assert!(
+            matches!(recording.update_ui_snapshot(), UpdateUi::Downloaded { .. }),
+            "nothing may start while the recording runs"
+        );
+
+        let mut idle = app_with_update(downloaded());
+        idle.update_install_clicked = true;
+        assert!(!idle.update_install_blocked());
+        assert_eq!(
+            idle.take_update_install_request(),
+            Some((
+                std::path::PathBuf::from("C:/nonexistent/rivulet.msi"),
+                "0.66.0".to_owned()
+            )),
+            "an idle app must take the click and start the verified download"
+        );
+    }
+
+    /// The section must show the reason, and the button must ignore a click
+    /// while a session runs: the handler alone would not tell the user why.
+    #[test]
+    fn the_update_install_button_waits_for_a_running_session() {
+        use egui_kittest::kittest::Queryable;
+
+        const NOTE: &str = "Stop the recording or the stream before you install.";
+        let clicked_install = |recording: bool| {
+            let mut app = app_with_update(UpdateUi::Downloaded {
+                path: std::path::PathBuf::from("C:/nonexistent/rivulet.msi"),
+                version: "0.66.0".to_owned(),
+            });
+            app.is_aux_recording = recording;
+            let mut harness = egui_kittest::Harness::new_ui_state(
+                |ui: &mut egui::Ui, app: &mut RivuletApp| app.draw_update_status(ui),
+                app,
+            );
+            harness.set_size(egui::vec2(700.0, 400.0));
+            harness.run();
+            let note = harness.root().query_by_label_contains(NOTE).is_some();
+            harness.root().get_by_label("Install & Restart").click();
+            harness.run();
+            (harness.state().update_install_clicked, note)
+        };
+
+        let (clicked, note) = clicked_install(true);
+        assert!(!clicked, "a disabled Install button must ignore the click");
+        assert!(note, "the section must say why Install waits");
+
+        let (clicked, note) = clicked_install(false);
+        assert!(clicked, "an idle app must take the Install click");
+        assert!(!note, "an idle app must not show the note");
     }
 
     #[test]
