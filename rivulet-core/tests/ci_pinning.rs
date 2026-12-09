@@ -1697,12 +1697,13 @@ fn wasmtime_cache_feature_stays_disabled_so_the_zstd_advisories_stay_gone() {
     // RUSTSEC-2026-0391 (zstd), -0398/-0403 (zstd-safe) and -0410 (zstd-sys)
     // need zstd >= 0.14.3, zstd-safe >= 8.2.0 and zstd-sys >= 2.1.2. The
     // lockfile carried zstd 0.13.3 because `wasmtime-internal-cache` pins
-    // `zstd = "^0.13.0"` in every published release (49.0.0 through 50.0.0),
-    // so cargo cannot select a fixed zstd and `Cargo Audit`, `Cargo Deny` and
-    // therefore the required `Security` check failed on every new commit.
-    // wasmtime's on-disk module cache is the only thing its `cache` feature
-    // adds and the plugin sandbox never uses it, so the feature is switched
-    // off instead of ignoring the advisories. This guard fails if the feature
+    // `zstd = "^0.13.0"` up to and including wasmtime 50, so cargo could not
+    // select a fixed zstd and `Cargo Audit`, `Cargo Deny` and therefore the
+    // required `Security` check failed on every new commit. wasmtime 51.0.1
+    // moved that crate to `zstd = "^0.14.0"`, so the advisory no longer blocks
+    // the feature; it still stays off, because the on-disk module cache is the
+    // only thing it adds and the plugin sandbox never uses it. This guard fails
+    // if the feature
     // comes back (wasmtime's default set re-adds it), if either lockfile grows
     // one of the removed crates again, or if the rationale is dropped.
     let root = read("Cargo.toml");
@@ -1722,9 +1723,9 @@ fn wasmtime_cache_feature_stays_disabled_so_the_zstd_advisories_stay_gone() {
     );
     assert!(
         !wasmtime_dep.contains("\"cache\""),
-        "wasmtime's `cache` feature must stay out of the feature list: no published \
-         wasmtime release accepts a fixed zstd, so enabling it makes the advisories \
-         unfixable again"
+        "wasmtime's `cache` feature must stay out of the feature list: the plugin \
+         sandbox never uses the module cache, so enabling it adds unused surface and \
+         the zstd chain back to the vendored build"
     );
     for required in ["runtime", "std", "wat", "cranelift"] {
         assert!(
@@ -1788,11 +1789,11 @@ fn wasmtime_cache_feature_stays_disabled_so_the_zstd_advisories_stay_gone() {
     }
 }
 
-/// The patched bands for the 2026 advisories are `>= 49.0.7, < 50.0.0` and
-/// `>= 50.0.3` (49.0.6/50.0.2 cover RUSTSEC-2026-0566..-0573, but -0587 needs
-/// 49.0.7/50.0.3), so `50.0.0` through `50.0.2` are still vulnerable. A plain
-/// minimum comparison would accept them, which is why the release line is part
-/// of the check instead of a single version tuple.
+/// The patched bands moved again with the December advisories
+/// (`RUSTSEC-2026-0633` and the rest of the Wasmtime 49 set): the 49 line has no
+/// patched release, and the bands are `>= 50.0.4, < 51.0.0` and `>= 51.0.1`. A
+/// plain minimum comparison would accept 51.0.0, which is still vulnerable,
+/// which is why the release line is part of the check.
 fn wasmtime_version_is_patched(version: &str) -> bool {
     let mut parts = version.split('.').map(|part| part.parse::<u64>().ok());
     let (major, minor, patch) = match (parts.next(), parts.next(), parts.next()) {
@@ -1800,9 +1801,9 @@ fn wasmtime_version_is_patched(version: &str) -> bool {
         _ => return false,
     };
     match major {
-        0..=48 => false,
-        49 => (minor, patch) >= (0, 7),
-        50 => (minor, patch) >= (0, 3),
+        0..=49 => false,
+        50 => (minor, patch) >= (0, 4),
+        51 => (minor, patch) >= (0, 1),
         _ => true,
     }
 }
@@ -1814,8 +1815,11 @@ fn wasmtime_stays_on_a_patched_release_for_the_2026_advisories() {
     // -0587 (a Windows WASI filesystem sandbox escape) against 49.0.5 on
     // 2026-11-19/20. Each time `Cargo Audit` and with it the required
     // `Security` check failed on every commit until the workspace moved to the
-    // patched release, now 49.0.7. The manifest requirement is raised too, but
-    // a caret range cannot express which 50.x releases are excluded, so this
+    // patched release, then 49.0.7. On 2026-12-04/05 RustSec published fourteen
+    // more against 49.0.7 and left the 49 line without a patched release, so the
+    // workspace moved to 51.0.1 (bands `>= 50.0.4` and `>= 51.0.1`). The
+    // manifest requirement is raised too, but a caret range cannot express which
+    // releases are excluded, so this
     // guard still pins the patched bands for the advised pair in both lockfiles
     // (the workspace one and the fuzz one, which is a separate workspace and
     // resolves the same crates).
@@ -1834,25 +1838,28 @@ fn wasmtime_stays_on_a_patched_release_for_the_2026_advisories() {
             assert!(
                 wasmtime_version_is_patched(version),
                 "{lockfile} locks {crate_name} {version}, which is outside the patched \
-                 bands for the 2026 advisories (`>= 49.0.7, < 50.0.0` \
-                 or `>= 50.0.3`); bump it instead of ignoring the advisories"
+                 bands for the 2026 advisories (`>= 50.0.4, < 51.0.0` \
+                 or `>= 51.0.1`); bump it instead of ignoring the advisories"
             );
         }
     }
 
     // The band logic is exercised directly as well, so a future refactor cannot
-    // quietly turn it back into a plain minimum: 50.0.0 sits above 49.0.7 and
-    // still carries every one of the advisories.
+    // quietly turn it back into a plain minimum: 51.0.0 sits above the patched
+    // 50 line and still carries the December advisories, and the 49 line has no
+    // patched release at all.
     for (version, patched) in [
         ("49.0.4", false),
         ("49.0.5", false),
-        ("49.0.6", false),
-        ("49.0.7", true),
-        ("49.1.0", true),
+        ("49.0.7", false),
+        ("49.1.0", false),
         ("50.0.0", false),
-        ("50.0.2", false),
-        ("50.0.3", true),
-        ("51.0.0", true),
+        ("50.0.3", false),
+        ("50.0.4", true),
+        ("50.9.9", true),
+        ("51.0.0", false),
+        ("51.0.1", true),
+        ("52.0.0", true),
     ] {
         assert_eq!(
             wasmtime_version_is_patched(version),
