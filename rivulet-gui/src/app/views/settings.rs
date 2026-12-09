@@ -1880,7 +1880,7 @@ impl RivuletApp {
         ui.add(
             egui::TextEdit::multiline(&mut self.feature_request_body)
                 .hint_text(body_hint)
-                .desired_width(f32::INFINITY)
+                .desired_width(super::fill_width(ui, 360.0))
                 .desired_rows(5),
         );
         let ready = !self.feature_request_title.trim().is_empty()

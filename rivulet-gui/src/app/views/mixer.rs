@@ -637,7 +637,7 @@ impl RivuletApp {
             };
             ui.add(
                 egui::ProgressBar::new(peak)
-                    .desired_width(f32::INFINITY)
+                    .desired_width(super::fill_width(ui, 240.0))
                     .text(self.tr_fmt("output_vu", &[format!("{db:.1}")])),
             );
 
