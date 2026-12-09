@@ -1,5 +1,12 @@
 ## [Unreleased]
 
+- ci(deps): **`softprops/action-gh-release` moves to v3.0.5.** Upstream
+  published v3.0.5 after the v3.0.4 pin, and the blocking
+  `Stale Action Pins (gate)` check fails a PR on any same-major release it has
+  not taken, so every open PR went red for a reason its change had no part in.
+  The pin moves `8a0cd65` -> `88b7839` in `ci.yml` and `release.yml`;
+  `docs/ci-action-pins.md` is regenerated and the `PINNED_ACTIONS` table in
+  `rivulet-core/tests/ci_pinning.rs` matches.
 - feat(gui): **the sidebar views have `Ctrl/Cmd+1..8` shortcuts.** The eight
   `AppView`s in `AppView::all()` order (Live, Record, Mixer, Scenes, Stream,
   Assistant, Settings, Help) switch on the platform command modifier plus their
