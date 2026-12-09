@@ -1,5 +1,13 @@
 ## [Unreleased]
 
+- ci(obs): **the weekly review label keeps its colour.** The workflow creates
+  `weekly-vision-review` idempotently with `gh label create --force`, but the
+  command passed no `--color`, so every weekly run rewrote the label with gh's
+  default green (`#0E8A16`) — the colour silently changed and had to be reset
+  by hand. The step now passes `BFD4F2`, and
+  `obs_upstream_weekly_check_also_reviews_rivulet_open_issues` pins the colour
+  argument so a later edit cannot drop it again.
+
 - ci(deps): **`github/codeql-action` moves to v4.39.6.** Upstream published
   v4.39.6 while the branch was in review, and the blocking
   `Stale Action Pins (gate)` fails a PR on any same-major release it has not
