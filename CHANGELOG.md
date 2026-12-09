@@ -1,5 +1,15 @@
 ## [Unreleased]
 
+- feat(gui): **the source list has an OBS-style right-click menu and drag
+  order.** A layer row now opens Filters, Properties, Transform (reset
+  position/size, reset crop), Order (front, raise, lower, back) and Copy;
+  Raise/Lower renumber the paint order through the same helper as the drop, so
+  two layers can no longer share a `z_order` and a step cannot become a no-op.
+  Dragging a row onto another moves it in front of that row, a locked layer
+  keeps its place and says why, and a drop reports "Layer order changed."
+  Filters open the existing chroma-key control in a window instead of a second
+  filter UI. EN/DE keys, core `move_source_before` tests, GUI menu/drag tests
+  and a `ui_smoke` source contract cover the new path.
 - feat(gui): **a failed update check says what failed.** The check now tells a
   used-up GitHub request limit (with the time the quota frees again), an
   unreachable network and a server error apart, each with its own sentence,

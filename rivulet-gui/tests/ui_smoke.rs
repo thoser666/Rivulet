@@ -1037,3 +1037,24 @@ fn ui_text_literal_scan_catches_the_record_view_regression() {
         "translated labels must pass the scan"
     );
 }
+
+#[test]
+fn the_source_list_has_the_context_menu_and_drag_order() {
+    let source = gui_source();
+    for needle in [
+        ".context_menu(",
+        "composition_menu_filters",
+        "composition_menu_properties",
+        "composition_menu_transform",
+        "composition_menu_order",
+        "composition_copy",
+        "composition_drag_hint",
+        "drag_started()",
+        "move_source_before(",
+    ] {
+        assert!(
+            source.contains(needle),
+            "the source list must keep {needle}"
+        );
+    }
+}

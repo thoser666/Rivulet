@@ -1150,6 +1150,20 @@ fn compose_output_frame(
 
 /// Default for [`RivuletApp::compose_scene`]: on, because a scene the user built
 /// should be what the recording and the stream show.
+/// One entry of the source list's right-click menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CompositionMenuAction {
+    Filters,
+    Properties,
+    ResetTransform,
+    ResetCrop,
+    Raise,
+    Lower,
+    ToFront,
+    ToBack,
+    Copy,
+}
+
 fn scene_composition_default() -> bool {
     true
 }
@@ -2255,6 +2269,17 @@ pub struct RivuletApp {
     /// undoable via the SourceManager paste stack.
     #[serde(skip)]
     scene_item_clipboard: Option<rivulet_core::SceneItemClipboard>,
+    /// Scene item being dragged in the sources list. The drop target is the
+    /// row under the pointer when the button is released.
+    #[serde(skip)]
+    composition_drag: Option<uuid::Uuid>,
+    /// Row under the pointer while `composition_drag` is set, kept for the
+    /// frame in which egui reports the release before the hover.
+    #[serde(skip)]
+    composition_drop_hover: Option<uuid::Uuid>,
+    /// Source whose filter window is open (`None` = closed).
+    #[serde(skip)]
+    composition_filters_for: Option<uuid::Uuid>,
     /// Index into the device list shown by the scene dialog's device picker
     /// for capture sources. `None` = use the renderer default.
     #[serde(skip)]
@@ -2810,6 +2835,9 @@ impl Default for RivuletApp {
             source_kind_index: 0,
             selected_composition_source: None,
             scene_item_clipboard: None,
+            composition_drag: None,
+            composition_drop_hover: None,
+            composition_filters_for: None,
             selected_scene_device_idx: None,
             scene_overlay_text: String::new(),
             scene_overlay_enabled: false,
@@ -5964,19 +5992,14 @@ impl RivuletApp {
             return;
         }
 
+        let mut drag_started: Option<uuid::Uuid> = None;
+        let mut drop_hover: Option<uuid::Uuid> = None;
+        let mut menu_action: Option<(CompositionMenuAction, uuid::Uuid)> = None;
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.label(self.tr("composition_layers"));
                 for (id, name, kind, visible, locked, z_order) in &entries {
                     let selected = self.selected_composition_source == Some(*id);
-                    let response = ui.selectable_label(
-                        selected,
-                        format!("{} · {} · z{}", name, kind.label(), z_order),
-                    );
-                    theme::paint_interaction_stroke(ui, &response);
-                    if response.clicked() {
-                        self.selected_composition_source = Some(*id);
-                    }
                     let state = match (*visible, *locked) {
                         (true, true) => String::new(),
                         (false, true) => format!(" · {}", self.tr("composition_hidden")),
@@ -5987,7 +6010,95 @@ impl RivuletApp {
                             self.tr("composition_locked_state")
                         ),
                     };
-                    ui.small(state);
+                    let row = ui.horizontal(|ui| {
+                        // The row must sense drags as well as clicks, so it
+                        // can start a reorder drag; `selectable_label` only
+                        // senses clicks and would never report `drag_started`.
+                        let response = ui.add(
+                            egui::Button::selectable(
+                                selected,
+                                format!("{} · {} · z{}", name, kind.label(), z_order),
+                            )
+                            .sense(egui::Sense::click_and_drag()),
+                        );
+                        theme::paint_interaction_stroke(ui, &response);
+                        if response.clicked() {
+                            self.selected_composition_source = Some(*id);
+                        }
+                        if response.secondary_clicked() {
+                            // The menu acts on the row under the pointer, not on
+                            // the layer that happened to be selected.
+                            self.selected_composition_source = Some(*id);
+                        }
+                        if response.drag_started() {
+                            drag_started = Some(*id);
+                        }
+                        response
+                            .clone()
+                            .on_hover_text(self.tr("composition_drag_hint"));
+                        response.context_menu(|ui| {
+                            if ui.button(self.tr("composition_menu_filters")).clicked() {
+                                menu_action = Some((CompositionMenuAction::Filters, *id));
+                                ui.close();
+                            }
+                            if ui.button(self.tr("composition_menu_properties")).clicked() {
+                                menu_action = Some((CompositionMenuAction::Properties, *id));
+                                ui.close();
+                            }
+                            ui.separator();
+                            ui.menu_button(self.tr("composition_menu_transform"), |ui| {
+                                if ui
+                                    .button(self.tr("composition_menu_reset_transform"))
+                                    .clicked()
+                                {
+                                    menu_action =
+                                        Some((CompositionMenuAction::ResetTransform, *id));
+                                    ui.close();
+                                }
+                                if ui.button(self.tr("composition_menu_reset_crop")).clicked() {
+                                    menu_action = Some((CompositionMenuAction::ResetCrop, *id));
+                                    ui.close();
+                                }
+                            });
+                            ui.menu_button(self.tr("composition_menu_order"), |ui| {
+                                if ui.button(self.tr("composition_menu_front")).clicked() {
+                                    menu_action = Some((CompositionMenuAction::ToFront, *id));
+                                    ui.close();
+                                }
+                                if ui.button(self.tr("composition_raise")).clicked() {
+                                    menu_action = Some((CompositionMenuAction::Raise, *id));
+                                    ui.close();
+                                }
+                                if ui.button(self.tr("composition_lower")).clicked() {
+                                    menu_action = Some((CompositionMenuAction::Lower, *id));
+                                    ui.close();
+                                }
+                                if ui.button(self.tr("composition_menu_back")).clicked() {
+                                    menu_action = Some((CompositionMenuAction::ToBack, *id));
+                                    ui.close();
+                                }
+                            });
+                            ui.separator();
+                            if ui.button(self.tr("composition_copy")).clicked() {
+                                menu_action = Some((CompositionMenuAction::Copy, *id));
+                                ui.close();
+                            }
+                        });
+                        ui.small(state);
+                    });
+                    // Drop feedback while dragging: the row under the pointer
+                    // is outlined, and the order only changes on release.
+                    if self.composition_drag.is_some()
+                        && ui.rect_contains_pointer(row.response.rect)
+                    {
+                        drop_hover = Some(*id);
+                        ui.painter().rect_stroke(
+                            row.response.rect.expand(1.0),
+                            3.0,
+                            egui::Stroke::new(2.0, colors.success),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
                 }
             });
             ui.separator();
@@ -6072,10 +6183,10 @@ impl RivuletApp {
                     }
                     ui.horizontal(|ui| {
                         if theme::accent_button(ui, self.tr("composition_lower")).clicked() {
-                            self.source_manager.reorder_source(source_id, scene_id, -1);
+                            self.step_composition_source(source_id, scene_id, -1);
                         }
                         if theme::accent_button(ui, self.tr("composition_raise")).clicked() {
-                            self.source_manager.reorder_source(source_id, scene_id, 1);
+                            self.step_composition_source(source_id, scene_id, 1);
                         }
                         if theme::accent_button(ui, self.tr("composition_copy")).clicked() {
                             self.copy_selected_composition_source();
@@ -6111,6 +6222,137 @@ impl RivuletApp {
                 }
             });
         });
+
+        // Drag state across frames: the release is handled once, after the
+        // rows, so a drop lands in one place whatever row it started on.
+        if let Some(id) = drag_started {
+            self.composition_drag = Some(id);
+            self.selected_composition_source = Some(id);
+        }
+        if let Some(dragged) = self.composition_drag {
+            if ui.input(|input| input.pointer.any_released()) {
+                let target = drop_hover.or(self.composition_drop_hover);
+                self.composition_drag = None;
+                self.composition_drop_hover = None;
+                if let Some(target) = target {
+                    self.move_composition_source_before(dragged, scene_id, target);
+                }
+            } else {
+                self.composition_drop_hover = drop_hover;
+            }
+        }
+        if let Some((action, id)) = menu_action {
+            self.apply_composition_menu(action, id, scene_id);
+        }
+    }
+
+    /// Apply one entry of the source list's right-click menu. Each entry maps
+    /// to an edit the composition panel already owns, so the menu and the
+    /// buttons beside the properties cannot drift apart.
+    fn apply_composition_menu(
+        &mut self,
+        action: CompositionMenuAction,
+        source_id: uuid::Uuid,
+        scene_id: uuid::Uuid,
+    ) {
+        self.selected_composition_source = Some(source_id);
+        let locked = self
+            .source_manager
+            .scene_sources(scene_id)
+            .into_iter()
+            .find(|binding| binding.source_id == source_id)
+            .map(|binding| binding.locked)
+            .unwrap_or(false);
+        match action {
+            CompositionMenuAction::Filters => self.composition_filters_for = Some(source_id),
+            CompositionMenuAction::Properties => self.composition_filters_for = None,
+            CompositionMenuAction::ResetTransform if !locked => {
+                self.source_manager.set_transform(
+                    source_id,
+                    scene_id,
+                    rivulet_core::Transform::default(),
+                );
+            }
+            CompositionMenuAction::ResetCrop if !locked => {
+                self.source_manager
+                    .set_crop(source_id, scene_id, rivulet_core::Crop::default());
+            }
+            CompositionMenuAction::Raise => self.step_composition_source(source_id, scene_id, 1),
+            CompositionMenuAction::Lower => self.step_composition_source(source_id, scene_id, -1),
+            CompositionMenuAction::ToFront if !locked => {
+                self.source_manager
+                    .move_source_before(source_id, scene_id, None);
+            }
+            CompositionMenuAction::ToBack if !locked => {
+                let first = self
+                    .source_manager
+                    .scene_sources(scene_id)
+                    .into_iter()
+                    .map(|binding| binding.source_id)
+                    .find(|id| *id != source_id);
+                if let Some(first) = first {
+                    self.source_manager
+                        .move_source_before(source_id, scene_id, Some(first));
+                }
+            }
+            CompositionMenuAction::ResetTransform
+            | CompositionMenuAction::ResetCrop
+            | CompositionMenuAction::ToFront
+            | CompositionMenuAction::ToBack => {
+                self.scene_status = Some(self.tr("composition_source_locked").to_owned());
+            }
+            CompositionMenuAction::Copy => self.copy_composition_source(source_id, scene_id),
+        }
+    }
+
+    /// Move a dragged layer in front of `target` and say so. A locked layer
+    /// keeps its place, like the Lower/Raise buttons do.
+    fn move_composition_source_before(
+        &mut self,
+        dragged: uuid::Uuid,
+        scene_id: uuid::Uuid,
+        target: uuid::Uuid,
+    ) {
+        if dragged == target {
+            return;
+        }
+        let locked = self
+            .source_manager
+            .scene_sources(scene_id)
+            .into_iter()
+            .find(|binding| binding.source_id == dragged)
+            .map(|binding| binding.locked)
+            .unwrap_or(false);
+        if locked {
+            self.scene_status = Some(self.tr("composition_source_locked").to_owned());
+            return;
+        }
+        if self
+            .source_manager
+            .move_source_before(dragged, scene_id, Some(target))
+        {
+            self.scene_status = Some(self.tr("composition_order_changed").to_owned());
+        }
+    }
+
+    /// The filter window the source list's right-click menu opens. It reuses
+    /// the composition panel's chroma-key control instead of a second UI.
+    fn draw_composition_filters_window(&mut self, ctx: &egui::Context) {
+        let Some(source_id) = self.composition_filters_for else {
+            return;
+        };
+        let mut open = true;
+        egui::Window::new(self.tr("composition_filters_window"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                self.selected_composition_source = Some(source_id);
+                self.draw_chroma_key_panel(ui);
+            });
+        if !open {
+            self.composition_filters_for = None;
+        }
     }
 
     fn draw_chroma_key_panel(&mut self, ui: &mut egui::Ui) {
@@ -8882,9 +9124,59 @@ impl RivuletApp {
         let Some(source_id) = self.selected_composition_source else {
             return;
         };
+        self.copy_composition_source(source_id, scene_id);
+    }
+
+    /// Copy one scene item to the in-app clipboard. The scene is explicit so
+    /// the source list's menu copies the row it was opened on, not whichever
+    /// scene happens to be active.
+    fn copy_composition_source(&mut self, source_id: uuid::Uuid, scene_id: uuid::Uuid) {
         if let Some(clipboard) = self.source_manager.copy_scene_item(source_id, scene_id) {
             self.scene_item_clipboard = Some(clipboard);
             self.scene_status = Some(self.tr("composition_copy_ok").to_owned());
+        }
+    }
+
+    /// Move one layer one step towards the front (`steps = 1`) or the back
+    /// (`-1`). It renumbers through `move_source_before` instead of changing a
+    /// single `z_order`, so two layers can never share a z value and a tie can
+    /// never turn the step into a no-op. A locked layer keeps its place.
+    fn step_composition_source(&mut self, source_id: uuid::Uuid, scene_id: uuid::Uuid, steps: i32) {
+        let locked = self
+            .source_manager
+            .scene_sources(scene_id)
+            .into_iter()
+            .find(|binding| binding.source_id == source_id)
+            .map(|binding| binding.locked)
+            .unwrap_or(false);
+        if locked {
+            self.scene_status = Some(self.tr("composition_source_locked").to_owned());
+            return;
+        }
+        let ids: Vec<uuid::Uuid> = self
+            .source_manager
+            .scene_sources(scene_id)
+            .into_iter()
+            .map(|binding| binding.source_id)
+            .collect();
+        let Some(position) = ids.iter().position(|id| *id == source_id) else {
+            return;
+        };
+        if steps > 0 {
+            if position + 1 >= ids.len() {
+                return;
+            }
+            self.source_manager.move_source_before(
+                source_id,
+                scene_id,
+                ids.get(position + 2).copied(),
+            );
+        } else {
+            if position == 0 {
+                return;
+            }
+            self.source_manager
+                .move_source_before(source_id, scene_id, Some(ids[position - 1]));
         }
     }
 
@@ -9770,6 +10062,8 @@ impl RivuletApp {
                 self.draw_source_composition(ui, colors);
                 self.draw_scene_overlay_panel(ui);
                 self.draw_chroma_key_panel(ui);
+                let ctx = ui.ctx().clone();
+                self.draw_composition_filters_window(&ctx);
                 self.draw_browser_source_panel(ui, colors);
             }
             AppView::Stream => self.draw_stream_view(ui, colors),
@@ -9852,7 +10146,6 @@ impl eframe::App for RivuletApp {
         // hint must not wait until Settings is opened. Queued check, download
         // and install clicks are handled here as well.
         self.handle_update_actions(ctx.clone());
-
         // Flip "Finalizing recording…" → "Recording saved." as soon as the
         // background stop teardown (EOS, auto-remux, cloud upload) finished.
         self.poll_stop_finalization();
@@ -20543,6 +20836,203 @@ type = {{ kind = "ui_panel", entry_point = "plugin.wasm" }}
             };
             only_on(record, AppView::Record, "Record");
             only_on(settings, AppView::Settings, "Settings");
+        }
+    }
+}
+
+#[cfg(test)]
+mod composition_menu_tests {
+    use super::*;
+
+    fn app_with_layers() -> (RivuletApp, uuid::Uuid, [uuid::Uuid; 3]) {
+        let mut app = RivuletApp::default();
+        let scene = app.scenes.add(rivulet_core::Scene::new("Main".to_string()));
+        app.scenes.switch_to(scene);
+        let back = app.source_manager.add_source(rivulet_core::Source::new(
+            "Back".to_string(),
+            rivulet_core::SourceKind::Color,
+        ));
+        let middle = app.source_manager.add_source(rivulet_core::Source::new(
+            "Middle".to_string(),
+            rivulet_core::SourceKind::Image,
+        ));
+        let front = app.source_manager.add_source(rivulet_core::Source::new(
+            "Front".to_string(),
+            rivulet_core::SourceKind::Text,
+        ));
+        for id in [back, middle, front] {
+            app.source_manager.bind_source(id, scene, None);
+        }
+        (app, scene, [back, middle, front])
+    }
+
+    fn order(app: &RivuletApp, scene: uuid::Uuid) -> Vec<uuid::Uuid> {
+        app.source_manager
+            .scene_sources(scene)
+            .into_iter()
+            .map(|binding| binding.source_id)
+            .collect()
+    }
+
+    #[test]
+    fn the_order_menu_moves_a_layer_within_the_paint_order() {
+        let (mut app, scene, [back, middle, front]) = app_with_layers();
+        app.apply_composition_menu(CompositionMenuAction::ToFront, back, scene);
+        assert_eq!(order(&app, scene), vec![middle, front, back]);
+        app.apply_composition_menu(CompositionMenuAction::ToBack, back, scene);
+        assert_eq!(order(&app, scene), vec![back, middle, front]);
+        app.apply_composition_menu(CompositionMenuAction::Raise, back, scene);
+        assert_eq!(order(&app, scene), vec![middle, back, front]);
+        app.apply_composition_menu(CompositionMenuAction::Lower, back, scene);
+        assert_eq!(order(&app, scene), vec![back, middle, front]);
+    }
+
+    #[test]
+    fn a_dragged_layer_lands_in_front_of_the_row_it_drops_on() {
+        let (mut app, scene, [back, middle, front]) = app_with_layers();
+        app.move_composition_source_before(front, scene, back);
+        assert_eq!(order(&app, scene), vec![front, back, middle]);
+        assert!(
+            app.scene_status.is_some(),
+            "a drop must say that the order changed"
+        );
+    }
+
+    #[test]
+    fn the_transform_menu_resets_position_size_and_crop() {
+        let (mut app, scene, [back, _middle, _front]) = app_with_layers();
+        let custom = rivulet_core::Transform::new(10.0, 20.0, 320.0, 240.0);
+        app.source_manager.set_transform(back, scene, custom);
+        app.source_manager
+            .set_crop(back, scene, rivulet_core::Crop::new(1, 2, 3, 4));
+        app.apply_composition_menu(CompositionMenuAction::ResetTransform, back, scene);
+        app.apply_composition_menu(CompositionMenuAction::ResetCrop, back, scene);
+        let binding = app
+            .source_manager
+            .scene_sources(scene)
+            .into_iter()
+            .find(|binding| binding.source_id == back)
+            .cloned()
+            .expect("binding must exist");
+        assert_eq!(
+            binding.transform_override,
+            Some(rivulet_core::Transform::default())
+        );
+        assert_eq!(binding.crop, rivulet_core::Crop::default());
+    }
+
+    #[test]
+    fn the_menu_keeps_a_locked_layer_in_place() {
+        let (mut app, scene, [back, middle, _front]) = app_with_layers();
+        app.source_manager.set_locked(middle, scene, true);
+        app.apply_composition_menu(CompositionMenuAction::ToFront, middle, scene);
+        app.move_composition_source_before(middle, scene, back);
+        assert_eq!(
+            order(&app, scene),
+            vec![back, middle, order(&app, scene)[2]]
+        );
+        assert_eq!(
+            app.scene_status.as_deref(),
+            Some(app.tr("composition_source_locked")),
+            "a locked layer must say why it did not move"
+        );
+    }
+
+    #[test]
+    fn the_menu_opens_the_filters_window_and_copy_uses_the_selection() {
+        let (mut app, scene, [back, _middle, front]) = app_with_layers();
+        app.apply_composition_menu(CompositionMenuAction::Filters, front, scene);
+        assert_eq!(app.composition_filters_for, Some(front));
+        app.apply_composition_menu(CompositionMenuAction::Properties, front, scene);
+        assert_eq!(app.composition_filters_for, None);
+        app.apply_composition_menu(CompositionMenuAction::Copy, back, scene);
+        assert_eq!(app.selected_composition_source, Some(back));
+        assert!(
+            app.scene_item_clipboard.is_some(),
+            "copy must fill the in-app clipboard"
+        );
+    }
+
+    fn composition_harness(app: RivuletApp) -> egui_kittest::Harness<'static, RivuletApp> {
+        let mut harness = egui_kittest::Harness::new_ui_state(
+            |ui: &mut egui::Ui, app: &mut RivuletApp| {
+                let colors = crate::theme::StatusColors::for_ui(ui);
+                app.draw_source_composition(ui, &colors);
+            },
+            app,
+        );
+        harness.set_size(egui::vec2(900.0, 500.0));
+        harness.run();
+        harness.run();
+        harness
+    }
+
+    #[test]
+    fn a_right_click_opens_the_layer_menu_and_reorders() {
+        use egui_kittest::kittest::Queryable;
+
+        let (app, scene, [back, middle, front]) = app_with_layers();
+        let mut harness = composition_harness(app);
+        harness
+            .root()
+            .get_by_label_contains("Back · Color")
+            .click_secondary();
+        harness.run();
+        harness.root().get_by_label_contains("Order").click();
+        harness.run();
+        harness.root().get_by_label("Bring to front").click();
+        harness.run();
+        assert_eq!(order(harness.state(), scene), vec![middle, front, back]);
+    }
+
+    #[test]
+    fn dragging_a_layer_onto_another_reorders_it() {
+        use egui_kittest::kittest::Queryable;
+
+        let (app, scene, [back, middle, front]) = app_with_layers();
+        let mut harness = composition_harness(app);
+        let from = harness
+            .root()
+            .get_by_label_contains("Front ·")
+            .rect()
+            .center();
+        let to = harness
+            .root()
+            .get_by_label_contains("Back ·")
+            .rect()
+            .center();
+        harness.drag_at(from);
+        harness.run();
+        harness.hover_at(from + egui::vec2(0.0, 6.0));
+        harness.run();
+        harness.hover_at(to);
+        harness.run();
+        harness.drop_at(to);
+        harness.run();
+        harness.run();
+        assert_eq!(order(harness.state(), scene), vec![front, back, middle]);
+    }
+
+    #[test]
+    fn the_source_menu_is_translated_in_both_languages() {
+        for locale in rivulet_core::Locale::all() {
+            for key in [
+                "composition_filters_window",
+                "composition_menu_filters",
+                "composition_menu_properties",
+                "composition_menu_transform",
+                "composition_menu_reset_transform",
+                "composition_menu_reset_crop",
+                "composition_menu_order",
+                "composition_menu_front",
+                "composition_menu_back",
+                "composition_drag_hint",
+                "composition_order_changed",
+            ] {
+                let text = locale.tr(key);
+                assert_ne!(text, key, "{key} must be translated for {locale:?}");
+                assert!(!text.is_empty(), "{key} must not be empty for {locale:?}");
+            }
         }
     }
 }

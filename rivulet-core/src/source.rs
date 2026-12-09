@@ -927,6 +927,52 @@ impl SourceManager {
         Some(binding.z_order)
     }
 
+    /// Moves a scene item directly in front of another one in the paint
+    /// order (ascending `z_order`, back to front). `before = None` puts the
+    /// item last, which is the front of the picture.
+    ///
+    /// Every binding in the scene is renumbered to `0..n` afterwards, so a
+    /// later move starts from a stable order and two items never share a
+    /// `z_order`. Returns `false` when the item or the target is not bound to
+    /// the scene, or when both ids are the same.
+    pub fn move_source_before(
+        &mut self,
+        source_id: Uuid,
+        scene_id: Uuid,
+        before: Option<Uuid>,
+    ) -> bool {
+        if before == Some(source_id) {
+            return false;
+        }
+        let mut order: Vec<Uuid> = self
+            .scene_sources(scene_id)
+            .into_iter()
+            .map(|binding| binding.source_id)
+            .collect();
+        let Some(removed) = order.iter().position(|id| *id == source_id) else {
+            return false;
+        };
+        order.remove(removed);
+        let insert_at = match before {
+            None => order.len(),
+            Some(target) => match order.iter().position(|id| *id == target) {
+                Some(index) => index,
+                None => return false,
+            },
+        };
+        order.insert(insert_at, source_id);
+        for (index, id) in order.iter().enumerate() {
+            if let Some(binding) = self
+                .bindings
+                .iter_mut()
+                .find(|binding| binding.source_id == *id && binding.scene_id == scene_id)
+            {
+                binding.z_order = index as i32;
+            }
+        }
+        true
+    }
+
     /// Removes all bindings for a given scene (e.g. when deleting a
     /// scene).
     pub fn clear_scene(&mut self, scene_id: Uuid) {
@@ -1746,5 +1792,67 @@ mod tests {
         let (mgr, _scene, _sid) = clipboard_fixture();
         assert!(mgr.copy_scene_item(Uuid::new_v4(), _scene).is_none());
         assert!(mgr.copy_scene_item(_sid, Uuid::new_v4()).is_none());
+    }
+}
+
+#[cfg(test)]
+mod composition_order_tests {
+    use super::*;
+
+    fn scene_with_three() -> (SourceManager, Uuid, [Uuid; 3]) {
+        let mut manager = SourceManager::new();
+        let scene = Uuid::new_v4();
+        let back = manager.add_source(Source::new("Back".to_string(), SourceKind::Color));
+        let middle = manager.add_source(Source::new("Middle".to_string(), SourceKind::Image));
+        let front = manager.add_source(Source::new("Front".to_string(), SourceKind::Text));
+        for id in [back, middle, front] {
+            manager.bind_source(id, scene, None);
+        }
+        (manager, scene, [back, middle, front])
+    }
+
+    fn order(manager: &SourceManager, scene: Uuid) -> Vec<Uuid> {
+        manager
+            .scene_sources(scene)
+            .into_iter()
+            .map(|binding| binding.source_id)
+            .collect()
+    }
+
+    fn z_values(manager: &SourceManager, scene: Uuid) -> Vec<i32> {
+        manager
+            .scene_sources(scene)
+            .into_iter()
+            .map(|binding| binding.z_order)
+            .collect()
+    }
+
+    #[test]
+    fn move_source_before_puts_a_layer_in_front_of_another() {
+        let (mut manager, scene, [back, middle, front]) = scene_with_three();
+        assert!(manager.move_source_before(front, scene, Some(back)));
+        assert_eq!(order(&manager, scene), vec![front, back, middle]);
+        assert_eq!(z_values(&manager, scene), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn move_source_before_none_sends_the_layer_to_the_front() {
+        let (mut manager, scene, [back, middle, front]) = scene_with_three();
+        assert!(manager.move_source_before(back, scene, None));
+        assert_eq!(order(&manager, scene), vec![middle, front, back]);
+        assert_eq!(z_values(&manager, scene), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn move_source_before_rejects_unknown_ids_and_the_same_item() {
+        let (mut manager, scene, [back, middle, _front]) = scene_with_three();
+        assert!(!manager.move_source_before(back, scene, Some(back)));
+        assert!(!manager.move_source_before(Uuid::new_v4(), scene, Some(middle)));
+        assert!(!manager.move_source_before(back, scene, Some(Uuid::new_v4())));
+        assert!(!manager.move_source_before(back, Uuid::new_v4(), None));
+        assert_eq!(
+            order(&manager, scene),
+            vec![back, middle, order(&manager, scene)[2]]
+        );
     }
 }
