@@ -390,6 +390,26 @@ impl Locale {
                     "Update installed. Please restart Rivulet.",
                 ),
                 ("update_error", "Update check failed: {0}"),
+                (
+                    "update_error_rate_limited",
+                    "GitHub's request limit is used up. Try again later.",
+                ),
+                (
+                    "update_error_rate_limited_at",
+                    "GitHub's request limit is used up. Try again after {0}.",
+                ),
+                (
+                    "update_error_offline",
+                    "GitHub cannot be reached. Check your internet connection.",
+                ),
+                (
+                    "update_error_server",
+                    "GitHub answered with an error (HTTP {0}). Try again later.",
+                ),
+                (
+                    "update_error_server_unreadable",
+                    "GitHub sent an answer Rivulet could not read. Try again later.",
+                ),
                 // Language picker
                 ("language", "Language"),
                 ("file_menu", "File"),
@@ -1361,6 +1381,26 @@ Discord Rich Presence. Never includes stream keys, URLs, paths or window titles.
                     "Update installiert. Bitte starte Rivulet neu.",
                 ),
                 ("update_error", "Update-Check fehlgeschlagen: {0}"),
+                (
+                    "update_error_rate_limited",
+                    "Das Anfrage-Limit von GitHub ist aufgebraucht. Versuche es später erneut.",
+                ),
+                (
+                    "update_error_rate_limited_at",
+                    "Das Anfrage-Limit von GitHub ist aufgebraucht. Versuche es nach {0} erneut.",
+                ),
+                (
+                    "update_error_offline",
+                    "GitHub ist nicht erreichbar. Prüfe deine Internetverbindung.",
+                ),
+                (
+                    "update_error_server",
+                    "GitHub hat mit einem Fehler geantwortet (HTTP {0}). Versuche es später erneut.",
+                ),
+                (
+                    "update_error_server_unreadable",
+                    "GitHub hat eine Antwort gesendet, die Rivulet nicht lesen konnte. Versuche es später erneut.",
+                ),
                 // Language picker
                 ("language", "Sprache"),
                 ("file_menu", "Datei"),

@@ -283,6 +283,12 @@ pub(crate) enum UpdateUi {
     },
     Installing(String),
     Installed(String),
+    /// The check failed in a way the section can name.
+    ///
+    /// Kept apart from [`Self::Error`], which carries the text of a failed
+    /// download or install: a check failure is one of three cases, and each
+    /// has its own sentence (rate limit with a reset time, offline, server).
+    CheckFailed(rivulet_updater::CheckError),
     Error(String),
 }
 
@@ -20065,6 +20071,58 @@ type = {{ kind = "ui_panel", entry_point = "plugin.wasm" }}
         let (clicked, note) = clicked_install(false);
         assert!(clicked, "an idle app must take the Install click");
         assert!(!note, "an idle app must not show the note");
+    }
+
+    /// A failed check must say what failed. The section used to print the raw
+    /// client text, which names no cause the user can act on.
+    #[test]
+    fn a_failed_update_check_explains_itself() {
+        use egui_kittest::kittest::Queryable;
+        use rivulet_updater::CheckError;
+
+        let has = |error: CheckError, needle: &str| {
+            let app = app_with_update(UpdateUi::CheckFailed(error));
+            let mut harness = egui_kittest::Harness::new_ui_state(
+                |ui: &mut egui::Ui, app: &mut RivuletApp| app.draw_update_status(ui),
+                app,
+            );
+            harness.set_size(egui::vec2(900.0, 300.0));
+            harness.run();
+            harness.root().query_by_label_contains(needle).is_some()
+        };
+
+        assert!(
+            has(CheckError::Offline, "internet connection"),
+            "an offline check must point at the connection"
+        );
+        assert!(
+            !has(CheckError::Offline, "HTTP"),
+            "an offline check must not show an HTTP status"
+        );
+        assert!(
+            has(
+                CheckError::RateLimited {
+                    reset_unix: Some(1_893_456_000)
+                },
+                "Try again after 2030-01-01 00:00 UTC"
+            ),
+            "a rate limit must name when the quota frees again"
+        );
+        assert!(
+            has(
+                CheckError::RateLimited { reset_unix: None },
+                "request limit"
+            ),
+            "a rate limit without a reset time still has to name the limit"
+        );
+        assert!(
+            has(CheckError::Server { status: Some(503) }, "HTTP 503"),
+            "a server error must keep the status"
+        );
+        assert!(
+            has(CheckError::Server { status: None }, "could not read"),
+            "an unreadable answer must not look like a status"
+        );
     }
 
     #[test]

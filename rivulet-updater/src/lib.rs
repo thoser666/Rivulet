@@ -124,6 +124,49 @@ pub struct CheckOutcome {
     pub etag: Option<String>,
 }
 
+/// Why one update check failed, in the cases the user can act on.
+///
+/// The variants name who is at fault, not the HTTP text: GitHub answers a
+/// used-up quota with `403`, which reads like any other refusal, and a raw
+/// client message would show the user a status code with no way forward.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CheckError {
+    /// GitHub's unauthenticated rate limit is used up.
+    ///
+    /// `reset_unix` is when GitHub frees the quota again, from its
+    /// `x-ratelimit-reset` header; `None` when the answer named no time.
+    RateLimited {
+        /// Seconds since the Unix epoch when the limit frees again.
+        reset_unix: Option<u64>,
+    },
+    /// The request never reached GitHub: offline, DNS, TLS or a timeout.
+    Offline,
+    /// GitHub answered, but not with a release list.
+    Server {
+        /// The HTTP status, when the answer carried one; `None` when the body
+        /// arrived but could not be read as a release list.
+        status: Option<u16>,
+    },
+}
+
+impl std::fmt::Display for CheckError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::RateLimited {
+                reset_unix: Some(at),
+            } => write!(f, "GitHub rate limit is used up until {at}"),
+            Self::RateLimited { reset_unix: None } => f.write_str("GitHub rate limit is used up"),
+            Self::Offline => f.write_str("GitHub cannot be reached"),
+            Self::Server {
+                status: Some(status),
+            } => write!(f, "GitHub answered HTTP {status}"),
+            Self::Server { status: None } => f.write_str("GitHub sent an unreadable release list"),
+        }
+    }
+}
+
+impl std::error::Error for CheckError {}
+
 #[derive(Debug, serde::Deserialize)]
 struct GitHubRelease {
     tag_name: String,
@@ -147,7 +190,7 @@ struct GitHubAsset {
 /// `etag` is the ETag of the last release list. GitHub answers an unchanged
 /// list with `304 Not Modified`, which does not count against the
 /// unauthenticated rate limit.
-pub fn check_for_update(current: &str, etag: Option<&str>) -> anyhow::Result<CheckOutcome> {
+pub fn check_for_update(current: &str, etag: Option<&str>) -> Result<CheckOutcome, CheckError> {
     check_for_update_from(&UpdateSource::default(), current, etag)
 }
 
@@ -156,8 +199,23 @@ pub fn check_for_update_from(
     source: &UpdateSource,
     current: &str,
     etag: Option<&str>,
-) -> anyhow::Result<CheckOutcome> {
+) -> Result<CheckOutcome, CheckError> {
     check_for_update_with_timeout(source, current, etag, API_TIMEOUT)
+}
+
+/// The HTTP client for one update *check*, with statuses kept as statuses.
+///
+/// A check must read the headers of a `403` (the rate limit lives there), so
+/// this client does not turn an error status into a client error. Downloads
+/// keep [`agent`], where a `404` must stay a failure instead of being written
+/// to disk as a package.
+fn check_agent(timeout: Duration) -> ureq::Agent {
+    let config = ureq::config::Config::builder()
+        .http_status_as_error(false)
+        .timeout_connect(Some(CONNECT_TIMEOUT))
+        .timeout_global(Some(timeout))
+        .build();
+    ureq::Agent::new_with_config(config)
 }
 
 /// [`check_for_update_from`] with an explicit total timeout, so a test can
@@ -167,26 +225,48 @@ fn check_for_update_with_timeout(
     current: &str,
     etag: Option<&str>,
     timeout: Duration,
-) -> anyhow::Result<CheckOutcome> {
+) -> Result<CheckOutcome, CheckError> {
     let url = format!(
         "{}/repos/{}/{}/releases?per_page=1",
         source.api_base, source.owner, source.repo
     );
-    let mut request = agent(timeout)
+    let mut request = check_agent(timeout)
         .get(&url)
         .header("Accept", "application/vnd.github+json")
         .header("User-Agent", "rivulet-updater");
     if let Some(etag) = etag {
         request = request.header("If-None-Match", etag);
     }
-    let response = request.call()?;
+    // Every `ureq` error here is a transport one: the status is read below.
+    // "Offline" is the honest name for all of them to the user, who cannot
+    // act on a DNS, TLS or timeout distinction.
+    let response = request.call().map_err(|_| CheckError::Offline)?;
+    let status = response.status().as_u16();
     // The list did not change since the last check: the caller's cache holds
     // the answer, and GitHub did not count this request.
-    if response.status() == 304 {
+    if status == 304 {
         return Ok(CheckOutcome {
             update: None,
             not_modified: true,
             etag: None,
+        });
+    }
+    if status == 403 || status == 429 {
+        let headers = response.headers();
+        let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+        // GitHub answers a used-up quota with `403` and a zero remaining
+        // count; a `403` for any other reason (a blocked request, a private
+        // repository) is a plain refusal, not a limit the user can wait out.
+        let exhausted = status == 429 || header("x-ratelimit-remaining") == Some("0");
+        if exhausted {
+            return Err(CheckError::RateLimited {
+                reset_unix: header("x-ratelimit-reset").and_then(|value| value.parse().ok()),
+            });
+        }
+    }
+    if !(200..=299).contains(&status) {
+        return Err(CheckError::Server {
+            status: Some(status),
         });
     }
     let etag = response
@@ -194,9 +274,15 @@ fn check_for_update_with_timeout(
         .get("etag")
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
-    let body = response.into_body().read_to_string()?;
+    let body = response
+        .into_body()
+        .read_to_string()
+        .map_err(|_| CheckError::Offline)?;
     Ok(CheckOutcome {
-        update: parse_latest_release(body.as_bytes(), current)?,
+        // A body that is not a release list is the server's answer, not the
+        // user's connection: the request reached GitHub.
+        update: parse_latest_release(body.as_bytes(), current)
+            .map_err(|_| CheckError::Server { status: None })?,
         not_modified: false,
         etag,
     })
@@ -784,6 +870,92 @@ mod tests {
         assert!(
             elapsed < Duration::from_secs(3),
             "the check must give up at its timeout, took {elapsed:?}"
+        );
+    }
+
+    /// A source whose one answer is `response`, then the connection closes.
+    fn source_answering(response: &'static str) -> UpdateSource {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(response.as_bytes());
+        });
+        UpdateSource {
+            owner: "thoser666".into(),
+            repo: "rivulet".into(),
+            api_base: format!("http://{addr}"),
+        }
+    }
+
+    /// GitHub answers a used-up quota with `403`; the user needs the reset
+    /// time, not the status code.
+    #[test]
+    fn a_rate_limit_names_when_the_quota_frees_again() {
+        let source = source_answering(
+            "HTTP/1.1 403 Forbidden\r\nx-ratelimit-remaining: 0\r\nx-ratelimit-reset: 1893456000\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        assert_eq!(
+            check_for_update_from(&source, "0.5.0-alpha.1", None).unwrap_err(),
+            CheckError::RateLimited {
+                reset_unix: Some(1_893_456_000)
+            }
+        );
+    }
+
+    /// A `403` that is not a used-up quota (a blocked request, a private
+    /// repository) must not look like a limit the user can wait out.
+    #[test]
+    fn a_refusal_without_an_exhausted_quota_is_a_server_error() {
+        let source = source_answering(
+            "HTTP/1.1 403 Forbidden\r\nx-ratelimit-remaining: 42\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        assert_eq!(
+            check_for_update_from(&source, "0.5.0-alpha.1", None).unwrap_err(),
+            CheckError::Server { status: Some(403) }
+        );
+    }
+
+    #[test]
+    fn a_server_error_keeps_its_status() {
+        let source = source_answering(
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        assert_eq!(
+            check_for_update_from(&source, "0.5.0-alpha.1", None).unwrap_err(),
+            CheckError::Server { status: Some(503) }
+        );
+    }
+
+    /// A body that is not a release list came from GitHub, so it is not the
+    /// user's connection that failed.
+    #[test]
+    fn an_unreadable_answer_is_a_server_error_without_a_status() {
+        let source = source_answering(
+            "HTTP/1.1 200 OK\r\nContent-Length: 18\r\nConnection: close\r\n\r\nnot a release list",
+        );
+        assert_eq!(
+            check_for_update_from(&source, "0.5.0-alpha.1", None).unwrap_err(),
+            CheckError::Server { status: None }
+        );
+    }
+
+    /// Nothing listens on the address: the request never reached GitHub.
+    #[test]
+    fn a_refused_connection_is_offline() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let source = UpdateSource {
+            owner: "thoser666".into(),
+            repo: "rivulet".into(),
+            api_base: format!("http://{addr}"),
+        };
+        assert_eq!(
+            check_for_update_from(&source, "0.5.0-alpha.1", None).unwrap_err(),
+            CheckError::Offline
         );
     }
 

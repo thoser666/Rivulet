@@ -1,5 +1,10 @@
 ## [Unreleased]
 
+- feat(gui): **a failed update check says what failed.** The check now tells a
+  used-up GitHub request limit (with the time the quota frees again), an
+  unreachable network and a server error apart, each with its own sentence,
+  instead of showing the raw client text. A `403` that is not a used-up quota
+  stays a server error, so a blocked request is not mistaken for a wait.
 - fix(gui): **installing an update waits while a recording or a stream runs.**
   The installer replaces the running files and the app quits right after it
   starts, so a live take would be cut off. Settings now disables

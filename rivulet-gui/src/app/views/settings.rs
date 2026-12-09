@@ -41,7 +41,7 @@ impl RivuletApp {
                 }
                 // A failed check keeps the cache: one bad request must not
                 // throw away the release the user was already offered.
-                Err(e) => UpdateUi::Error(e.to_string()),
+                Err(error) => UpdateUi::CheckFailed(error),
             };
             *shared.lock().unwrap_or_else(|e| e.into_inner()) = state;
             ctx.request_repaint();
@@ -252,10 +252,40 @@ impl RivuletApp {
                 // thread-safe and must never be used by the installer worker.
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
             }
+            UpdateUi::CheckFailed(error) => {
+                ui.colored_label(colors.error, self.update_check_error_text(&error));
+            }
             UpdateUi::Error(err) => {
                 ui.colored_label(colors.error, self.tr_fmt("update_error", &[err]));
             }
             UpdateUi::Idle => {}
+        }
+    }
+
+    /// The sentence a failed check deserves, in the user's language.
+    ///
+    /// The updater separates the three cases it can tell apart; the HTTP
+    /// status only appears when GitHub actually answered with one, and the
+    /// rate limit names when the quota frees again instead of the code.
+    fn update_check_error_text(&self, error: &rivulet_updater::CheckError) -> String {
+        use rivulet_updater::CheckError;
+        match error {
+            CheckError::RateLimited {
+                reset_unix: Some(reset),
+            } => self.tr_fmt(
+                "update_error_rate_limited_at",
+                &[Self::crash_upload_time(*reset)],
+            ),
+            CheckError::RateLimited { reset_unix: None } => {
+                self.tr("update_error_rate_limited").to_owned()
+            }
+            CheckError::Offline => self.tr("update_error_offline").to_owned(),
+            CheckError::Server {
+                status: Some(status),
+            } => self.tr_fmt("update_error_server", &[status.to_string()]),
+            CheckError::Server { status: None } => {
+                self.tr("update_error_server_unreadable").to_owned()
+            }
         }
     }
 
