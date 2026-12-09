@@ -735,6 +735,87 @@ mod tests {
         );
     }
 
+    /// A scene whose only picture layer is a game capture bound to a window,
+    /// placed 1:1 at (100, 100) on the program canvas.
+    fn bound_game_capture_app() -> RivuletApp {
+        let mut app = RivuletApp::default();
+        let scene = rivulet_core::Scene::new("Game".to_string());
+        let scene_id = scene.id;
+        app.scenes.add(scene);
+        app.scenes.switch_to(scene_id);
+        let capture = app.source_manager.add_source(
+            rivulet_core::Source::new("RDR2".to_string(), rivulet_core::SourceKind::GameCapture)
+                .with_device_id("game:4242"),
+        );
+        app.source_manager.bind_source(capture, scene_id, None);
+        if let Some(source) = app.source_manager.get_source_mut(capture) {
+            source.transform = rivulet_core::Transform::new(100.0, 100.0, 400.0, 300.0);
+        }
+        app
+    }
+
+    #[test]
+    fn a_game_capture_layer_paints_the_frame_instead_of_its_layout_tile() {
+        // What a user with a game on screen asks: does the bound game capture
+        // reach the Live picture, or does the layer keep the colour tile? The
+        // frame goes through the same path the preview thread feeds.
+        let ctx = egui::Context::default();
+        let mut app = bound_game_capture_app();
+
+        // One render per context: the headless rasterizer reads the textures a
+        // run uploads, and egui uploads the font atlas (which carries every
+        // solid fill) only on the first frame of a context.
+        let without_frame = render(&app, &ctx, 1920, 1080).expect("the scene has a picture");
+        assert_eq!(
+            pixel_at(&without_frame.rgba, 1920, 100, 100),
+            [231, 76, 60, 255],
+            "before a frame arrives the layer keeps the game capture tile"
+        );
+        // The canvas colour comes from the picture itself, so this test does
+        // not repeat the editor's background value.
+        let background = pixel_at(&without_frame.rgba, 1920, 50, 50);
+
+        let (data, width, height) = small_capture_frame();
+        let live_ctx = egui::Context::default();
+        app.show_preflight_frame(&live_ctx, &data, width, height);
+        let live = render(&app, &live_ctx, 1920, 1080).expect("the scene has a picture");
+        assert_eq!(
+            pixel_at(&live.rgba, 1920, 100, 100),
+            [220, 40, 40, 255],
+            "the top-left quadrant is the frame, not the tile"
+        );
+        assert_eq!(
+            pixel_at(&live.rgba, 1920, 400, 350),
+            [240, 240, 240, 255],
+            "the bottom-right quadrant is the frame too"
+        );
+        assert_ne!(
+            pixel_at(&live.rgba, 1920, 100, 100),
+            [231, 76, 60, 255],
+            "the game capture tile is gone once the capture has pixels"
+        );
+        assert_eq!(
+            pixel_at(&live.rgba, 1920, 50, 50),
+            background,
+            "the canvas around the layer stays"
+        );
+
+        // A hidden layer takes the frame away with it: the picture follows the
+        // scene, not the last frame the preview produced.
+        let scene_id = app.scenes.active().expect("the app has an active scene");
+        let capture = app
+            .source_manager
+            .scene_sources(scene_id)
+            .first()
+            .map(|binding| binding.source_id)
+            .expect("the scene has a capture layer");
+        app.source_manager.set_visibility(capture, scene_id, false);
+        assert!(
+            render(&app, &egui::Context::default(), 1920, 1080).is_none(),
+            "a hidden capture layer paints nothing, so the scene has no picture"
+        );
+    }
+
     #[test]
     fn the_program_picture_paints_the_capture_not_the_composed_frame() {
         // While a recording runs, the composed frame is what the encoder gets
