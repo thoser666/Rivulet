@@ -24,8 +24,9 @@
 # ── Capture layer (screen/window/hook internals) ──────────────────────
 /rivulet-capture/               @thoser666
 
-# ── GUI state container (single 20k-line file, high blast radius) ────
+# ── GUI state container and the per-view drawing modules ────────────
 /rivulet-gui/src/app.rs         @thoser666
+/rivulet-gui/src/app/           @thoser666
 
 # ── Release + signing pipeline (artifact trust chain) ─────────────────
 /.github/workflows/release.yml      @thoser666

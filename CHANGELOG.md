@@ -1,5 +1,138 @@
 ## [Unreleased]
 
+- ci(deps): **`softprops/action-gh-release` moves to v3.0.5.** Upstream
+  published v3.0.5 after the v3.0.4 pin, and the blocking
+  `Stale Action Pins (gate)` check fails an open PR on any same-major release
+  it has not taken, so the gate would redden this PR for a reason its change
+  has no part in. The pin moves `8a0cd65` -> `88b7839` in `ci.yml` and
+  `release.yml`; `docs/ci-action-pins.md` is regenerated and the
+  `PINNED_ACTIONS` table in `rivulet-core/tests/ci_pinning.rs` matches.
+
+- fix(gui): **a browser layer in the Live picture shows its webview frame, not
+  a colour tile.** The compositor already had the browser frames, so the
+  recording and the stream carried the page while the program picture showed
+  the browser's layout tile - the two looked different for the one layer kind
+  whose content is a live page. The Live picture now uploads the newest
+  `BrowserFrame` to a texture (a frame whose renderer sequence is already on
+  the GPU is skipped) and paints it through the same crop, rotation and
+  placement the encoder uses. The browser backend also ticks while the composed
+  scene has a browser layer, so the picture keeps up on the Live tab and not
+  only while the Scenes browser panel is open. Test:
+  `a_browser_layer_previews_the_frame_the_encoder_composes` compares the pixel
+  the preview samples with the pixel the composed frame carries, for a cropped
+  and an uncropped layer.
+
+- fix(core): **a rotated layer is composed inside its rotated bounding box, not
+  cut to the unrotated rect.** Settings aside its crop, a layer turned 90°
+  showed a band only as tall as the unrotated rect in the recording and the
+  stream: the rasterizer clipped its rotated picture to the transform rect, so
+  the corners a rotation reaches outside it were lost, while the Live picture
+  drew them. `rivulet_core::layer_bounds` now returns the bounding box of the
+  rotated rect (the rect itself when unrotated), which is what the rasterizer
+  iterates, and a rotated fallback tile is painted as the rotated quad instead
+  of its box, so the corners stay background. Tests:
+  `layer_bounds_of_a_rotated_layer_is_the_rotated_bounding_box`,
+  `a_rotated_layer_paints_its_rotated_bounding_box` and
+  `a_rotated_tile_paints_the_rotated_rect_not_its_box` (core),
+  `program_scene_rect_is_the_rotated_bounding_box` (GUI).
+
+- feat(core): **an OBS collection without `resolution` falls back to
+  `migration_resolution`.** Checked against real OBS 31+ collections: the base
+  canvas is the top-level `resolution` (an item at `pos: 0,0` carries
+  `pos_rel: -1.7778,-1.0`, the position normalized on 1920x1080), while
+  `migration_resolution` records the canvas a version-2 collection was migrated
+  from. A file that names only the latter is now scaled from it instead of
+  being taken as 1920x1080. The `canvases` array is not read: OBS stores only
+  `{"info": {"name", "uuid", "private", "flags"}}` per canvas, so it names
+  canvases without carrying a resolution. Tests:
+  `a_collection_without_a_resolution_uses_its_migration_resolution`,
+  `the_saved_resolution_wins_over_the_migration_resolution` and
+  `canvases_name_a_canvas_without_carrying_its_resolution`.
+
+- fix(gui): **the Live picture shows crop and rotation of the encoded picture.**
+  The program picture ignored a layer's crop and drew a rotated layer
+  unrotated, so a scene could look different on screen than in the recording
+  and the stream - exactly the drift a "what is on air" view must not have. The
+  picture is now built from the same `SceneSnapshot` the compositor builds and
+  paints through the compositor's own helpers: `rivulet_core::layer_bounds` for
+  the placement (transform rect clipped to the canvas, the rect a rotated layer
+  is written into), `rivulet_core::crop_region` for the source pixels a layer
+  shows (drawn as the texture's UV rectangle, so a crop no longer moves the
+  layer), a rotated texture-mapped quad clipped to that same rect, and
+  `rivulet_core::layer_tile_color` as the single tile-colour table. A crop that
+  consumes the frame falls back to the tile, like the compositor. Tests:
+  `program_scene_rects_are_the_encoded_layer_rects`,
+  `program_layer_uv_follows_the_layer_crop` and
+  `program_layer_quad_rotates_about_the_rect_center` (GUI) pin the mapping;
+  `layer_bounds_are_the_rendered_pixel_bounds` and
+  `crop_region_is_the_sampled_source_not_the_layer_rect` (core) pin that the
+  helpers are what the rasterizer actually paints.
+
+- fix(core): **an audio layer paints no placeholder box in the composed
+  program.** A scene with an audio source (an imported OBS collection, for
+  example) had the audio layer's transform filled with a grey tile, so the
+  recording and the stream carried a box where the sound actually is. Audio
+  layers stay in the snapshot (the scene owns them) but paint nothing, and the
+  Live picture skips them the same way. Test: `an_audio_layer_paints_no_tile`.
+
+- feat(core): **an OBS collection authored on another canvas is scaled onto the
+  1920×1080 program canvas.** OBS 31+ stores the base resolution a collection
+  was authored on; a 1280×720 collection was previously imported verbatim, so
+  every layer landed in the top-left corner of Rivulet's canvas. Positions and
+  sizes are now multiplied by the canvas ratio (each axis on its own, the way
+  OBS rescales a collection), while crop (source pixels) and rotation (an
+  angle) stay untouched, and the report names the origin resolution in a new
+  `CanvasRescaled` note. A collection already on 1920×1080 is imported
+  unchanged and carries no note; a collection without a stored resolution (OBS
+  30 and older) keeps OBS's 1920×1080 default. Tests:
+  `a_collection_on_another_canvas_is_scaled_to_the_program_canvas` and
+  `a_collection_on_the_program_canvas_is_not_rescaled`.
+
+- feat(gui): **the Live workspace shows the program scene, not just the capture.**
+  After an OBS import the tab listed the imported scenes in the dock and showed
+  nothing else, because the picture was the raw capture preview from the Record
+  view: the scene only reached the picture once recording or streaming composed
+  it. The picture now renders the active scene (Studio Mode: the preview scene)
+  over the scene canvas, which is also what the encoder gets. Screen, game and
+  webcam layers carry the live capture pixels while a capture preview runs;
+  every other layer, and every capture layer without pixels, keeps its
+  kind-coloured tile with the source name - the same fallback the snapshot
+  export and the compositor already use. Composition off, no active scene or a
+  scene without a picture layer keeps the previous capture preview and hint, so
+  nothing can blank out. The Record view keeps its raw capture thumbnail
+  unchanged.
+
+- fix(gui): **the empty recording preview's hint leads to the source picker.**
+  The Live workspace draws the same preview as the Record view but owns no
+  source picker, so "Select a source to preview it." sat in the picture area as
+  dead text that did nothing when clicked. Outside the Record view the hint is
+  now a link that switches to the Record view, where the monitor or window that
+  feeds the preview is chosen (hovering it names the target view); the Record
+  view keeps the plain instruction right above its own picker.
+
+- feat(gui): **the Settings view has a filter.** Fourteen sections in four
+  groups beat one flat column, but "where is that setting?" still meant opening
+  every group. A field above the groups now matches section titles in both UI
+  languages: groups with a hit open and the matching section gets an accent
+  frame, groups without a hit are hidden, and a query that only names a group
+  ("advanced", "erweitert") keeps that whole group reachable. The filter is
+  transient (never persisted), the clear button resets it, and both the empty
+  result and the match count are localized.
+
+- feat(gui): **the Settings view is split into four collapsible groups.** The
+  fourteen sections used to be one flat column; they now sit under Recording
+  (NDI output, hotkeys), Streaming (obs-websocket, remote companion), Signals
+  (alerts, webhook receiver, EventSub) and Advanced (plugins, MIDI, updates,
+  theme/motion, Discord presence, telemetry, crash reports), in that order.
+  Each group is a `CollapsingHeader` whose open state is stored in the app
+  state (`settings_groups`), so a folded group stays folded across view
+  switches and restarts; Advanced starts folded, the other three start open.
+  Update handling and the plugin permission dialog were hoisted out of the
+  sections, so a folded group can neither stall an update nor hide the dialog.
+  The four headers are translated in EN+DE (`settings_group_recording`,
+  `settings_group_streaming`, `settings_group_signals`,
+  `settings_group_advanced`).
+
 - feat(gui): **the sidebar views have `Ctrl/Cmd+1..8` shortcuts.** The eight
   `AppView`s in `AppView::all()` order (Live, Record, Mixer, Scenes, Stream,
   Assistant, Settings, Help) switch on the platform command modifier plus their

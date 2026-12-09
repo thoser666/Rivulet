@@ -111,7 +111,7 @@ re-export that disappeared.
 | `replay` | Replay buffer / instant replay support. | 4 | yes |
 | `scene` | Scenes, scene collections, and the folder hierarchy between them. | 5 | yes |
 | `scene_dock` | Dock-level presentation state for the scene tree (issue #350). | 14 | yes |
-| `scene_snapshot` | (no module documentation) | 5 | yes |
+| `scene_snapshot` | (no module documentation) | 10 | yes |
 | `sdp` | Deterministic Session Description Protocol (SDP) helpers for WHIP/WebRTC. | 1 | yes |
 | `source` | Sources, scene bindings, and the scene-item clipboard (copy/paste/duplicate). | 9 | yes |
 | `srt` | Configuration and validation contracts for SRT/RIST contribution outputs. | 2 | yes |
@@ -193,7 +193,7 @@ its own path.
 | `region` | `CaptureRegion` |
 | `scene` | `Scene`, `SceneHierarchyError`, `SceneKind`, `SceneManager`, `next_change_seq` |
 | `scene_dock` | `SceneColorLabel`, `SceneDock`, `SceneDockRow`, `SceneFilterState`, `SceneSearchMode`, `SceneSelection`, `apply_drop`, `apply_drop_selection`, `can_drop`, `can_drop_selection`, `dock_rows`, `dock_rows_filtered`, `drop_error_key`, `first_match` |
-| `scene_snapshot` | `SceneSnapshot`, `SnapshotFrame`, `SnapshotLayer` |
+| `scene_snapshot` | `CropRegion`, `LayerBounds`, `SceneSnapshot`, `SnapshotFrame`, `SnapshotLayer`, `crop_region`, `layer_bounds`, `layer_tile_color` |
 | `live_compositor` | `ComposedFrame`, `LIVE_CANVAS_HEIGHT`, `LIVE_CANVAS_WIDTH`, `compose_scene` |
 | `render` | `CanvasConfig`, `RenderConfigError`, `RenderError`, `RenderLayerConfig`, `RenderVideoReport`, `RenderVideoTarget`, `SceneRenderConfig`, `render_video` |
 | `transition` | `SceneTransition`, `TransitionDefault`, `TransitionKind` |

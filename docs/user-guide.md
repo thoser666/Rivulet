@@ -346,7 +346,23 @@ Unter **Settings** kannst du zwischen **System**, **Dark** und **Light** wählen
 
 Direkt darunter stellst du unter **Animationen** das Bewegungsverhalten ein (WCAG 2.3.3): **System** folgt der Betriebssystem-Einstellung für reduzierte Bewegung (Windows: "Animationseffekte", macOS: "Bewegung reduzieren", GNOME: "Animationen reduzieren"), **Voll** animiert immer und **Reduziert** deaktiviert nicht notwendige Animationen unabhängig vom Betriebssystem — Vorschaubilder blenden dann sofort ein, und Szenen-Übergänge mit Fade werden zu harten Schnitten. Die Einstellung wird wie das Farbschema gespeichert.
 
-Dort findest du außerdem Sprache, Codec, Aufnahme-Preset, Ausgabeordner, Hotkeys, Replay Buffer und Update-Prüfung.
+Die Einstellungen sind in vier aufklappbare Gruppen geteilt:
+
+- **Aufnahme** – NDI-Ausgang und Hotkeys
+- **Streaming** – OBS-WebSocket-Fernsteuerung und Remote-Begleiter
+- **Signale** – Alert-Erfassung, Webhook-Empfänger und Twitch-EventSub
+- **Erweitert** – Plugins, MIDI, Updates, Farbschema, Discord, Telemetrie und Crash-Berichte
+
+Auf- und Zuklappen wird gespeichert und beim nächsten Start wiederhergestellt; **Erweitert** startet
+zugeklappt, die übrigen Gruppen offen. Sprache wechselst du über das Sprachmenü oben; Codec,
+Aufnahme-Preset, Ausgabeordner und Replay Buffer liegen in der Aufnahme-Ansicht.
+
+Über den Gruppen filtert ein Suchfeld nach Abschnittstiteln. Gruppen mit Treffern klappen auf
+und der passende Abschnitt ist farblich hervorgehoben; Gruppen ohne Treffer werden ausgeblendet.
+Gesucht wird in Deutsch und Englisch — „hotkeys“ findet also auch **Tastenkürzel**, und
+„Farbschema“ den Abschnitt **Theme**. Benennt der Begriff nur eine Gruppe (etwa „erweitert“),
+bleibt die ganze Gruppe sichtbar, ohne dass ein Abschnitt hervorgehoben wird. **Filter leeren**
+setzt die Suche zurück; der Filter wird nicht gespeichert.
 
 ### Sprache
 
