@@ -97,7 +97,7 @@ re-export that disappeared.
 | `metrics` | Recording performance metrics. | 2 | yes |
 | `midi` | MIDI controller mapping (Korg NanoKontrol & friends). | 8 | yes |
 | `ndi` | Configuration contract for an NDI (Network Device Interface) output. | 1 | yes |
-| `obs_import` | Import an OBS Studio scene collection into Rivulet's scene model | 7 | yes |
+| `obs_import` | Import an OBS Studio scene collection into Rivulet's scene model | 11 | yes |
 | `opengl_hook` | G4 – OpenGL wglSwapBuffers hook (host side). | 5 | no |
 | `output` | (no module documentation) | 3 | yes |
 | `pipewire_capture` | PipeWire portal screen capture for Linux (Wayland + X11) — G6, backing | 4 | no |
@@ -204,7 +204,7 @@ its own path.
 | `transition` | `SceneTransition`, `TransitionDefault`, `TransitionKind` |
 | `studio` | `StudioMode` |
 | `source` | `ChromaKey`, `Crop`, `SceneItemClipboard`, `SceneSource`, `Source`, `SourceKind`, `SourceManager`, `Transform` |
-| `obs_import` | `ObsImport`, `ObsImportError`, `ObsImportNote`, `ObsImportReport`, `import_collection`, `import_file`, `source_kind` |
+| `obs_import` | `ObsImport`, `ObsImportError`, `ObsImportNote`, `ObsImportReport`, `ObsMergePreview`, `default_collection_roots`, `find_collections`, `find_default_collections`, `import_collection`, `import_file`, `source_kind` |
 | `image_source` | `ImageSource`, `is_image_file`, `supported_image_extensions` |
 | `text_source` | `FontWeight`, `Rgba`, `ScrollDirection`, `TextAlign`, `TextSource` |
 | `webcam_source` | `PixelFormat`, `Resolution`, `WebcamSource` |
