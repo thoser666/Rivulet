@@ -38,19 +38,18 @@ xcap = "=0.9.8"
 sha2 = "0.10"
 hmac = "0.12"
 base64 = "0.22"
-# wasmtime's DEFAULT feature set turns on its on-disk compilation cache, which
-# pulls `wasmtime-internal-cache` -> `zstd 0.13.x` into the dependency tree.
-# Every zstd release that requirement accepts is affected by the RustSec
-# advisories RUSTSEC-2026-0391 (zstd), -0398/-0403 (zstd-safe) and -0410
-# (zstd-sys), which need zstd >= 0.14.3 / zstd-safe >= 8.2.0 / zstd-sys >=
-# 2.1.2. There is no upgrade path: wasmtime-internal-cache pins
-# `zstd = "^0.13.0"` in every published release (49.0.0 through 50.0.0), so
-# cargo cannot select a fixed zstd. The plugin sandbox never uses the module
-# cache API, so the feature is dropped instead of silencing the advisory with
-# an ignore entry (see docs/security.md). The list below is wasmtime 49's
+# wasmtime's DEFAULT feature set turns on its on-disk compilation cache. The
+# plugin sandbox never uses the module cache API, so the feature stays off: an
+# unused on-disk cache is surface the plugin path does not need, and leaving it
+# out keeps the vendored Flatpak build smaller. Until wasmtime 51 that was also
+# a security decision, because the cache crate pinned `zstd = "^0.13.0"`, and
+# every zstd release that requirement accepts is affected by RUSTSEC-2026-0391
+# (zstd), -0398/-0403 (zstd-safe) and -0410 (zstd-sys). wasmtime 51.0.1 moved
+# the cache crate to `zstd = "^0.14.0"`, so the advisory would be fixed; the
+# feature still stays off for the reason above. The list below is wasmtime 51's
 # default feature set WITHOUT `cache` - every other default stays enabled, so
 # plugin runtime behaviour is unchanged.
-wasmtime = { version = "49.0.7", default-features = false, features = [
+wasmtime = { version = "51.0.1", default-features = false, features = [
     "anyhow",
     "async",
     "backtrace",
@@ -77,7 +76,7 @@ wasmtime = { version = "49.0.7", default-features = false, features = [
     "compile-time-builtins",
     "wit-parser",
 ] }
-wasmtime-wasi = "49.0.7"
+wasmtime-wasi = "51.0.1"
 
 [profile.release]
 # Release build settings. Debug info is deliberately PRESERVED (no `strip`, no

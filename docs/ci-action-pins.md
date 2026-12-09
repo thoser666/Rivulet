@@ -37,7 +37,7 @@ below is generated from the workflows by `scripts/generate-action-pins.py`
 | `github/codeql-action/upload-sarif` | `v4.39.5` | `915412ff23e8b7659517e607487dbeae018f2934` | scorecard.yml |
 | `ossf/scorecard-action` | `v2.6.0` | `23f22cd43608bae7a1f1fa2603d7314dee9538a5` | scorecard.yml |
 | `signpath/github-action-submit-signing-request` | `v3.2` | `a2c5b60d9c75f073142b653c354b632eedce097b` | build-package.yml |
-| `softprops/action-gh-release` | `v3.0.4` | `8a0cd651e5b2365bd640854a3fa5dfc70e4875f3` | ci.yml, release.yml |
+| `softprops/action-gh-release` | `v3.0.5` | `88b783939ccdbabad21b9a37510aed7fad5f2e60` | ci.yml, release.yml |
 <!-- action-pins-table:end -->
 
 > `dtolnay/rust-toolchain` is pinned to the `stable` **branch** (not a release
