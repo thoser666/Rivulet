@@ -144,6 +144,28 @@ pub enum ObsImportNote {
 }
 
 impl ObsImportNote {
+    /// i18n key of the action that fixes this note, for the GUI checklist.
+    ///
+    /// The key names the fix, not the problem: [`Self::describe`] already says
+    /// what was skipped or approximated, and the checklist tells the user what
+    /// to do about it. Several variants share one action, so the checklist
+    /// stays short and readable.
+    pub fn checklist_hint(&self) -> &'static str {
+        match self {
+            Self::UnsupportedSource { .. } | Self::DanglingItem { .. } => {
+                "obs_check_hint_add_source"
+            }
+            Self::PayloadNotCarried { .. } => "obs_check_hint_recreate_effect",
+            Self::CanvasRescaled { .. } | Self::ScaleNotConverted { .. } => {
+                "obs_check_hint_check_layout"
+            }
+            Self::SceneOrderDerived => "obs_check_hint_check_order",
+            Self::ActiveSceneUnknown { .. } => "obs_check_hint_pick_scene",
+            Self::DanglingGroup { .. } | Self::GroupCycle { .. } => "obs_check_hint_check_groups",
+            Self::TransitionNotCarried { .. } => "obs_check_hint_set_transition",
+        }
+    }
+
     /// One human-readable line for the CLI report and the GUI list.
     pub fn describe(&self) -> String {
         match self {
@@ -218,6 +240,15 @@ impl ObsImportReport {
     /// Whether the import lost or approximated anything.
     pub fn has_notes(&self) -> bool {
         !self.notes.is_empty()
+    }
+
+    /// The differences as checklist rows: the fix hint plus the detail line,
+    /// in report order. Empty when the import mapped everything.
+    pub fn checklist(&self) -> Vec<(&'static str, String)> {
+        self.notes
+            .iter()
+            .map(|note| (note.checklist_hint(), note.describe()))
+            .collect()
     }
 
     /// The human-readable report the CLI prints and the GUI shows before
@@ -1069,5 +1100,95 @@ mod welcome_tests {
         // The same collection again adds nothing, and the binding count says so.
         assert_eq!(manager.merge_collection(vec![source], vec![binding]), 0);
         assert_eq!(manager.scene_sources(scene).len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod obs_checklist_tests {
+    use super::*;
+
+    fn every_note() -> Vec<ObsImportNote> {
+        vec![
+            ObsImportNote::UnsupportedSource {
+                name: "Denoise".to_string(),
+                obs_id: "obs_nvidia_denoiser".to_string(),
+            },
+            ObsImportNote::PayloadNotCarried {
+                source: "Overlay".to_string(),
+                field: "url".to_string(),
+            },
+            ObsImportNote::CanvasRescaled {
+                from_width: 2560,
+                from_height: 1440,
+            },
+            ObsImportNote::ScaleNotConverted {
+                scene: "Game".to_string(),
+                source: "Facecam".to_string(),
+            },
+            ObsImportNote::SceneOrderDerived,
+            ObsImportNote::ActiveSceneUnknown {
+                name: "Intro".to_string(),
+            },
+            ObsImportNote::DanglingItem {
+                scene: "Game".to_string(),
+                source: "Gone".to_string(),
+            },
+            ObsImportNote::DanglingGroup {
+                name: "Overlays".to_string(),
+            },
+            ObsImportNote::GroupCycle {
+                name: "Nested".to_string(),
+            },
+            ObsImportNote::TransitionNotCarried {
+                name: "Stinger".to_string(),
+                duration_ms: Some(500),
+            },
+        ]
+    }
+
+    #[test]
+    fn every_note_names_a_fix_that_exists_in_both_languages() {
+        for note in every_note() {
+            let key = note.checklist_hint();
+            assert!(key.starts_with("obs_check_hint_"), "{key}");
+            let english = crate::Locale::En.tr(key);
+            let german = crate::Locale::De.tr(key);
+            assert_ne!(english, key, "{key} needs an English hint");
+            assert_ne!(german, key, "{key} needs a German hint");
+            assert_ne!(english, german, "{key} must be translated, not copied");
+        }
+    }
+
+    #[test]
+    fn the_checklist_keeps_report_order_and_pairs_each_note_with_its_hint() {
+        let report = ObsImportReport {
+            collection: "Legacy".to_string(),
+            scenes: 1,
+            folders: 0,
+            sources: 1,
+            bindings: 1,
+            skipped: 1,
+            notes: every_note(),
+        };
+        let rows = report.checklist();
+        assert_eq!(rows.len(), report.notes.len());
+        for (index, note) in report.notes.iter().enumerate() {
+            assert_eq!(rows[index].0, note.checklist_hint());
+            assert_eq!(rows[index].1, note.describe());
+        }
+    }
+
+    #[test]
+    fn a_clean_import_has_an_empty_checklist() {
+        let report = ObsImportReport {
+            collection: "Legacy".to_string(),
+            scenes: 1,
+            folders: 0,
+            sources: 1,
+            bindings: 1,
+            skipped: 0,
+            notes: Vec::new(),
+        };
+        assert!(report.checklist().is_empty());
     }
 }

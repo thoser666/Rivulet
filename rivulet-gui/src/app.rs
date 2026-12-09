@@ -2269,6 +2269,26 @@ pub struct RivuletApp {
     /// undoable via the SourceManager paste stack.
     #[serde(skip)]
     scene_item_clipboard: Option<rivulet_core::SceneItemClipboard>,
+    /// The statistics window is open. Persisted: an operator who wants the
+    /// numbers keeps them after a restart.
+    #[serde(default)]
+    stats_open: bool,
+    /// Directory for the autosave snapshot and session marker. A field, not
+    /// a constant, so tests can point it at a scratch directory.
+    #[serde(skip)]
+    autosave_dir: std::path::PathBuf,
+    /// Snapshot from the previous run, offered after a crash.
+    #[serde(skip)]
+    autosave_snapshot: Option<crate::autosave::Autosave>,
+    /// The restore question is open.
+    #[serde(skip)]
+    autosave_prompt: bool,
+    /// The start check ran once per run.
+    #[serde(skip)]
+    autosave_started: bool,
+    /// Last write, for the once-a-minute rate limit.
+    #[serde(skip)]
+    autosave_last: Option<std::time::Instant>,
     /// Body i18n key of the close confirmation while the window must not
     /// close yet (`None` = no confirmation open). It stores the key, not a
     /// flag, so the text cannot change under the user when an output stops
@@ -2291,9 +2311,10 @@ pub struct RivuletApp {
     /// Index into `obs_welcome_collections`.
     #[serde(skip)]
     obs_welcome_selected: usize,
-    /// Localized summary and the core's detail lines after an import.
+    /// Localized summary and one (fix hint, detail) row per difference after
+    /// an import.
     #[serde(skip)]
-    obs_welcome_result: Option<(String, Vec<String>)>,
+    obs_welcome_result: Option<(String, Vec<(String, String)>)>,
     /// Localized failure text of the last import attempt.
     #[serde(skip)]
     obs_welcome_error: Option<String>,
@@ -2539,6 +2560,59 @@ struct ObsWsPublicState {
     muted: bool,
     replay_buffer_active: bool,
     studio_mode: bool,
+}
+
+/// A byte count as a short, readable size for the statistics window.
+fn format_file_size(bytes: u64) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
+    if bytes as f64 >= 1024.0 * MIB {
+        format!("{:.2} GiB", bytes as f64 / (1024.0 * MIB))
+    } else if bytes as f64 >= MIB {
+        format!("{:.1} MiB", bytes as f64 / MIB)
+    } else {
+        format!("{:.0} KiB", bytes as f64 / 1024.0)
+    }
+}
+
+/// Seconds as `HH:MM:SS`, so a long session stays readable.
+fn format_uptime(secs: u64) -> String {
+    format!(
+        "{:02}:{:02}:{:02}",
+        secs / 3600,
+        (secs % 3600) / 60,
+        secs % 60
+    )
+}
+
+/// The rows of the statistics window, straight from what the engine measures.
+///
+/// Recording and streaming numbers come from different monitors, so the rows
+/// are built in one place and formatted the same way every frame; the idle
+/// case is decided by the caller from the same snapshot.
+fn stats_rows(
+    recording: &rivulet_core::RecordingMetrics,
+    stream: &rivulet_core::StreamStats,
+) -> Vec<(&'static str, String)> {
+    let queue = match stream.queue_fill_ratio {
+        Some(fill) => format!("{:.0} %", (fill * 100.0).clamp(0.0, 100.0)),
+        None => "—".to_string(),
+    };
+    vec![
+        ("stats_row_fps", format!("{:.1}", recording.fps)),
+        (
+            "stats_row_encode_load",
+            format!("{:.0} %", recording.encode_load_percent),
+        ),
+        ("stats_row_frames", recording.frames_captured.to_string()),
+        (
+            "stats_row_size",
+            format_file_size(recording.file_size_bytes),
+        ),
+        ("stats_row_uptime", format_uptime(recording.uptime_secs)),
+        ("stats_row_bitrate", format!("{:.0} kbit/s", stream.kbps)),
+        ("stats_row_dropped", stream.frames_dropped.to_string()),
+        ("stats_row_queue", queue),
+    ]
 }
 
 /// Body key of the close confirmation for the outputs that run right now.
@@ -2879,6 +2953,12 @@ impl Default for RivuletApp {
             composition_drag: None,
             composition_drop_hover: None,
             composition_filters_for: None,
+            stats_open: false,
+            autosave_dir: crate::autosave::default_dir(),
+            autosave_snapshot: None,
+            autosave_prompt: false,
+            autosave_started: false,
+            autosave_last: None,
             close_confirmation: None,
             close_confirmed: false,
             obs_welcome_seen: false,
@@ -6463,8 +6543,12 @@ impl RivuletApp {
                     ui.label(egui::RichText::new(summary.clone()).strong());
                     if notes.is_empty() {
                         ui.label(self.tr("obs_welcome_no_differences"));
+                    } else {
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new(self.tr("obs_check_title")).strong());
                     }
-                    for note in notes {
+                    for (hint, note) in notes {
+                        ui.label(format!("• {hint}"));
                         ui.small(note);
                     }
                 }
@@ -6531,9 +6615,9 @@ impl RivuletApp {
                 );
                 let notes = imported
                     .report
-                    .notes
-                    .iter()
-                    .map(|note| note.describe())
+                    .checklist()
+                    .into_iter()
+                    .map(|(hint, detail)| (self.tr(hint).to_owned(), detail))
                     .collect();
                 self.obs_welcome_result = Some((summary, notes));
                 self.obs_welcome_error = None;
@@ -6590,6 +6674,8 @@ impl RivuletApp {
         let multi_view_label = self.tr("multi_view_enabled").to_owned();
         let projector_open_label = self.tr("projector_open").to_owned();
         ui.checkbox(&mut self.multi_view_enabled, multi_view_label);
+        let stats_label = self.tr("stats_toggle").to_owned();
+        ui.checkbox(&mut self.stats_open, stats_label);
         if theme::accent_button(ui, projector_open_label).clicked() {
             self.projector_open = true;
         }
@@ -9610,6 +9696,181 @@ impl RivuletApp {
         self.pending_confirmation = None;
     }
 
+    /// The statistics window: the numbers the engine already measures while a
+    /// stream or a recording runs, in one small dock.
+    fn draw_stats_window(&mut self, ctx: &egui::Context) {
+        if !self.stats_open {
+            return;
+        }
+        let recording = self.engine.recording_stats();
+        let stream = self.engine.stream_stats();
+        let active = self.is_recording_active()
+            || self.engine.is_streaming()
+            || recording.frames_captured > 0;
+        let title = self.tr("stats_title").to_owned();
+        let idle = self.tr("stats_idle").to_owned();
+        let close = self.tr("stats_close").to_owned();
+        let rows: Vec<(String, String)> = stats_rows(&recording, &stream)
+            .into_iter()
+            .map(|(key, value)| (self.tr(key).to_owned(), value))
+            .collect();
+        let mut open = true;
+        let mut close_clicked = false;
+        egui::Window::new(title)
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                if active {
+                    egui::Grid::new("rivulet_stats_rows")
+                        .num_columns(2)
+                        .show(ui, |ui| {
+                            for (label, value) in &rows {
+                                ui.label(label);
+                                ui.monospace(value);
+                                ui.end_row();
+                            }
+                        });
+                } else {
+                    ui.label(idle);
+                }
+                ui.add_space(8.0);
+                if ui.button(close).clicked() {
+                    close_clicked = true;
+                }
+            });
+        if close_clicked || !open {
+            self.stats_open = false;
+        }
+    }
+
+    /// Mark the session as open, write the first snapshot, then write one
+    /// every minute.
+    ///
+    /// A session marker found at start means the previous run did not shut
+    /// down. The snapshot is then offered for restore and nothing is written
+    /// until the user accepts or discards it, so the older scenes cannot be
+    /// overwritten by the empty fresh profile.
+    fn autosave_tick(&mut self) {
+        if !self.autosave_started {
+            self.autosave_started = true;
+            let unclean = crate::autosave::mark_session_start(&self.autosave_dir);
+            if unclean {
+                self.autosave_snapshot = crate::autosave::read_snapshot(&self.autosave_dir);
+                self.autosave_prompt = self.autosave_snapshot.is_some();
+            }
+            if self.autosave_prompt {
+                return;
+            }
+            self.autosave_now();
+            self.autosave_last = Some(std::time::Instant::now());
+            return;
+        }
+        if self.autosave_prompt || self.autosave_snapshot.is_some() {
+            return;
+        }
+        let due = self
+            .autosave_last
+            .map(|last| last.elapsed() >= std::time::Duration::from_secs(60))
+            .unwrap_or(true);
+        if !due {
+            return;
+        }
+        self.autosave_last = Some(std::time::Instant::now());
+        self.autosave_now();
+    }
+
+    /// Write the current scenes and sources as the autosave snapshot.
+    fn autosave_now(&self) {
+        let snapshot = crate::autosave::Autosave {
+            scenes: self.scenes.clone(),
+            sources: self.source_manager.clone(),
+            saved_at: crate::autosave::now_millis(),
+        };
+        if let Err(error) = crate::autosave::write_snapshot(&self.autosave_dir, &snapshot) {
+            tracing::warn!(%error, "Could not write the autosave snapshot");
+        }
+    }
+
+    /// Adopt the snapshot from the previous run as one undoable step.
+    fn apply_autosave(&mut self) {
+        let Some(snapshot) = self.autosave_snapshot.take() else {
+            return;
+        };
+        self.autosave_prompt = false;
+        self.compound_undo.push(CompoundStep {
+            seq: rivulet_core::next_change_seq(),
+            scenes: self.scenes.clone(),
+            sources: self.source_manager.clone(),
+        });
+        self.compound_redo.clear();
+        self.scenes = snapshot.scenes;
+        self.source_manager = snapshot.sources;
+        // Everything that names an old scene or source would dangle now.
+        self.scene_selection.clear();
+        self.scene_drag = None;
+        self.scene_item_clipboard = None;
+        self.selected_composition_source = None;
+        self.scene_status = Some(self.tr("autosave_restored").to_owned());
+        self.autosave_last = Some(std::time::Instant::now());
+    }
+
+    /// Throw the snapshot away and start from the current, empty collection.
+    fn discard_autosave(&mut self) {
+        self.autosave_prompt = false;
+        self.autosave_snapshot = None;
+        crate::autosave::remove_snapshot(&self.autosave_dir);
+        self.autosave_last = Some(std::time::Instant::now());
+    }
+
+    /// The restore question after a crash: bring the scenes back, or start
+    /// fresh.
+    fn draw_autosave_prompt(&mut self, ctx: &egui::Context) {
+        if !self.autosave_prompt {
+            return;
+        }
+        let Some(snapshot) = self.autosave_snapshot.as_ref() else {
+            self.autosave_prompt = false;
+            return;
+        };
+        let title = self.tr("autosave_title").to_owned();
+        let message = self.tr_fmt(
+            "autosave_body",
+            &[
+                snapshot.scenes.scenes().len().to_string(),
+                snapshot.sources.current_collection().0.len().to_string(),
+            ],
+        );
+        let restore_label = self.tr("autosave_restore").to_owned();
+        let discard_label = self.tr("autosave_discard").to_owned();
+        let mut choice = ConfirmationChoice::Pending;
+        let response = egui::Modal::new(egui::Id::new("rivulet_autosave")).show(ctx, |ui| {
+            ui.set_min_width(380.0);
+            ui.set_max_width(460.0);
+            ui.heading(title);
+            ui.add_space(6.0);
+            ui.label(message);
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                if ui.button(discard_label).clicked() {
+                    choice = ConfirmationChoice::Cancel;
+                }
+                if theme::accent_button(ui, restore_label).clicked() {
+                    choice = ConfirmationChoice::Confirm;
+                }
+            });
+        });
+        match choice {
+            ConfirmationChoice::Confirm => self.apply_autosave(),
+            ConfirmationChoice::Cancel => self.discard_autosave(),
+            ConfirmationChoice::Pending => {
+                // Leave the question open on Escape or a backdrop click: the
+                // decision is about the user's work, not a cancelable action.
+                let _ = &response;
+            }
+        }
+    }
+
     /// The body key for the outputs that run right now, if any.
     fn close_guard_body_key(&self) -> Option<&'static str> {
         close_guard_body(
@@ -9749,6 +10010,16 @@ impl RivuletApp {
         let report = pending.import.report.describe();
         let apply_label = self.tr("obs_import_apply").to_owned();
         let cancel_label = self.tr("confirm_dialog_cancel").to_owned();
+        // The report says what happened; the checklist says what to do about
+        // it, one row per difference, so a gap cannot hide in a text block.
+        let check_title = self.tr("obs_check_title").to_owned();
+        let checklist: Vec<(String, String)> = pending
+            .import
+            .report
+            .checklist()
+            .into_iter()
+            .map(|(hint, detail)| (self.tr(hint).to_owned(), detail))
+            .collect();
 
         let mut choice = ConfirmationChoice::Pending;
         let response = egui::Modal::new(egui::Id::new("rivulet_obs_import")).show(ctx, |ui| {
@@ -9765,6 +10036,14 @@ impl RivuletApp {
                 .show(ui, |ui| {
                     ui.label(report);
                 });
+            if !checklist.is_empty() {
+                ui.add_space(10.0);
+                ui.label(egui::RichText::new(check_title).strong());
+                for (hint, detail) in &checklist {
+                    ui.label(format!("• {hint}"));
+                    ui.small(detail);
+                }
+            }
             ui.add_space(14.0);
             ui.horizontal(|ui| {
                 if ui.button(cancel_label).clicked() {
@@ -10406,6 +10685,15 @@ impl eframe::App for RivuletApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         tracing::info!(theme = ?self.theme, "Persisting theme preference on application exit");
+        // A clean shutdown writes one last snapshot and removes the session
+        // marker, so the next start does not offer a restore. An offered
+        // snapshot from a crashed run is left alone: the user has not decided
+        // yet, so the marker stays too and the next start asks again.
+        if self.autosave_prompt || self.autosave_snapshot.is_some() {
+            return;
+        }
+        self.autosave_now();
+        crate::autosave::mark_session_end(&self.autosave_dir);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -10418,6 +10706,9 @@ impl eframe::App for RivuletApp {
         // Closing while an output runs asks first; the request is cancelled
         // here and the question is drawn with the other modals below.
         self.handle_close_request(ctx);
+        // Autosave: mark the session and write a snapshot on the first frame,
+        // then once a minute. A crashed session is offered for restore.
+        self.autosave_tick();
         self.handle_update_actions(ctx.clone());
         // First start: offer the OBS collection before anything else asks for
         // attention, so the user lands in their own scenes.
@@ -10968,6 +11259,9 @@ impl eframe::App for RivuletApp {
         // so it appears on top of the main UI).
         self.draw_region_editor(ui.ctx());
 
+        // Statistics dock: small, floating, fed by the engine's own monitors.
+        self.draw_stats_window(ui.ctx());
+
         // Destructive confirmation modal: rendered last so it always sits on
         // top of every dock and drawer.
         self.draw_confirmation_modal(ui.ctx());
@@ -10979,6 +11273,9 @@ impl eframe::App for RivuletApp {
         // Close guard: drawn after every other modal so the question about a
         // running stream always sits on top.
         self.draw_close_confirmation(ui.ctx());
+
+        // Restore question after a crash: last, so it sits above the rest.
+        self.draw_autosave_prompt(ui.ctx());
     }
 }
 
@@ -21362,8 +21659,12 @@ mod obs_welcome_tests {
         assert!(
             notes
                 .iter()
-                .any(|note| note.contains("obs_nvidia_denoiser")),
+                .any(|(_, note)| note.contains("obs_nvidia_denoiser")),
             "the skipped source type must be named: {notes:?}"
+        );
+        assert!(
+            notes.iter().all(|(hint, _)| !hint.is_empty()),
+            "every checklist row needs a fix hint: {notes:?}"
         );
         assert!(
             !app.obs_welcome_seen,
@@ -21598,5 +21899,253 @@ mod close_guard_tests {
         harness.run();
         assert!(harness.state().close_confirmed);
         assert_eq!(harness.state().close_confirmation, None);
+    }
+}
+
+#[cfg(test)]
+mod autosave_tests {
+    use super::*;
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rivulet-gui-autosave-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch directory");
+        dir
+    }
+
+    fn crashed_snapshot() -> crate::autosave::Autosave {
+        let mut scenes = rivulet_core::SceneManager::new();
+        scenes.add(rivulet_core::Scene::new("Crashed".to_string()));
+        crate::autosave::Autosave {
+            scenes,
+            sources: rivulet_core::SourceManager::new(),
+            saved_at: 1_760_000_000_000,
+        }
+    }
+
+    #[test]
+    fn a_clean_start_writes_a_snapshot_and_asks_nothing() {
+        let dir = scratch("clean");
+        let mut app = RivuletApp {
+            autosave_dir: dir.clone(),
+            ..RivuletApp::default()
+        };
+        app.autosave_tick();
+        assert!(!app.autosave_prompt);
+        assert!(
+            crate::autosave::marker_path(&dir).exists(),
+            "a running session must leave the marker behind"
+        );
+        assert!(
+            crate::autosave::read_snapshot(&dir).is_some(),
+            "the first frame must write a snapshot"
+        );
+    }
+
+    #[test]
+    fn an_unclean_start_offers_the_snapshot_without_overwriting_it() {
+        let dir = scratch("unclean");
+        let crashed = crashed_snapshot();
+        crate::autosave::write_snapshot(&dir, &crashed).expect("write");
+        crate::autosave::mark_session_start(&dir);
+        let mut app = RivuletApp {
+            autosave_dir: dir.clone(),
+            ..RivuletApp::default()
+        };
+        app.autosave_tick();
+        assert!(
+            app.autosave_prompt,
+            "a crash must ask before anything is lost"
+        );
+        assert!(app.autosave_snapshot.is_some());
+        let on_disk = crate::autosave::read_snapshot(&dir).expect("snapshot");
+        assert_eq!(
+            on_disk.scenes.scenes(),
+            crashed.scenes.scenes(),
+            "the crashed scenes must stay on disk until the user decides"
+        );
+    }
+
+    #[test]
+    fn restoring_brings_the_scenes_back_as_one_undo_step() {
+        let dir = scratch("restore");
+        crate::autosave::write_snapshot(&dir, &crashed_snapshot()).expect("write");
+        crate::autosave::mark_session_start(&dir);
+        let mut app = RivuletApp {
+            autosave_dir: dir.clone(),
+            ..RivuletApp::default()
+        };
+        app.autosave_tick();
+        app.apply_autosave();
+        assert!(!app.autosave_prompt);
+        assert_eq!(
+            app.scenes.scenes().len(),
+            1,
+            "the crashed scene must be back"
+        );
+        assert_eq!(app.scenes.scenes()[0].name, "Crashed");
+        assert!(
+            !app.compound_undo.is_empty(),
+            "a restore must be undoable as one step"
+        );
+    }
+
+    #[test]
+    fn discarding_deletes_the_snapshot() {
+        let dir = scratch("discard");
+        crate::autosave::write_snapshot(&dir, &crashed_snapshot()).expect("write");
+        crate::autosave::mark_session_start(&dir);
+        let mut app = RivuletApp {
+            autosave_dir: dir.clone(),
+            ..RivuletApp::default()
+        };
+        app.autosave_tick();
+        app.discard_autosave();
+        assert!(!app.autosave_prompt);
+        assert!(
+            crate::autosave::read_snapshot(&dir).is_none(),
+            "a discarded snapshot must not come back"
+        );
+    }
+
+    #[test]
+    fn the_prompt_restores_on_click() {
+        use egui_kittest::kittest::Queryable;
+
+        let mut app = RivuletApp {
+            autosave_prompt: true,
+            autosave_snapshot: Some(crashed_snapshot()),
+            ..RivuletApp::default()
+        };
+        app.autosave_started = true;
+        let mut harness = egui_kittest::Harness::new_ui_state(
+            |ui: &mut egui::Ui, app: &mut RivuletApp| {
+                let ctx = ui.ctx().clone();
+                app.draw_autosave_prompt(&ctx);
+            },
+            app,
+        );
+        harness.set_size(egui::vec2(800.0, 500.0));
+        harness.run();
+        assert!(
+            harness
+                .root()
+                .query_by_label("Restore your last session?")
+                .is_some(),
+            "the prompt must open after a crash"
+        );
+        assert!(
+            harness
+                .root()
+                .query_by_label_contains("1 scenes and 0 sources")
+                .is_some(),
+            "the prompt must name what can be restored"
+        );
+        harness.root().get_by_label("Restore").click();
+        harness.run();
+        assert!(!harness.state().autosave_prompt);
+        assert_eq!(harness.state().scenes.scenes()[0].name, "Crashed");
+    }
+}
+
+#[cfg(test)]
+mod stats_tests {
+    use super::*;
+    use rivulet_core::{RecordingMetrics, StreamStats};
+
+    fn metrics() -> RecordingMetrics {
+        RecordingMetrics {
+            fps: 59.94,
+            encode_load_percent: 42.4,
+            file_size_bytes: 2 * 1024 * 1024 * 1024,
+            frames_captured: 1234,
+            uptime_secs: 3661,
+        }
+    }
+
+    fn stream() -> StreamStats {
+        let mut stats = StreamStats::offline();
+        stats.kbps = 6100.4;
+        stats.frames_dropped = 7;
+        stats.queue_fill_ratio = Some(0.42);
+        stats
+    }
+
+    #[test]
+    fn the_rows_show_every_measured_number() {
+        let rows = stats_rows(&metrics(), &stream());
+        let value = |key: &str| {
+            rows.iter()
+                .find(|(label, _)| *label == key)
+                .map(|(_, value)| value.clone())
+                .unwrap_or_default()
+        };
+        assert_eq!(value("stats_row_fps"), "59.9");
+        assert_eq!(value("stats_row_encode_load"), "42 %");
+        assert_eq!(value("stats_row_frames"), "1234");
+        assert_eq!(value("stats_row_size"), "2.00 GiB");
+        assert_eq!(value("stats_row_uptime"), "01:01:01");
+        assert_eq!(value("stats_row_bitrate"), "6100 kbit/s");
+        assert_eq!(value("stats_row_dropped"), "7");
+        assert_eq!(value("stats_row_queue"), "42 %");
+        assert_eq!(rows.len(), 8);
+    }
+
+    #[test]
+    fn an_offline_stream_says_so_instead_of_showing_a_zero_queue() {
+        let rows = stats_rows(&RecordingMetrics::default(), &StreamStats::offline());
+        let queue = rows
+            .iter()
+            .find(|(label, _)| *label == "stats_row_queue")
+            .map(|(_, value)| value.clone())
+            .expect("queue row");
+        assert_eq!(queue, "—");
+    }
+
+    #[test]
+    fn sizes_and_uptime_stay_readable() {
+        assert_eq!(format_file_size(0), "0 KiB");
+        assert_eq!(format_file_size(1536), "2 KiB");
+        assert_eq!(format_file_size(5 * 1024 * 1024), "5.0 MiB");
+        assert_eq!(format_file_size(3 * 1024 * 1024 * 1024), "3.00 GiB");
+        assert_eq!(format_uptime(0), "00:00:00");
+        assert_eq!(format_uptime(59), "00:00:59");
+        assert_eq!(format_uptime(86399), "23:59:59");
+    }
+
+    #[test]
+    fn the_dock_shows_the_idle_line_and_can_be_hidden() {
+        use egui_kittest::kittest::Queryable;
+
+        let app = RivuletApp {
+            stats_open: true,
+            ..RivuletApp::default()
+        };
+        let mut harness = egui_kittest::Harness::new_ui_state(
+            |ui: &mut egui::Ui, app: &mut RivuletApp| {
+                let ctx = ui.ctx().clone();
+                app.draw_stats_window(&ctx);
+            },
+            app,
+        );
+        harness.set_size(egui::vec2(900.0, 600.0));
+        harness.run();
+        assert!(
+            harness.root().query_by_label("Statistics").is_some(),
+            "the dock must open when it is switched on"
+        );
+        assert!(
+            harness
+                .root()
+                .query_by_label("Nothing is recording or streaming.")
+                .is_some(),
+            "an idle engine must say so instead of showing zeros"
+        );
+        harness.root().get_by_label("Hide").click();
+        harness.run();
+        assert!(!harness.state().stats_open);
     }
 }

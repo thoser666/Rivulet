@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod autosave;
 mod launcher_icons;
 mod logging;
 mod midi_io;

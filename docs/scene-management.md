@@ -329,7 +329,11 @@ capture hardware.
 In the GUI, **Scenes -> Import OBS collection...** applies the mapping to the
 running collection: the scene tree, group folders, every source and every scene
 binding. Nothing changes before the report modal is confirmed, so the user
-reads what was mapped, skipped and approximated first. Apply replaces the live
+reads what was mapped, skipped and approximated first. Below the report, the
+same dialog lists the differences as a checklist: each row names the fix for one
+note (add a missing source, check the layout, set the transition, and so on), so
+a skipped source type cannot hide in a paragraph. The first-start welcome step
+shows the same rows after its import. Apply replaces the live
 collection and its sources together - the same state the next restart restores
 - and drops state that names the replaced collection: scene selection, fold
 state, the drag target, the copied scene item, the composition selection and

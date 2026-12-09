@@ -1,5 +1,20 @@
 ## [Unreleased]
 
+- feat(gui): **the OBS import shows a checklist of what to fix.** The report
+  modal and the first-start welcome step now list every difference with the fix
+  next to it (add a missing source, check the layout, set the transition, and so
+  on), so a skipped source type cannot hide in a paragraph. New
+  `ObsImportNote::checklist_hint` and `ObsImportReport::checklist`, EN/DE hints.
+- feat(gui): **autosave with restore after a crash.** A snapshot of the scenes
+  and sources is written on the first frame, once a minute and on exit, next to
+  a session marker; a marker left behind means the previous run crashed, and the
+  snapshot is offered for restore instead of being overwritten. Restore is one
+  undo step, Discard deletes the snapshot, and the write is atomic. New
+  `rivulet-gui/src/autosave.rs` (see `docs/session-safety.md`).
+- feat(gui): **statistics dock.** A floating window shows the engine's
+  recording and stream numbers — frame rate, encoder load, frames, file size,
+  uptime, bitrate, dropped frames and queue fill — or an honest idle line when
+  nothing runs (`docs/statistics.md`).
 - feat(gui): **closing while streaming or recording asks first.** A close
   request from the window button or the window manager is cancelled while an
   output runs, and a short question names what runs: a stream, a recording, or

@@ -39,11 +39,16 @@ has a named milestone, a testable definition of done, and an issue.
 | Dockable and floating panels, custom browser docks | drags a dock to any side or out as a window, saves layouts, adds browser docks | fixed workspaces; only the scene dock collapses; a web page must be a scene source | [#484](https://github.com/thoser666/Rivulet/issues/484) |
 | Transitions beyond Cut and Fade | stingers, luma wipes, slides, a transition per scene, per-source show/hide transitions | `TransitionKind` has `Cut` and `Fade`; folders can override; import reports the collection transition as not carried | [#485](https://github.com/thoser666/Rivulet/issues/485) |
 | Advanced Audio Properties | sync offset, monitoring, pan, and an ordered per-source filter chain | volume, mute, meters and track assignment; no offset, monitoring or pan, and no filter list in the mixer | [#486](https://github.com/thoser666/Rivulet/issues/486) |
-| Statistics dock | dropped frames, render and encode time, bandwidth | core metrics exist, but no dock shows them live | none yet |
+| Statistics dock | dropped frames, render and encode time, bandwidth | **delivered** — a floating dock formats the engine's recording and stream metrics (`docs/statistics.md`) | done |
 | Video filter chain on sources | colour correction, crop/pad, sharpen, LUT, chained and reorderable | chroma key only, configured in the composition panel | engine [#361](https://github.com/thoser666/Rivulet/issues/361), import [#462](https://github.com/thoser666/Rivulet/issues/462) |
 | Source groups in the sources list | groups sources in place and collapses them | OBS groups become folders that hold scenes; the sources list has no nesting | none yet |
 | Scene collection and profile manager | creates, switches, duplicates and deletes collections and profiles | name fields exist; no create/switch/duplicate/delete UI | none yet |
 | OBS-style menu bar | File, Edit, Docks, Profile, Scene Collection, Tools and Help with hotkey hints | a top bar of workspaces plus a Settings view | none yet |
+
+Delivered in the OBS switcher batch: the first-start welcome step, the import
+checklist (the differences as fix hints), the close guard while an output runs
+(`docs/session-safety.md`), autosave with restore after a crash, and the
+statistics dock.
 
 Already covered and deliberately not listed as gaps: multiview and projector
 windows (view toggles), studio mode, undo/redo, global hotkeys, the
