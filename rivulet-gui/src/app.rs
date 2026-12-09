@@ -2269,6 +2269,15 @@ pub struct RivuletApp {
     /// undoable via the SourceManager paste stack.
     #[serde(skip)]
     scene_item_clipboard: Option<rivulet_core::SceneItemClipboard>,
+    /// Body i18n key of the close confirmation while the window must not
+    /// close yet (`None` = no confirmation open). It stores the key, not a
+    /// flag, so the text cannot change under the user when an output stops
+    /// while the question is open.
+    #[serde(skip)]
+    close_confirmation: Option<&'static str>,
+    /// The user chose "Close anyway": the next close passes without asking.
+    #[serde(skip)]
+    close_confirmed: bool,
     /// The OBS welcome step is finished (imported or skipped). Persisted, so
     /// the step shows once; an older saved blob without the key gets `false`
     /// and shows the step on the next start.
@@ -2530,6 +2539,19 @@ struct ObsWsPublicState {
     muted: bool,
     replay_buffer_active: bool,
     studio_mode: bool,
+}
+
+/// Body key of the close confirmation for the outputs that run right now.
+///
+/// A running stream is the case that costs a live audience, so it gets its own
+/// text; a stream and a recording together say so instead of picking one.
+fn close_guard_body(streaming: bool, recording: bool) -> Option<&'static str> {
+    match (streaming, recording) {
+        (true, true) => Some("close_guard_body_both"),
+        (true, false) => Some("close_guard_body_streaming"),
+        (false, true) => Some("close_guard_body_recording"),
+        (false, false) => None,
+    }
 }
 
 impl Default for RivuletApp {
@@ -2857,6 +2879,8 @@ impl Default for RivuletApp {
             composition_drag: None,
             composition_drop_hover: None,
             composition_filters_for: None,
+            close_confirmation: None,
+            close_confirmed: false,
             obs_welcome_seen: false,
             obs_welcome_collections: None,
             obs_welcome_selected: 0,
@@ -9586,6 +9610,86 @@ impl RivuletApp {
         self.pending_confirmation = None;
     }
 
+    /// The body key for the outputs that run right now, if any.
+    fn close_guard_body_key(&self) -> Option<&'static str> {
+        close_guard_body(
+            self.engine.is_streaming(),
+            self.engine.is_recording() || self.is_recording_active(),
+        )
+    }
+
+    /// Stop a close request while an output runs, and open the question.
+    ///
+    /// Without this the window would be gone before the user notices, and the
+    /// stream or the take would end without a word. `CancelClose` keeps the
+    /// frame loop alive on every request; the confirmation sends `Close`
+    /// itself when the user agrees, so `close_confirmed` only remembers the
+    /// decision.
+    fn handle_close_request(&mut self, ctx: &egui::Context) {
+        if !ctx.input(|input| input.viewport().close_requested()) {
+            return;
+        }
+        if self.close_confirmed {
+            return;
+        }
+        let Some(body) = self.close_guard_body_key() else {
+            // Nothing runs: a second click on the close button must work even
+            // while an old question is still on screen.
+            self.close_confirmation = None;
+            return;
+        };
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        if self.close_confirmation.is_none() {
+            self.close_confirmation = Some(body);
+        }
+    }
+
+    /// The question a close request opens: close anyway, or keep running.
+    fn draw_close_confirmation(&mut self, ctx: &egui::Context) {
+        let Some(body) = self.close_confirmation else {
+            return;
+        };
+        let title = self.tr("close_guard_title").to_owned();
+        let message = self.tr(body).to_owned();
+        let close_label = self.tr("close_guard_close").to_owned();
+        let cancel_label = self.tr("close_guard_cancel").to_owned();
+        let mut choice = ConfirmationChoice::Pending;
+        let response = egui::Modal::new(egui::Id::new("rivulet_close_guard")).show(ctx, |ui| {
+            ui.set_min_width(360.0);
+            ui.set_max_width(440.0);
+            ui.heading(title);
+            ui.add_space(6.0);
+            ui.label(message);
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                if ui.button(cancel_label).clicked() {
+                    choice = ConfirmationChoice::Cancel;
+                }
+                let close = theme::accent_button(
+                    ui,
+                    egui::RichText::new(close_label).color(theme::StatusColors::for_ui(ui).error),
+                );
+                if close.clicked() {
+                    choice = ConfirmationChoice::Confirm;
+                }
+            });
+        });
+        match choice {
+            ConfirmationChoice::Confirm => {
+                self.close_confirmed = true;
+                self.close_confirmation = None;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            ConfirmationChoice::Cancel => self.close_confirmation = None,
+            ConfirmationChoice::Pending => {
+                // Escape and a click on the backdrop mean "keep running".
+                if response.should_close() || response.backdrop_response.clicked() {
+                    self.close_confirmation = None;
+                }
+            }
+        }
+    }
+
     /// Render the confirmation dialog for a staged destructive action. Drawn
     /// as a modal on top of everything else; backdrop click, `Esc`, or the
     /// Cancel button discards the action, while the destructive Confirm button
@@ -10311,6 +10415,9 @@ impl eframe::App for RivuletApp {
         // One update check per launch, from the first frame on: the top-bar
         // hint must not wait until Settings is opened. Queued check, download
         // and install clicks are handled here as well.
+        // Closing while an output runs asks first; the request is cancelled
+        // here and the question is drawn with the other modals below.
+        self.handle_close_request(ctx);
         self.handle_update_actions(ctx.clone());
         // First start: offer the OBS collection before anything else asks for
         // attention, so the user lands in their own scenes.
@@ -10868,6 +10975,10 @@ impl eframe::App for RivuletApp {
         // OBS import report modal (#367): after the confirmation modal, since
         // only one action is staged at a time.
         self.draw_obs_import_modal(ui.ctx());
+
+        // Close guard: drawn after every other modal so the question about a
+        // running stream always sits on top.
+        self.draw_close_confirmation(ui.ctx());
     }
 }
 
@@ -21352,5 +21463,140 @@ mod obs_welcome_tests {
             .tr_fmt("obs_welcome_imported", &["2".to_string(), "3".to_string()]);
         assert!(summary.contains("2 Szene(n)"), "{summary}");
         assert!(summary.contains("3 Quelle(n)"), "{summary}");
+    }
+}
+
+#[cfg(test)]
+mod close_guard_tests {
+    use super::*;
+
+    fn app_with_close_request() -> (RivuletApp, egui::Context) {
+        let ctx = egui::Context::default();
+        let mut raw = egui::RawInput::default();
+        raw.viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .events
+            .push(egui::ViewportEvent::Close);
+        ctx.begin_pass(raw);
+        (RivuletApp::default(), ctx)
+    }
+
+    #[test]
+    fn the_guard_names_what_runs() {
+        assert_eq!(close_guard_body(false, false), None);
+        assert_eq!(
+            close_guard_body(true, false),
+            Some("close_guard_body_streaming")
+        );
+        assert_eq!(
+            close_guard_body(false, true),
+            Some("close_guard_body_recording")
+        );
+        assert_eq!(close_guard_body(true, true), Some("close_guard_body_both"));
+        for key in [
+            "close_guard_title",
+            "close_guard_body_streaming",
+            "close_guard_body_recording",
+            "close_guard_body_both",
+            "close_guard_close",
+            "close_guard_cancel",
+        ] {
+            let english = rivulet_core::Locale::En.tr(key);
+            let german = rivulet_core::Locale::De.tr(key);
+            assert_ne!(english, key, "{key} needs an English text");
+            assert_ne!(german, key, "{key} needs a German text");
+            assert_ne!(english, german, "{key} must be translated, not copied");
+        }
+    }
+
+    #[test]
+    fn a_close_request_without_an_output_passes_through() {
+        let (mut app, ctx) = app_with_close_request();
+        app.handle_close_request(&ctx);
+        assert_eq!(app.close_confirmation, None);
+    }
+
+    #[test]
+    fn a_close_request_while_streaming_asks_first() {
+        let (mut app, ctx) = app_with_close_request();
+        app.engine
+            .set_stream_settings(Some(rivulet_core::StreamSettings::twitch("live_test")));
+        app.handle_close_request(&ctx);
+        assert_eq!(app.close_confirmation, Some("close_guard_body_streaming"));
+    }
+
+    #[test]
+    fn a_close_request_while_recording_asks_first() {
+        let (mut app, ctx) = app_with_close_request();
+        app.is_aux_recording = true;
+        app.handle_close_request(&ctx);
+        assert_eq!(app.close_confirmation, Some("close_guard_body_recording"));
+    }
+
+    #[test]
+    fn an_answered_guard_does_not_ask_again() {
+        let (mut app, ctx) = app_with_close_request();
+        app.is_aux_recording = true;
+        app.close_confirmed = true;
+        app.handle_close_request(&ctx);
+        assert_eq!(app.close_confirmation, None);
+    }
+
+    #[test]
+    fn the_question_keeps_running_or_closes() {
+        use egui_kittest::kittest::Queryable;
+
+        let app = RivuletApp {
+            close_confirmation: Some("close_guard_body_streaming"),
+            ..RivuletApp::default()
+        };
+        let mut harness = egui_kittest::Harness::new_ui_state(
+            |ui: &mut egui::Ui, app: &mut RivuletApp| {
+                let ctx = ui.ctx().clone();
+                app.draw_close_confirmation(&ctx);
+            },
+            app,
+        );
+        harness.set_size(egui::vec2(700.0, 400.0));
+        harness.run();
+        assert!(
+            harness.root().query_by_label("Close Rivulet?").is_some(),
+            "the question must open on a close request"
+        );
+        assert!(
+            harness
+                .root()
+                .query_by_label_contains("A stream is running")
+                .is_some(),
+            "the question must name the running stream"
+        );
+        harness.root().get_by_label("Keep running").click();
+        harness.run();
+        assert_eq!(harness.state().close_confirmation, None);
+        assert!(!harness.state().close_confirmed);
+    }
+
+    #[test]
+    fn close_anyway_remembers_the_decision() {
+        use egui_kittest::kittest::Queryable;
+
+        let app = RivuletApp {
+            close_confirmation: Some("close_guard_body_both"),
+            ..RivuletApp::default()
+        };
+        let mut harness = egui_kittest::Harness::new_ui_state(
+            |ui: &mut egui::Ui, app: &mut RivuletApp| {
+                let ctx = ui.ctx().clone();
+                app.draw_close_confirmation(&ctx);
+            },
+            app,
+        );
+        harness.set_size(egui::vec2(700.0, 400.0));
+        harness.run();
+        harness.root().get_by_label("Close anyway").click();
+        harness.run();
+        assert!(harness.state().close_confirmed);
+        assert_eq!(harness.state().close_confirmation, None);
     }
 }

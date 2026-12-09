@@ -1,5 +1,12 @@
 ## [Unreleased]
 
+- feat(gui): **closing while streaming or recording asks first.** A close
+  request from the window button or the window manager is cancelled while an
+  output runs, and a short question names what runs: a stream, a recording, or
+  both. "Keep running" returns to the session; "Close anyway" remembers the
+  decision and closes at once. If the output ends while the question is open,
+  closing works again without it. EN/DE keys, tests for the
+  body selection and an `egui_kittest` test for the dialog.
 - docs: the OBS roadmap lists the open OBS switcher gaps (docks, transitions,
   advanced audio, statistics, filter chain, source groups, collection manager,
   menu bar) and links the three most important ones to their issues (#484,
