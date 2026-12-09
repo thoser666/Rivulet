@@ -443,13 +443,30 @@ change. Do not silence the advisory or pin back to the yanked release.
   (`packaging/flatpak/cargo/cargo-sources.json`, regenerated with
   `packaging/flatpak/generate-cargo-sources.sh`) move together; `cargo audit`
   reports no vulnerabilities and no ignore entry was added.
+- On 2026-12-04/05 the RustSec database published fourteen `wasmtime`
+  advisories (`RUSTSEC-2026-0633` through `-0643`, `-0646` through `-0648`) and
+  three `serde_json` advisories (`-0649`, `-0650`, `-0659`), all against the
+  versions the lockfile carried (`wasmtime` 49.0.7, `serde_json` 1.0.151). The
+  Wasmtime set covers memory corruption when a component instantiates a
+  non-exported module, Cranelift spillslot and jump-offset overflows, fuel
+  amplification through LICM, Spectre guards missing on bulk memory, and a
+  `table.grow` call-hook null dereference. The patched bands are
+  `>= 50.0.4, < 51.0.0` and `>= 51.0.1`; the 49 line was left without a patch,
+  so the workspace moved to `wasmtime`/`wasmtime-wasi` 51.0.1 and `serde_json`
+  1.0.157. `51.0.0` is still vulnerable, which is why the pinning guard encodes
+  the bands instead of a minimum. No plugin ABI changed: the runtime uses
+  `Engine`, `Module`, `Store`, `Linker`, fuel and epoch interruption only, and
+  none of them changed shape in 50 or 51. `Cargo.lock`, `fuzz/Cargo.lock` and
+  the Flatpak offline crate pin move together, and the `cache` feature stays
+  off for the reason below (wasmtime 51 would allow it again).
 - The `zstd` family is removed rather than ignored, because no upgrade can
   reach a fixed release. `RUSTSEC-2026-0391` (`zstd >= 0.14.3`),
   `RUSTSEC-2026-0398` and `RUSTSEC-2026-0403` (`zstd-safe >= 8.2.0`) and
   `RUSTSEC-2026-0410` (`zstd-sys >= 2.1.2`) all describe the `zstd 0.13.3` the
   lockfile carried, but that version arrived only through
-  `wasmtime-internal-cache`, which pins `zstd = "^0.13.0"` in every published
-  release (49.0.0 through 50.0.0). Cargo therefore cannot select a fixed
+  `wasmtime-internal-cache`, which pinned `zstd = "^0.13.0"` up to and
+  including wasmtime 50 (51 moved it to `zstd = "^0.14.0"`, so the upgrade is no
+  longer blocked). Cargo therefore could not select a fixed
   `zstd`, and `cargo update` fails with
   ``failed to select a version for the requirement `zstd = "^0.13.0"```.
   The plugin sandbox never uses the on-disk module cache, and the cache is the

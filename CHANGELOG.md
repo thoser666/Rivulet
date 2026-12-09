@@ -1,5 +1,19 @@
 ## [Unreleased]
 
+- fix(deps): **wasmtime 51.0.1 and serde_json 1.0.157 clear the December
+  RustSec advisories.** Fourteen advisories covered `wasmtime` 49.0.7 (memory
+  corruption when a component instantiates a non-exported module, Cranelift
+  spillslot and jump-offset overflows, fuel amplification, Spectre guards
+  missing on bulk memory) and three covered `serde_json` 1.0.151. The patched
+  bands are `>= 50.0.4, < 51.0.0` and `>= 51.0.1`, and the 49 line has no
+  patched release, so the workspace resolves `wasmtime`/`wasmtime-wasi` 51.0.1
+  in both lockfiles and `serde_json` 1.0.157. The Flatpak offline crate pin is
+  regenerated from the new lockfile, the pinning guard encodes the new bands
+  (51.0.0 is still vulnerable), and the plugin runtime needs no source change:
+  it uses `Engine`, `Module`, `Store`, `Linker`, fuel and epoch interruption,
+  none of which changed shape. The `cache` feature stays off because the
+  sandbox never uses it. A yanked `pin-project-lite` 0.2.16/0.2.17 also moves to
+  0.2.19 in both lockfiles, because the yanked check fails on it.
 - feat(gui): **the sidebar views have `Ctrl/Cmd+1..8` shortcuts.** The eight
   `AppView`s in `AppView::all()` order (Live, Record, Mixer, Scenes, Stream,
   Assistant, Settings, Help) switch on the platform command modifier plus their
