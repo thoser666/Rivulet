@@ -216,6 +216,15 @@ Clicks mean the same thing in the dock and the multi-view. In Studio Mode a
 click sets the preview and a double click takes it; without Studio Mode a click
 switches the scene through the same guard.
 
+A capture layer shows live pixels only when its source names a device. OBS does
+not store the game window, so an imported game capture starts with no device and
+keeps its layout tile. Select the layer and pick the game window in the *Device*
+list of the source properties: the source keeps that window, every scene that
+shows the source captures the same one, and the Live picture starts the capture
+from the scene itself — the selected capture layer first, then paint order, and
+never a hidden one. A monitor is picked the same way. The running game windows
+are refreshed while the app idles, so the list is there in the Scenes view too.
+
 ### Multi-select and bulk actions
 
 Issue [#366](https://github.com/thoser666/Rivulet/issues/366) adds a selection on

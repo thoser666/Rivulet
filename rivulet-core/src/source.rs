@@ -932,6 +932,28 @@ impl SourceManager {
         }
     }
 
+    /// Binds a source to the capture device the picker offers.
+    ///
+    /// The id is the picker's own (`monitor:<index>`, `game:<window id>` or
+    /// `camera:<path>`); an empty id means the renderer default. Returns false
+    /// when the source does not exist. Unlike the transform, the device belongs
+    /// to the source, so every scene that shows the source captures the same
+    /// device.
+    pub fn set_device_id(&mut self, source_id: Uuid, device_id: impl Into<String>) -> bool {
+        let device_id = device_id.into();
+        match self
+            .sources
+            .iter_mut()
+            .find(|source| source.id == source_id)
+        {
+            Some(source) => {
+                source.device_id = device_id;
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Replaces the item's per-scene transform override; `false` when the binding does not exist.
     pub fn set_transform(&mut self, source_id: Uuid, scene_id: Uuid, transform: Transform) -> bool {
         if let Some(binding) = self
@@ -1046,6 +1068,27 @@ mod tests {
         ];
         let distinct_labels: Vec<&str> = kinds.iter().map(|k| k.label()).collect();
         assert_eq!(distinct_labels.len(), 9);
+    }
+
+    // ── Device binding ───────────────────────────────────────────
+
+    #[test]
+    fn a_source_keeps_the_device_the_picker_wrote() {
+        let mut manager = SourceManager::new();
+        let id = manager.add_source(Source::new("RDR2".to_owned(), SourceKind::GameCapture));
+
+        assert!(manager.set_device_id(id, "game:4242"));
+        assert_eq!(manager.get_source(id).unwrap().device_id, "game:4242");
+
+        assert!(manager.set_device_id(id, ""));
+        assert_eq!(manager.get_source(id).unwrap().device_id, "");
+    }
+
+    #[test]
+    fn binding_a_device_to_an_unknown_source_reports_false() {
+        let mut manager = SourceManager::new();
+
+        assert!(!manager.set_device_id(Uuid::new_v4(), "game:1"));
     }
 
     // ── Transform ────────────────────────────────────────────────

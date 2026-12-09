@@ -242,6 +242,12 @@ const GLOBAL_ISSUE_TTL: std::time::Duration = std::time::Duration::from_secs(30)
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 const SOURCE_PREVIEW_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
 
+/// How often the running game windows are re-enumerated. The game-capture
+/// picker and the live preview both read the list, so it has to stay current
+/// while the app is idle; enumerating is a few milliseconds.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+const GAME_WINDOW_REFRESH: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// Default maximum time to wait for the first captured frame before aborting
 /// a Windows recording with an error. The pipeline is only initialized once
 /// the first frame arrives, so a capture that never delivers a frame would
@@ -6402,6 +6408,58 @@ impl RivuletApp {
                     {
                         self.source_manager.set_locked(source_id, scene_id, locked);
                     }
+                    // A capture source needs a device before it shows more than
+                    // its layout tile, and an imported collection brings none
+                    // (OBS does not store the window). The picker writes the
+                    // source's own device, so the Live picture starts the
+                    // capture from the scene and not from a Record-view choice.
+                    let source_kind_device = self
+                        .source_manager
+                        .get_source(source_id)
+                        .map(|source| (source.kind.clone(), source.device_id.clone()));
+                    if let Some((source_kind, mut device_id)) = source_kind_device {
+                        if rivulet_core::Source::supports_device_picker(&source_kind) {
+                            let entries = self.scene_device_entries(&source_kind);
+                            let label = entries
+                                .iter()
+                                .find(|entry| entry.device_id == device_id)
+                                .map(|entry| entry.label.clone())
+                                .unwrap_or_else(|| {
+                                    self.tr("composition_device_default").to_owned()
+                                });
+                            let initial_device = device_id.clone();
+                            ui.horizontal(|ui| {
+                                ui.label(self.tr("composition_device_picker"));
+                                egui::ComboBox::from_id_salt("scene_source_device")
+                                    .selected_text(label)
+                                    .show_ui(ui, |ui| {
+                                        if ui
+                                            .selectable_label(
+                                                device_id.is_empty(),
+                                                self.tr("composition_device_default"),
+                                            )
+                                            .clicked()
+                                        {
+                                            device_id.clear();
+                                        }
+                                        for entry in &entries {
+                                            if ui
+                                                .selectable_label(
+                                                    device_id == entry.device_id,
+                                                    entry.label.as_str(),
+                                                )
+                                                .clicked()
+                                            {
+                                                device_id = entry.device_id.clone();
+                                            }
+                                        }
+                                    });
+                            });
+                            if device_id != initial_device {
+                                self.source_manager.set_device_id(source_id, device_id);
+                            }
+                        }
+                    }
                     ui.horizontal(|ui| {
                         ui.label(self.tr("composition_position"));
                         ui.add(egui::DragValue::new(&mut transform.x).prefix("X "));
@@ -7701,6 +7759,10 @@ impl RivuletApp {
     /// Update the thumbnails and drain a throttled preflight source.
     fn update_recording_preview(&mut self, ctx: &egui::Context) {
         self.refresh_chat_overlay(ctx);
+        // The game-capture picker and the capture preview read this list too,
+        // not just the Record view, so it fills without that view being open.
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        self.refresh_game_windows_idle();
         // Only schedule the next tick while a live preview is feeding frames;
         // otherwise we stop requesting repaints and fall into egui's reactive
         // idle mode (no CPU/GPU while nothing changes). `drain_source_preview`
@@ -7746,17 +7808,131 @@ impl RivuletApp {
         }
     }
 
+    /// Keep the running game windows fresh while the app idles.
+    ///
+    /// The game-capture picker and the capture preview read the list, not only
+    /// the Record view, so it has to fill without that view open. The live
+    /// refresh keeps that view's selection, so this can run at any time.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn refresh_game_windows_idle(&mut self) {
+        let due = self
+            .game_windows_last_refresh
+            .map(|at| at.elapsed() >= GAME_WINDOW_REFRESH)
+            .unwrap_or(true);
+        if due {
+            self.refresh_game_windows_live();
+        }
+    }
+
+    /// The capture the active scene asks for.
+    ///
+    /// A scene that names a game window or a monitor has its own capture, so
+    /// the Live picture can show it without the Record view. The selected
+    /// capture layer wins, then the capture layers in paint order; a hidden
+    /// layer never starts a capture.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn scene_preview_target(&self) -> Option<SourcePreviewTarget> {
+        let scene_id = if self.studio_mode.enabled() {
+            self.studio_mode.preview()
+        } else {
+            self.scenes.active()
+        }?;
+        let bindings = self.source_manager.scene_sources(scene_id);
+        let mut ordered: Vec<uuid::Uuid> = Vec::new();
+        if let Some(selected) = self.selected_composition_source {
+            if bindings.iter().any(|binding| binding.source_id == selected) {
+                ordered.push(selected);
+            }
+        }
+        ordered.extend(
+            bindings
+                .iter()
+                .filter(|binding| binding.visible)
+                .map(|binding| binding.source_id),
+        );
+        for source_id in ordered {
+            let Some(source) = self.source_manager.get_source(source_id) else {
+                continue;
+            };
+            if !source.visible {
+                continue;
+            }
+            if let Some(target) = self.preview_target_for_source(&source.kind, &source.device_id) {
+                return Some(target);
+            }
+        }
+        None
+    }
+
+    /// The preview target a capture device names, when the pixel preview can
+    /// capture it.
+    ///
+    /// `game:<window id>` is a window Rivulet listed and `monitor:<index>` is a
+    /// monitor. A launcher entry (`game:<launcher>:<game>`) and a camera path
+    /// name no window, so they keep the layout tile; recording still uses them
+    /// through the encoder path.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn preview_target_for_source(
+        &self,
+        kind: &rivulet_core::SourceKind,
+        device_id: &str,
+    ) -> Option<SourcePreviewTarget> {
+        match kind {
+            rivulet_core::SourceKind::GameCapture => {
+                let window_id = device_id.strip_prefix("game:")?;
+                if window_id.contains(':') {
+                    return None;
+                }
+                let window = self
+                    .game_windows
+                    .iter()
+                    .find(|window| window.id.to_string() == window_id)?;
+                let title = window.title.trim();
+                (!title.is_empty()).then(|| SourcePreviewTarget::Window(title.to_owned()))
+            }
+            rivulet_core::SourceKind::ScreenCapture => {
+                let index = device_id.strip_prefix("monitor:")?;
+                let position = self
+                    .monitors
+                    .iter()
+                    .position(|monitor| {
+                        monitor
+                            .index()
+                            .map(|value| value.to_string())
+                            .ok()
+                            .as_deref()
+                            == Some(index)
+                    })
+                    .or_else(|| {
+                        index
+                            .parse::<usize>()
+                            .ok()
+                            .filter(|position| *position < self.monitors.len())
+                    })?;
+                self.preview_monitor_target(position)
+            }
+            _ => None,
+        }
+    }
+
+    /// The capture the Record view asks for when the scene names none.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn record_preview_target(&self) -> Option<SourcePreviewTarget> {
+        if self.use_game_capture {
+            return None;
+        }
+        if let Some(idx) = self.selected_window_idx_for_preview() {
+            return self.preview_window_target(idx);
+        }
+        let idx = self.selected_monitor_idx_for_preview()?;
+        self.preview_monitor_target(idx)
+    }
+
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     fn ensure_source_preview(&mut self) {
-        let target = if self.use_game_capture {
-            None
-        } else if let Some(idx) = self.selected_window_idx_for_preview() {
-            self.preview_window_target(idx)
-        } else if let Some(idx) = self.selected_monitor_idx_for_preview() {
-            self.preview_monitor_target(idx)
-        } else {
-            None
-        };
+        let target = self
+            .scene_preview_target()
+            .or_else(|| self.record_preview_target());
         if target != self.source_preview_target {
             self.stop_source_preview();
             if let Some(target) = target {
@@ -22771,6 +22947,87 @@ mod scene_surface_tests {
 
         assert_eq!(app.scenes.active(), Some(ready));
         assert_eq!(app.studio_mode.program(), Some(ready));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn game_window(id: u64, title: &str) -> rivulet_core::GameWindow {
+        rivulet_core::GameWindow {
+            id,
+            title: title.to_owned(),
+            width: 1920,
+            height: 1080,
+        }
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn a_game_source_previews_the_window_its_device_names() {
+        let (mut app, ..) = app_with_scenes();
+        app.game_windows = vec![game_window(4242, "RDR2")];
+
+        assert_eq!(
+            app.preview_target_for_source(&rivulet_core::SourceKind::GameCapture, "game:4242"),
+            Some(SourcePreviewTarget::Window("RDR2".to_owned()))
+        );
+        assert_eq!(
+            app.preview_target_for_source(
+                &rivulet_core::SourceKind::GameCapture,
+                "game:steam:1174180"
+            ),
+            None,
+            "a catalog entry names no window"
+        );
+        assert_eq!(
+            app.preview_target_for_source(&rivulet_core::SourceKind::GameCapture, ""),
+            None,
+            "a source without a device keeps its layout tile"
+        );
+        assert_eq!(
+            app.preview_target_for_source(&rivulet_core::SourceKind::Webcam, "camera:/dev/video0"),
+            None,
+            "a camera is not previewed through the window capture"
+        );
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn the_active_scene_names_the_capture_to_preview() {
+        let (mut app, game, ..) = app_with_scenes();
+        app.game_windows = vec![game_window(7, "RDR2")];
+        let source =
+            rivulet_core::Source::new("RDR2".to_owned(), rivulet_core::SourceKind::GameCapture)
+                .with_device_id("game:7");
+        let source_id = app.source_manager.add_source(source);
+        app.source_manager.bind_source(source_id, game, None);
+        app.scenes.switch_to(game);
+
+        assert_eq!(
+            app.scene_preview_target(),
+            Some(SourcePreviewTarget::Window("RDR2".to_owned()))
+        );
+
+        app.source_manager.set_visibility(source_id, game, false);
+
+        assert_eq!(
+            app.scene_preview_target(),
+            None,
+            "a hidden layer does not start a capture"
+        );
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn a_capture_layer_without_a_device_falls_back_to_the_record_pick() {
+        let (mut app, game, ..) = app_with_scenes();
+        let source =
+            rivulet_core::Source::new("RDR2".to_owned(), rivulet_core::SourceKind::GameCapture);
+        let source_id = app.source_manager.add_source(source);
+        app.source_manager.bind_source(source_id, game, None);
+        app.scenes.switch_to(game);
+
+        assert_eq!(app.scene_preview_target(), None);
+        app.use_game_capture = true;
+        assert_eq!(app.record_preview_target(), None);
     }
 
     #[test]

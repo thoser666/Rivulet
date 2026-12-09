@@ -1,5 +1,16 @@
 ## [Unreleased]
 
+- fix(gui): **a game capture source can be bound to its window and shows the
+  game.** An imported OBS game capture carries no window, so the Live picture
+  painted its layout tile and stopped there. The source properties now offer
+  the same device list as the add dialog (*Device*, empty = pick later) and
+  write it through the new `SourceManager::set_device_id`. The Live picture
+  starts a capture for the capture layer the scene names — the selected layer
+  first, then paint order, never a hidden one — instead of only for the Record
+  view's pick, and the running game windows are refreshed while the app idles
+  so the list is there in the Scenes view too. A launcher entry or a camera
+  path names no window and keeps the layout tile
+  (`docs/scene-management.md`).
 - feat(gui): **the scene dock and a new multi-view show what a scene looks
   like.** Every dock row now carries a small layout picture, and the Scenes
   view checkbox *Show multi-view scene grid* opens a window with every
