@@ -1,5 +1,13 @@
 ## [Unreleased]
 
+- ci(obs): **the weekly review label keeps its colour.** The workflow creates
+  `weekly-vision-review` idempotently with `gh label create --force`, but the
+  command passed no `--color`, so every weekly run rewrote the label with gh's
+  default green (`#0E8A16`) — the colour silently changed and had to be reset
+  by hand. The step now passes `BFD4F2`, and
+  `obs_upstream_weekly_check_also_reviews_rivulet_open_issues` pins the colour
+  argument so a later edit cannot drop it again.
+
 - feat(gui): **the sidebar views have `Ctrl/Cmd+1..8` shortcuts.** The eight
   `AppView`s in `AppView::all()` order (Live, Record, Mixer, Scenes, Stream,
   Assistant, Settings, Help) switch on the platform command modifier plus their
