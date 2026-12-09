@@ -2113,6 +2113,10 @@ pub struct RivuletApp {
     compound_undo: Vec<CompoundStep>,
     #[serde(skip)]
     compound_redo: Vec<CompoundStep>,
+    /// The staged import is applied as a merge (#463) instead of a replace.
+    /// Runtime state: the modal starts in replace mode every time.
+    #[serde(skip)]
+    obs_import_merge: bool,
     /// A staged OBS collection import (#367), shown as a report modal before
     /// anything is applied. Runtime-only, never persisted.
     #[serde(skip)]
@@ -2895,6 +2899,7 @@ impl Default for RivuletApp {
             pending_confirmation: None,
             compound_undo: Vec::new(),
             compound_redo: Vec::new(),
+            obs_import_merge: false,
             pending_obs_import: None,
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             source_preview_rx: None,
@@ -5707,11 +5712,53 @@ impl RivuletApp {
             self.tr_fmt("obs_import_applied", &[path_text])
         });
         self.pending_obs_import = None;
+        self.obs_import_merge = false;
+    }
+
+    /// Add a staged import to the live collection instead of replacing it
+    /// (#463).
+    ///
+    /// The live scenes, sources and bindings stay untouched; the import lands
+    /// next to them under numbered names where a name already exists. Both
+    /// managers suspend their own history and the pre-merge pair travels as one
+    /// [`CompoundStep`], so `Ctrl+Z` removes the whole merge and `Ctrl+Y`
+    /// re-applies it, the same rule as replace.
+    fn merge_obs_import(&mut self, import: rivulet_core::ObsImport, path: std::path::PathBuf) {
+        self.compound_undo.push(CompoundStep {
+            seq: rivulet_core::next_change_seq(),
+            scenes: self.scenes.clone(),
+            sources: self.source_manager.clone(),
+        });
+        self.compound_redo.clear();
+        let scenes = &mut self.scenes;
+        let sources = &mut self.source_manager;
+        let preview = scenes.without_undo(|scenes| {
+            sources.without_undo(|sources| import.merge_into(scenes, sources))
+        });
+        let path_text = path.display().to_string();
+        self.scene_status = Some(if preview.renames.is_empty() {
+            self.tr_fmt(
+                "obs_import_merged_plain",
+                &[path_text, preview.scenes_added.to_string()],
+            )
+        } else {
+            self.tr_fmt(
+                "obs_import_merged",
+                &[
+                    path_text,
+                    preview.scenes_added.to_string(),
+                    preview.renames.len().to_string(),
+                ],
+            )
+        });
+        self.pending_obs_import = None;
+        self.obs_import_merge = false;
     }
 
     /// Discard a staged import without touching the live collection.
     fn cancel_obs_import(&mut self) {
         self.pending_obs_import = None;
+        self.obs_import_merge = false;
     }
 
     /// Create a scene source from the add dialog, applying the picked device id
@@ -6598,14 +6645,17 @@ impl RivuletApp {
         };
         match rivulet_core::import_file(path) {
             Ok(imported) => {
-                for scene in imported.scenes.scenes() {
-                    self.scenes.add(scene.clone());
-                }
+                // The welcome step merges (it runs next to whatever profile the
+                // app just created), so it uses the same rename rule as the
+                // import dialog instead of its own loop (#463).
+                let scenes = &mut self.scenes;
+                let sources = &mut self.source_manager;
+                let preview = scenes.without_undo(|scenes| {
+                    sources.without_undo(|sources| imported.merge_into(scenes, sources))
+                });
                 if let Some(active) = imported.scenes.active() {
                     self.scenes.switch_to(active);
                 }
-                let (sources, bindings) = imported.sources.current_collection();
-                self.source_manager.merge_collection(sources, bindings);
                 let summary = self.tr_fmt(
                     "obs_welcome_imported",
                     &[
@@ -6613,12 +6663,25 @@ impl RivuletApp {
                         imported.report.sources.to_string(),
                     ],
                 );
-                let notes = imported
-                    .report
-                    .checklist()
-                    .into_iter()
-                    .map(|(hint, detail)| (self.tr(hint).to_owned(), detail))
-                    .collect();
+                let mut notes: Vec<(String, String)> = Vec::new();
+                if !preview.renames.is_empty() {
+                    notes.push((
+                        self.tr("obs_import_merge_renames").to_owned(),
+                        preview
+                            .renames
+                            .iter()
+                            .map(|(from, to)| format!("{from} → {to}"))
+                            .collect::<Vec<_>>()
+                            .join("; "),
+                    ));
+                }
+                notes.extend(
+                    imported
+                        .report
+                        .checklist()
+                        .into_iter()
+                        .map(|(hint, detail)| (self.tr(hint).to_owned(), detail)),
+                );
                 self.obs_welcome_result = Some((summary, notes));
                 self.obs_welcome_error = None;
             }
@@ -10006,10 +10069,32 @@ impl RivuletApp {
         };
         let title = self.tr("obs_import_title").to_owned();
         let replace_hint = self.tr("obs_import_replace_hint").to_owned();
+        let merge_hint = self.tr("obs_import_merge_hint").to_owned();
+        let mode_label = self.tr("obs_import_mode").to_owned();
+        let mode_replace = self.tr("obs_import_mode_replace").to_owned();
+        let mode_merge = self.tr("obs_import_mode_merge").to_owned();
         let report_label = self.tr("obs_import_report").to_owned();
         let report = pending.import.report.describe();
         let apply_label = self.tr("obs_import_apply").to_owned();
         let cancel_label = self.tr("confirm_dialog_cancel").to_owned();
+        // The merge plan is computed from the live collection, so the modal can
+        // say what will be added - and which names must change - before Apply.
+        let mut merge = self.obs_import_merge;
+        let merge_preview = merge.then(|| {
+            let preview = pending
+                .import
+                .merge_preview(&self.scenes, &self.source_manager);
+            let adds = self.tr_fmt(
+                "obs_import_merge_adds",
+                &[
+                    preview.scenes_added.to_string(),
+                    preview.sources_added.to_string(),
+                    preview.bindings_added.to_string(),
+                ],
+            );
+            let renames_label = self.tr("obs_import_merge_renames").to_owned();
+            (preview, adds, renames_label)
+        });
         // The report says what happened; the checklist says what to do about
         // it, one row per difference, so a gap cannot hide in a text block.
         let check_title = self.tr("obs_check_title").to_owned();
@@ -10027,7 +10112,13 @@ impl RivuletApp {
             ui.set_max_width(640.0);
             ui.heading(title);
             ui.add_space(6.0);
-            ui.label(replace_hint);
+            ui.label(if merge { &merge_hint } else { &replace_hint });
+            ui.add_space(8.0);
+            ui.label(mode_label);
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut merge, false, mode_replace);
+                ui.radio_value(&mut merge, true, mode_merge);
+            });
             ui.add_space(8.0);
             ui.label(report_label);
             ui.add_space(4.0);
@@ -10036,6 +10127,16 @@ impl RivuletApp {
                 .show(ui, |ui| {
                     ui.label(report);
                 });
+            if let Some((preview, adds, renames_label)) = &merge_preview {
+                ui.add_space(10.0);
+                ui.label(adds);
+                if !preview.renames.is_empty() {
+                    ui.label(egui::RichText::new(renames_label).strong());
+                    for (from, to) in &preview.renames {
+                        ui.label(format!("• {from} → {to}"));
+                    }
+                }
+            }
             if !checklist.is_empty() {
                 ui.add_space(10.0);
                 ui.label(egui::RichText::new(check_title).strong());
@@ -10054,7 +10155,11 @@ impl RivuletApp {
                 }
             });
         });
+        self.obs_import_merge = merge;
         match choice {
+            ConfirmationChoice::Confirm if merge => {
+                self.merge_obs_import(pending.import, pending.path)
+            }
             ConfirmationChoice::Confirm => self.apply_obs_import(pending.import, pending.path),
             ConfirmationChoice::Cancel => self.cancel_obs_import(),
             ConfirmationChoice::Pending => {
@@ -22147,5 +22252,181 @@ mod stats_tests {
         harness.root().get_by_label("Hide").click();
         harness.run();
         assert!(!harness.state().stats_open);
+    }
+}
+
+#[cfg(test)]
+mod obs_merge_gui_tests {
+    use super::*;
+
+    /// A collection whose scene is named `Main`, the same name the live
+    /// fixture uses, so the merge has to rename it.
+    const MERGE_IMPORT: &str = r#"{
+        "name": "Imported",
+        "current_scene": "Main",
+        "scene_order": [{"name": "Main"}],
+        "sources": [
+            {"id": "scene", "name": "Main", "settings": {"items": [{"name": "Logo"}]}},
+            {"id": "image_source", "name": "Logo", "settings": {"file": "logo.png"}}
+        ]
+    }"#;
+
+    fn write_merge_fixture(name: &str) -> std::path::PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("rivulet_obs_merge_{}_{name}", std::process::id()));
+        std::fs::write(&path, MERGE_IMPORT).expect("write the OBS fixture");
+        path
+    }
+
+    fn app_with_live_collection() -> (RivuletApp, uuid::Uuid, uuid::Uuid) {
+        let mut app = RivuletApp::default();
+        let scene = app.scenes.add(rivulet_core::Scene::new("Main".to_owned()));
+        app.scenes.switch_to(scene);
+        let source = app.source_manager.add_source(rivulet_core::Source::new(
+            "Webcam".to_owned(),
+            rivulet_core::SourceKind::Webcam,
+        ));
+        app.source_manager.bind_source(source, scene, None);
+        (app, scene, source)
+    }
+
+    #[test]
+    fn merging_keeps_the_live_collection_and_adds_the_import() {
+        let (mut app, live_scene, live_source) = app_with_live_collection();
+        let path = write_merge_fixture("keep");
+        app.stage_obs_import(&path);
+        let pending = app.pending_obs_import.clone().expect("staged import");
+        assert!(
+            !app.obs_import_merge,
+            "a staged file starts in replace mode"
+        );
+
+        app.obs_import_merge = true;
+        app.merge_obs_import(pending.import, pending.path);
+
+        assert_eq!(
+            app.scenes.collection(),
+            "Default",
+            "merge keeps the live profile"
+        );
+        assert!(app.scenes.get(live_scene).is_some());
+        assert!(app.source_manager.get_source(live_source).is_some());
+        assert_eq!(
+            app.source_manager.source_count_in_scene(live_scene),
+            1,
+            "the live binding survives"
+        );
+        let names: Vec<&str> = app
+            .scenes
+            .scenes()
+            .iter()
+            .map(|scene| scene.name.as_str())
+            .collect();
+        assert!(
+            names.contains(&"Main (2)"),
+            "the imported Main is renamed, got {names:?}"
+        );
+        let renamed = app
+            .scenes
+            .scenes()
+            .iter()
+            .find(|scene| scene.name == "Main (2)")
+            .expect("the imported scene");
+        assert_eq!(
+            app.source_manager.source_count_in_scene(renamed.id),
+            1,
+            "the imported scene keeps its own item"
+        );
+        assert_eq!(
+            app.scenes.active(),
+            Some(live_scene),
+            "the live scene stays live"
+        );
+        assert!(app.pending_obs_import.is_none());
+        assert!(!app.obs_import_merge, "the mode resets after applying");
+        let status = app.tr_fmt(
+            "obs_import_merged",
+            &[path.display().to_string(), "1".to_string(), "1".to_string()],
+        );
+        assert_eq!(app.scene_status, Some(status));
+    }
+
+    #[test]
+    fn a_merge_is_one_undo_step() {
+        let (mut app, live_scene, live_source) = app_with_live_collection();
+        let path = write_merge_fixture("undo");
+        app.stage_obs_import(&path);
+        let pending = app.pending_obs_import.clone().expect("staged import");
+        app.merge_obs_import(pending.import, pending.path);
+        assert_eq!(app.compound_undo.len(), 1, "one step for the whole merge");
+        // The setup's own history entries stay put; the merge added none, so the
+        // compound step is the newest change and one Ctrl+Z removes it.
+        assert!(app.compound_undo[0].seq > app.scenes.undo_seq().unwrap_or(0));
+        assert!(app.compound_undo[0].seq > app.source_manager.paste_undo_seq().unwrap_or(0));
+
+        app.dispatch_scene_undo();
+
+        assert_eq!(app.scenes.scenes().len(), 1, "the merge is gone");
+        assert!(app.scenes.get(live_scene).is_some());
+        assert!(app.source_manager.get_source(live_source).is_some());
+        assert_eq!(app.scenes.active(), Some(live_scene));
+
+        app.dispatch_scene_redo();
+
+        assert_eq!(app.scenes.scenes().len(), 2, "redo re-applies the merge");
+        let names: Vec<&str> = app
+            .scenes
+            .scenes()
+            .iter()
+            .map(|scene| scene.name.as_str())
+            .collect();
+        assert!(names.contains(&"Main (2)"), "got {names:?}");
+    }
+
+    #[test]
+    fn the_modal_offers_replace_and_merge_and_shows_the_plan() {
+        use egui_kittest::kittest::Queryable;
+
+        let (mut app, _, _) = app_with_live_collection();
+        let path = write_merge_fixture("modal");
+        app.stage_obs_import(&path);
+        app.obs_import_merge = true;
+        let apply = app.tr("obs_import_apply").to_owned();
+        let replace = app.tr("obs_import_mode_replace").to_owned();
+        let merge = app.tr("obs_import_mode_merge").to_owned();
+        let renames = app.tr("obs_import_merge_renames").to_owned();
+
+        let mut harness = egui_kittest::Harness::new_ui_state(
+            |ui: &mut egui::Ui, app: &mut RivuletApp| {
+                let ctx = ui.ctx().clone();
+                app.draw_obs_import_modal(&ctx);
+            },
+            app,
+        );
+        harness.set_size(egui::vec2(900.0, 700.0));
+        harness.run();
+
+        assert!(harness.root().query_by_label(&replace).is_some());
+        assert!(harness.root().query_by_label(&merge).is_some());
+        assert!(
+            harness.root().query_by_label(&renames).is_some(),
+            "merge mode names the rename before anything changes"
+        );
+
+        harness.root().get_by_label(&apply).click();
+        harness.run();
+
+        let names: Vec<String> = harness
+            .state()
+            .scenes
+            .scenes()
+            .iter()
+            .map(|scene| scene.name.clone())
+            .collect();
+        assert!(
+            names.iter().any(|name| name == "Main (2)"),
+            "apply merged, got {names:?}"
+        );
+        assert_eq!(harness.state().scenes.collection(), "Default");
     }
 }

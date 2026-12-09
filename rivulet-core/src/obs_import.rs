@@ -275,6 +275,154 @@ impl ObsImportReport {
     }
 }
 
+/// What a merge would add to the live collection, and which names had to
+/// change to stay unique.
+///
+/// Replace hands the imported managers over as they are. Merge keeps the live
+/// ones, so two decisions need a rule: a scene name that already exists gets a
+/// number (`Game` -> `Game (2)`), and the imported ids stay as they are because
+/// [`ObsImport`] mints fresh ones, so an imported source never shares a payload
+/// with a live source. The preview is exactly the plan [`ObsImport::merge_into`]
+/// applies, so the modal can show what will be added before anything changes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ObsMergePreview {
+    /// Scenes and folders added. A merge never removes anything.
+    pub scenes_added: usize,
+    /// Sources added next to the live ones.
+    pub sources_added: usize,
+    /// Scene items bound inside the added scenes.
+    pub bindings_added: usize,
+    /// `(incoming name, name it got)` for every scene renamed to stay unique.
+    pub renames: Vec<(String, String)>,
+}
+
+impl ObsMergePreview {
+    /// Whether the merge would change anything at all.
+    pub fn is_empty(&self) -> bool {
+        self.scenes_added == 0 && self.sources_added == 0 && self.bindings_added == 0
+    }
+}
+
+impl ObsImport {
+    /// The plan a merge into `live` would apply, without touching anything.
+    ///
+    /// Names are compared exactly, the same way the rename rule and the model
+    /// compare them: `Game` and `game` stay distinct scenes, so a merge never
+    /// renames a scene whose name merely looks similar.
+    pub fn merge_preview(
+        &self,
+        live: &SceneManager,
+        live_sources: &SourceManager,
+    ) -> ObsMergePreview {
+        let mut taken: HashSet<String> = live
+            .scenes()
+            .iter()
+            .map(|scene| scene.name.clone())
+            .collect();
+        let mut preview = ObsMergePreview::default();
+        for scene in self.scenes.scenes() {
+            let name = unique_scene_name(&scene.name, &taken);
+            if name != scene.name {
+                preview.renames.push((scene.name.clone(), name.clone()));
+            }
+            taken.insert(name);
+            preview.scenes_added += 1;
+        }
+        let (sources, bindings) = self.sources.current_collection();
+        let live_source_ids: HashSet<Uuid> = live_sources
+            .sources()
+            .iter()
+            .map(|source| source.id)
+            .collect();
+        preview.sources_added = sources
+            .iter()
+            .filter(|source| !live_source_ids.contains(&source.id))
+            .count();
+        // A pair counts once: OBS files can list the same group item twice
+        // (`groups[].items` and the group's own item list), and a merge must
+        // not turn that into two bindings.
+        let mut pairs: HashSet<(Uuid, Uuid)> = live_sources
+            .current_collection()
+            .1
+            .iter()
+            .map(|binding| (binding.source_id, binding.scene_id))
+            .collect();
+        let added = bindings
+            .iter()
+            .filter(|binding| pairs.insert((binding.source_id, binding.scene_id)))
+            .count();
+        preview.bindings_added = added;
+        preview
+    }
+
+    /// Add this collection to the live one instead of replacing it.
+    ///
+    /// The live scenes, sources and their bindings stay untouched; the imported
+    /// ones are appended, scene names that already exist get a number, and the
+    /// imported ids are kept, so every imported binding still names its own
+    /// source. A collection with no scene does not exist ([`import_collection`]
+    /// refuses it), so a merge always adds at least one scene. The caller owns
+    /// the undo step: the GUI suspends both managers' histories and records one
+    /// compound step, so `Ctrl+Z` removes the whole merge.
+    pub fn merge_into(
+        &self,
+        live: &mut SceneManager,
+        live_sources: &mut SourceManager,
+    ) -> ObsMergePreview {
+        let preview = self.merge_preview(live, live_sources);
+        if preview.is_empty() {
+            return preview;
+        }
+        let mut taken: HashSet<String> = live
+            .scenes()
+            .iter()
+            .map(|scene| scene.name.clone())
+            .collect();
+        for scene in self.scenes.scenes() {
+            let mut scene = scene.clone();
+            scene.name = unique_scene_name(&scene.name, &taken);
+            taken.insert(scene.name.clone());
+            live.add(scene);
+        }
+        let (sources, bindings) = self.sources.current_collection();
+        let mut pairs: HashSet<(Uuid, Uuid)> = live_sources
+            .current_collection()
+            .1
+            .iter()
+            .map(|binding| (binding.source_id, binding.scene_id))
+            .collect();
+        let bindings = bindings
+            .into_iter()
+            .filter(|binding| pairs.insert((binding.source_id, binding.scene_id)))
+            .collect();
+        live_sources.merge_collection(sources, bindings);
+        preview
+    }
+}
+
+/// `Name`, or `Name (2)`, `Name (3)`, ... — the first form not in `taken`.
+///
+/// An empty name (a collection entry OBS itself would not write) becomes
+/// `Scene (2)` rather than a bare `(2)`.
+fn unique_scene_name(base: &str, taken: &HashSet<String>) -> String {
+    let base = if base.trim().is_empty() {
+        "Scene"
+    } else {
+        base
+    };
+    if !taken.contains(base) {
+        return base.to_owned();
+    }
+    let mut index = 2;
+    loop {
+        let candidate = format!("{base} ({index})");
+        if !taken.contains(&candidate) {
+            return candidate;
+        }
+        index += 1;
+    }
+}
+
 /// Why a collection could not be imported.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ObsImportError {
@@ -1190,5 +1338,214 @@ mod obs_checklist_tests {
             notes: Vec::new(),
         };
         assert!(report.checklist().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod obs_merge_tests {
+    use super::*;
+
+    /// One scene and one group, each holding the same image: enough to exercise
+    /// names, ids and bindings without depending on the full mapping. The group
+    /// lists the member twice (`groups[].items` and its own item list), the way
+    /// some OBS files do, so the merge has to bind it once.
+    const MERGE_COLLECTION: &str = r#"{
+        "name": "OBS",
+        "current_scene": "Game",
+        "scene_order": [{"name": "Game"}, {"name": "Overlays"}],
+        "groups": [{"name": "Overlays", "items": [{"name": "Logo"}]}],
+        "sources": [
+            {"id": "scene", "name": "Game", "settings": {"items": [{"name": "Logo"}]}},
+            {"id": "group", "name": "Overlays", "settings": {"items": [{"name": "Logo"}]}},
+            {"id": "image_source", "name": "Logo", "settings": {"file": "logo.png"}}
+        ]
+    }"#;
+
+    fn imported() -> ObsImport {
+        import_collection(MERGE_COLLECTION).expect("the fixture imports")
+    }
+
+    fn names(scenes: &SceneManager) -> Vec<&str> {
+        scenes
+            .scenes()
+            .iter()
+            .map(|scene| scene.name.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn merging_into_an_empty_collection_adds_everything() {
+        let import = imported();
+        let mut scenes = SceneManager::new();
+        let mut sources = SourceManager::new();
+
+        let preview = import.merge_into(&mut scenes, &mut sources);
+
+        assert_eq!(preview.scenes_added, import.scenes.scenes().len());
+        assert_eq!(preview.scenes_added, 2, "the scene and the folder");
+        assert_eq!(preview.sources_added, 1);
+        assert_eq!(
+            preview.bindings_added, 2,
+            "the scene and the group each hold the image"
+        );
+        assert!(preview.renames.is_empty(), "nothing to rename yet");
+        assert_eq!(scenes.scenes().len(), preview.scenes_added);
+        assert_eq!(sources.sources().len(), preview.sources_added);
+        assert_eq!(
+            sources.current_collection().1.len(),
+            preview.bindings_added,
+            "every added binding lands in its own scene"
+        );
+        assert!(scenes.active().is_some(), "the first scene becomes active");
+    }
+
+    #[test]
+    fn a_same_named_scene_gets_a_number_instead_of_duplicating() {
+        let live = Scene::new("Game".to_string());
+        let live_id = live.id;
+        let mut scenes = SceneManager::new();
+        scenes.add(live);
+        let mut sources = SourceManager::new();
+        let import = imported();
+
+        let preview = import.merge_preview(&scenes, &sources);
+        assert_eq!(
+            preview.renames,
+            vec![("Game".to_string(), "Game (2)".to_string())],
+            "the preview names the rename before anything changes"
+        );
+
+        let done = import.merge_into(&mut scenes, &mut sources);
+
+        assert_eq!(done, preview, "the merge applies exactly the plan");
+        assert!(scenes.get(live_id).is_some(), "the live scene stays");
+        assert_eq!(
+            names(&scenes),
+            vec!["Game", "Game (2)", "Overlays"],
+            "order and names are deterministic"
+        );
+        let renamed = scenes
+            .scenes()
+            .iter()
+            .find(|scene| scene.name == "Game (2)")
+            .expect("the imported scene");
+        assert_eq!(
+            sources.source_count_in_scene(renamed.id),
+            1,
+            "the renamed scene keeps its own item"
+        );
+        assert_eq!(
+            sources.source_count_in_scene(live_id),
+            0,
+            "the live scene does not gain the imported item"
+        );
+    }
+
+    #[test]
+    fn a_same_named_folder_gets_a_number_too() {
+        let mut scenes = SceneManager::new();
+        scenes.add(Scene::new("Overlays".to_string()));
+        let mut sources = SourceManager::new();
+        let import = imported();
+
+        let preview = import.merge_into(&mut scenes, &mut sources);
+
+        assert_eq!(
+            preview.renames,
+            vec![("Overlays".to_string(), "Overlays (2)".to_string())],
+            "a folder name collision renames the incoming folder"
+        );
+        assert_eq!(names(&scenes), vec!["Overlays", "Game", "Overlays (2)"]);
+        let folder = scenes
+            .scenes()
+            .iter()
+            .find(|scene| scene.name == "Overlays (2)")
+            .expect("the imported folder");
+        assert_eq!(
+            sources.source_count_in_scene(folder.id),
+            1,
+            "the renamed group keeps its own member"
+        );
+        assert!(
+            folder.parent.is_none(),
+            "the imported group is still a root of the merged tree"
+        );
+    }
+
+    #[test]
+    fn a_same_named_source_stays_a_separate_instance() {
+        let mut scenes = SceneManager::new();
+        let live_scene = scenes.add(Scene::new("Main".to_string()));
+        let mut sources = SourceManager::new();
+        let live_source = sources.add_source(Source::new("Logo".to_string(), SourceKind::Image));
+        sources.bind_source(live_source, live_scene, None);
+        let import = imported();
+
+        let imported_source_id = import
+            .sources
+            .sources()
+            .iter()
+            .find(|source| source.name == "Logo")
+            .map(|source| source.id)
+            .expect("the imported Logo");
+        let preview = import.merge_into(&mut scenes, &mut sources);
+
+        assert!(
+            preview.renames.is_empty(),
+            "the live collection has a Main scene, so no imported name collides"
+        );
+        assert!(
+            sources.get_source(live_source).is_some(),
+            "the live source stays"
+        );
+        assert_ne!(imported_source_id, live_source, "no shared payload");
+        assert!(
+            sources.get_source(imported_source_id).is_some(),
+            "the imported source joins as its own instance"
+        );
+        assert_eq!(
+            sources
+                .sources()
+                .iter()
+                .filter(|source| source.name == "Logo")
+                .count(),
+            2,
+            "both Logos exist side by side"
+        );
+        assert_eq!(
+            sources.source_count_in_scene(live_scene),
+            1,
+            "the live binding is untouched"
+        );
+    }
+
+    #[test]
+    fn a_merge_reports_only_what_it_adds() {
+        let import = imported();
+        let mut scenes = SceneManager::new();
+        let mut sources = SourceManager::new();
+
+        let preview = import.merge_preview(&scenes, &sources);
+        assert_eq!(preview.bindings_added, 2);
+        assert_eq!(preview.sources_added, 1);
+        assert_eq!(preview.scenes_added, 2);
+
+        import.merge_into(&mut scenes, &mut sources);
+        let second = import.merge_preview(&scenes, &sources);
+        assert_eq!(
+            second.scenes_added, 2,
+            "a second merge adds the scenes again, under numbered names"
+        );
+        assert_eq!(
+            second.renames,
+            vec![
+                ("Game".to_string(), "Game (2)".to_string()),
+                ("Overlays".to_string(), "Overlays (2)".to_string()),
+            ]
+        );
+        assert_eq!(
+            second.sources_added, 0,
+            "the same staged import carries the same source ids, so the source is already there"
+        );
     }
 }

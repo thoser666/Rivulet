@@ -1,5 +1,12 @@
 ## [Unreleased]
 
+- feat(gui): **an OBS import can merge instead of replace.** The report modal
+  now offers *Replace* and *Merge*, shows what the chosen action adds, and names
+  every scene it must rename to stay unique (`Game` -> `Game (2)`) before Apply.
+  Merge keeps the live scenes, sources and bindings, adds the imported ones as
+  their own instances and lands as one undo step. The first-start welcome step
+  uses the same rule. New `ObsImport::merge_preview` / `merge_into` and
+  `ObsMergePreview` in `rivulet-core` (`docs/scene-management.md`).
 - feat(gui): **the OBS import shows a checklist of what to fix.** The report
   modal and the first-start welcome step now list every difference with the fix
   next to it (add a missing source, check the layout, set the transition, and so

@@ -333,7 +333,20 @@ reads what was mapped, skipped and approximated first. Below the report, the
 same dialog lists the differences as a checklist: each row names the fix for one
 note (add a missing source, check the layout, set the transition, and so on), so
 a skipped source type cannot hide in a paragraph. The first-start welcome step
-shows the same rows after its import. Apply replaces the live
+shows the same rows after its import.
+
+**Replace or merge.** The dialog offers both actions and computes the report for
+the chosen one before anything changes. *Replace* swaps the whole collection and
+its sources. *Merge* keeps every live scene, source and binding and adds the
+imported ones next to them: a scene whose name already exists gets a number
+(`Game` -> `Game (2)`, then `Game (3)`), and the modal lists those renames before
+Apply. Imported ids are kept, so an imported source is always its own instance
+even when a live source has the same name, and an item that an OBS file lists
+twice (once in `groups[].items` and once in the group's own item list) is bound
+once. The first-start welcome step uses the same merge rule, so a profile it
+just created is never replaced.
+
+Apply replaces the live
 collection and its sources together - the same state the next restart restores
 - and drops state that names the replaced collection: scene selection, fold
 state, the drag target, the copied scene item, the composition selection and

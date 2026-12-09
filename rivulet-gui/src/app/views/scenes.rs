@@ -330,6 +330,8 @@ impl RivuletApp {
                     path: path.to_owned(),
                     import,
                 });
+                // Every staged file starts in replace mode, the safe default.
+                self.obs_import_merge = false;
             }
             Err(error) => {
                 self.scene_status = Some(self.tr_fmt("obs_import_failed", &[error.to_string()]));

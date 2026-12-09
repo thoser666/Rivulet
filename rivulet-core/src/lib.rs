@@ -346,6 +346,7 @@ pub mod obs_import;
 pub use obs_import::{
     default_collection_roots, find_collections, find_default_collections, import_collection,
     import_file, source_kind, ObsImport, ObsImportError, ObsImportNote, ObsImportReport,
+    ObsMergePreview,
 };
 
 /// Image sources: supported formats and file detection.
