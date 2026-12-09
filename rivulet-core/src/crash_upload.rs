@@ -604,6 +604,28 @@ impl UploadQueue {
         true
     }
 
+    /// Give `id` one attempt now, even when this launch spent its budget.
+    ///
+    /// Settings → Crash report calls this for its "Try now" button. It buys
+    /// exactly one attempt: the spent budget is lowered just enough for
+    /// [`Self::due`] to pick the entry, and the outcome spends it again, so a
+    /// click cannot turn into a request loop. An entry still waiting for
+    /// consent is not touched — an unapproved report must never go on the
+    /// wire — and the click ignores the backoff, because "now" is the point.
+    pub fn retry_now(&mut self, id: &str, now_unix: u64) -> bool {
+        let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == id) else {
+            return false;
+        };
+        if entry.state != EntryState::Pending {
+            return false;
+        }
+        entry.next_attempt_at = now_unix;
+        if self.attempts_this_launch >= MAX_ATTEMPTS_PER_LAUNCH {
+            self.attempts_this_launch = MAX_ATTEMPTS_PER_LAUNCH - 1;
+        }
+        true
+    }
+
     /// The entry to attempt now, if any.
     ///
     /// Oldest-due first, one at a time, and nothing at all once this launch
@@ -972,6 +994,66 @@ mod tests {
         queue
     }
 
+    /// The Settings button is the way out of a spent budget: exactly one
+    /// extra attempt, never a reset of the cap.
+    #[test]
+    fn a_manual_retry_allows_one_attempt_after_the_budget_is_spent() {
+        let now = 1_800_000_000;
+        let mut queue = queued("## Crash report\n\nboom\n");
+        let id = queue.entries()[0].id.clone();
+        assert!(queue.grant(&id, now));
+
+        let retry = UploadOutcome::Retry {
+            after: Some(std::time::Duration::ZERO),
+        };
+        for _ in 0..MAX_ATTEMPTS_PER_LAUNCH {
+            let due = queue.due(now).expect("an attempt must be due").id.clone();
+            queue.record_outcome(&due, &retry, now);
+        }
+        assert!(queue.launch_budget_spent());
+        assert!(
+            queue.due(now).is_none(),
+            "the cap must hold without a click"
+        );
+
+        assert!(queue.retry_now(&id, now));
+        assert!(
+            queue.due(now).is_some(),
+            "the click must allow one more attempt"
+        );
+        let due = queue.due(now).expect("due after the click").id.clone();
+        queue.record_outcome(&due, &retry, now);
+        assert!(queue.launch_budget_spent());
+        assert!(queue.due(now).is_none(), "one click must not reset the cap");
+    }
+
+    #[test]
+    fn a_manual_retry_ignores_the_backoff_and_skips_a_pending_decision() {
+        let now = 1_800_000_000;
+        let mut queue = queued("## Crash report\n\nboom\n");
+        let id = queue.entries()[0].id.clone();
+        assert!(
+            !queue.retry_now(&id, now),
+            "a report waiting for consent must not be sent by a click"
+        );
+        assert!(queue.grant(&id, now));
+
+        queue.record_outcome(
+            &id,
+            &UploadOutcome::Retry {
+                after: Some(std::time::Duration::from_secs(3600)),
+            },
+            now,
+        );
+        assert!(queue.due(now).is_none(), "the backoff must hold");
+        assert!(queue.retry_now(&id, now));
+        assert!(
+            queue.entries()[0].is_due(now),
+            "the click must make the entry due now, not after the backoff"
+        );
+        assert!(queue.due(now).is_some());
+    }
+
     #[test]
     fn the_id_is_stable_for_the_same_crash() {
         let first = CrashEnvelope::from_report(
@@ -1285,7 +1367,8 @@ mod tests {
         assert_eq!(queue.ledger().len(), 1);
         assert_eq!(queue.ledger()[0].id, id);
         assert_eq!(
-            queue.ledger()[0].title, TITLE,
+            queue.ledger()[0].title,
+            TITLE,
             "the settings list labels a row with the report title"
         );
         assert_eq!(queue.ledger()[0].url, "https://example.invalid/crash/1");
@@ -1357,13 +1440,19 @@ mod tests {
 
     #[test]
     fn the_host_of_a_url_is_the_part_a_row_shows() {
-        assert_eq!(host_of("https://example.invalid/report/1"), "example.invalid");
+        assert_eq!(
+            host_of("https://example.invalid/report/1"),
+            "example.invalid"
+        );
         assert_eq!(
             host_of("https://example.invalid:8443/report"),
             "example.invalid:8443"
         );
         assert_eq!(host_of("example.invalid/report"), "example.invalid");
-        assert_eq!(host_of("https://example.invalid?report=1"), "example.invalid");
+        assert_eq!(
+            host_of("https://example.invalid?report=1"),
+            "example.invalid"
+        );
         assert_eq!(host_of("https://example.invalid#top"), "example.invalid");
         assert_eq!(host_of(""), "");
     }

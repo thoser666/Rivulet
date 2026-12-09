@@ -15,14 +15,32 @@ impl RivuletApp {
     }
 
     /// Check for a newer release in the background.
+    ///
+    /// The request carries the stored ETag: an unchanged release list answers
+    /// `304`, which does not count against GitHub's rate limit. The worker
+    /// cannot write the persisted fields, so it leaves its answer in
+    /// `update_handoff` for the next frame.
     pub(crate) fn spawn_update_check(&self, ctx: egui::Context) {
         let shared = std::sync::Arc::clone(&self.update_ui);
+        let handoff = std::sync::Arc::clone(&self.update_handoff);
+        let etag = self.update_etag.clone();
+        let cached = self.update_available.clone();
         *shared.lock().unwrap_or_else(|e| e.into_inner()) = UpdateUi::Checking;
         std::thread::spawn(move || {
-            let result = rivulet_updater::check_for_update(env!("CARGO_PKG_VERSION"));
+            let version = env!("CARGO_PKG_VERSION");
+            let result = rivulet_updater::check_for_update(version, etag.as_deref());
             let state = match result {
-                Ok(None) => UpdateUi::UpToDate,
-                Ok(Some(info)) => UpdateUi::Available(info),
+                Ok(outcome) => {
+                    let (state, available, next_etag) =
+                        resolve_update_check(outcome, cached, etag.as_deref(), version);
+                    *handoff.lock().unwrap_or_else(|e| e.into_inner()) = Some(UpdateHandoff {
+                        etag: next_etag,
+                        available,
+                    });
+                    state
+                }
+                // A failed check keeps the cache: one bad request must not
+                // throw away the release the user was already offered.
                 Err(e) => UpdateUi::Error(e.to_string()),
             };
             *shared.lock().unwrap_or_else(|e| e.into_inner()) = state;
@@ -109,11 +127,17 @@ impl RivuletApp {
     /// A check that failed, is still running, or found nothing shows nothing:
     /// the startup check must not nag. A click opens Settings and asks it to
     /// scroll to the Updates section — no modal, no download, no install.
-    /// Split out so a kittest can render it without the rest of the frame.
+    /// Drawn last in the menu bar, so the right-to-left layout puts it at the
+    /// bar's right edge, clear of the menus for any window width.
     pub(crate) fn draw_update_hint(&mut self, ui: &mut egui::Ui) {
         let UpdateUi::Available(info) = self.update_ui_snapshot() else {
             return;
         };
+        // A skipped version stays quiet until a newer release appears. The
+        // Settings section still offers it, so the skip is not a dead end.
+        if self.update_skipped_version.as_deref() == Some(info.version.as_str()) {
+            return;
+        }
         let colors = theme::StatusColors::for_ui(ui);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let label = self.tr_fmt("update_hint_top_bar", std::slice::from_ref(&info.version));
@@ -121,12 +145,19 @@ impl RivuletApp {
             let response = ui
                 .add(
                     egui::Button::new(egui::RichText::new(label).color(colors.warning))
-                        .frame(false),
+                        .frame(false)
+                        // A prerelease tag is long: in a narrow window it must be
+                        // cut at the menus, not drawn over them.
+                        .truncate(),
                 )
                 .on_hover_text(hover);
             if response.clicked() {
                 self.view = AppView::Settings;
                 self.settings_scroll_updates = true;
+                // Updates lives in the Advanced group, which starts folded:
+                // without this the click lands on a page that has no Updates
+                // section to scroll to.
+                self.settings_groups.set_open(SettingsGroup::Advanced, true);
             }
         });
     }
@@ -147,7 +178,7 @@ impl RivuletApp {
             UpdateUi::Available(info) => {
                 ui.colored_label(
                     colors.warning,
-                    self.tr_fmt("update_available", &[info.version]),
+                    self.tr_fmt("update_available", std::slice::from_ref(&info.version)),
                 );
                 if let Some(asset) = &info.asset {
                     ui.label(self.tr_fmt("update_asset_size", &[format_bytes(asset.size)]));
@@ -158,6 +189,20 @@ impl RivuletApp {
                     }
                     ui.hyperlink_to(self.tr("update_release_notes"), &info.html_url);
                 });
+                // Skipping silences the top bar; the download button stays so
+                // the user can still take the release. The undo lives here as
+                // well, because a skipped version has no other way back.
+                if self.update_skipped_version.as_deref() == Some(info.version.as_str()) {
+                    ui.label(self.tr_fmt(
+                        "update_version_skipped",
+                        std::slice::from_ref(&info.version),
+                    ));
+                    if ui.button(self.tr("update_show_skipped_version")).clicked() {
+                        self.update_skipped_version = None;
+                    }
+                } else if ui.button(self.tr("update_skip_version")).clicked() {
+                    self.update_skipped_version = Some(info.version.clone());
+                }
             }
             UpdateUi::Downloading { name, version } => {
                 ui.label(self.tr_fmt("update_downloading", &[name]));
@@ -736,8 +781,38 @@ impl RivuletApp {
         }
     }
 
+    /// Minimum time between automatic update checks.
+    ///
+    /// The check needs no token, so it shares GitHub's unauthenticated rate
+    /// limit, which is counted per IP. A user who restarts the app often would
+    /// spend one request per launch; six hours keeps the hint fresh without
+    /// that. The Settings button ignores this window.
+    const UPDATE_CHECK_MIN_INTERVAL_SECS: u64 = 6 * 60 * 60;
+
+    /// Whether the startup check is due, given the stored time of the last one.
+    ///
+    /// A missing time (first launch, or a blob written before this field) and a
+    /// time in the future both check: a clock that moved back must not pin the
+    /// app to an old check forever.
+    pub(crate) fn startup_update_check_due(&self, now_unix: u64) -> bool {
+        self.update_last_checked_unix == 0
+            || self.update_last_checked_unix > now_unix
+            || now_unix - self.update_last_checked_unix >= Self::UPDATE_CHECK_MIN_INTERVAL_SECS
+    }
+
     /// Handle the queued update actions (check / download / install).
     pub(crate) fn handle_update_actions(&mut self, ctx: egui::Context) {
+        // The worker hands its answer over: only this thread may write the
+        // persisted fields.
+        let handoff = self
+            .update_handoff
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(handoff) = handoff {
+            self.update_etag = handoff.etag;
+            self.update_available = handoff.available;
+        }
         let busy = matches!(
             self.update_ui_snapshot(),
             UpdateUi::Checking | UpdateUi::Downloading { .. } | UpdateUi::Installing(_)
@@ -745,10 +820,17 @@ impl RivuletApp {
 
         if !self.update_auto_checked && !busy {
             self.update_auto_checked = true;
-            self.spawn_update_check(ctx.clone());
+            let now = now_unix();
+            if self.startup_update_check_due(now) {
+                self.update_last_checked_unix = now;
+                self.spawn_update_check(ctx.clone());
+            }
         }
         if self.update_check_clicked && !busy {
             self.update_check_clicked = false;
+            // An explicit check ignores the window and restarts it, so the next
+            // launch right after it does not spend another request.
+            self.update_last_checked_unix = now_unix();
             self.spawn_update_check(ctx.clone());
         }
         if self.update_download_clicked && !busy {
@@ -770,6 +852,10 @@ impl RivuletApp {
     /// Draws the settings view. Moved verbatim out of `update()`
     /// so the view owns its body; the state stays on `RivuletApp`.
     pub(crate) fn draw_settings_view(&mut self, ui: &mut egui::Ui, colors: &theme::StatusColors) {
+        // Spend the hint's scroll request here, not at the Updates header: a
+        // folded group or an active filter may never reach that header, and a
+        // request that survives the frame would fire on a later visit.
+        let scroll_to_updates = std::mem::take(&mut self.settings_scroll_updates);
         // Filter over the four groups: matching groups open
         // and highlight their sections, non-matching groups
         // vanish from the page.
@@ -1464,7 +1550,7 @@ impl RivuletApp {
             }
             ui.small(midi_hint);
             let updates_header = self.settings_section_header(ui, "updates", self.tr("updates"));
-            if std::mem::take(&mut self.settings_scroll_updates) {
+            if scroll_to_updates {
                 ui.scroll_to_rect(updates_header.rect, Some(egui::Align::Center));
             }
             ui.horizontal(|ui| {
@@ -1647,20 +1733,47 @@ impl RivuletApp {
     /// Without the waiting reports a crash that keeps failing is invisible:
     /// only the delivered links would be listed, so the first real failure
     /// would look like nothing happened. The refusal is here because the
-    /// status line above the lists is one-shot.
-    pub(crate) fn draw_crash_upload_reports(&self, ui: &mut egui::Ui) {
+    /// status line above the lists is one-shot. Each pending row carries
+    /// `Try now`, which buys one attempt past the launch's budget.
+    pub(crate) fn draw_crash_upload_reports(&mut self, ui: &mut egui::Ui) {
+        let in_flight = self.crash_upload.in_flight().is_some();
+        let has_transport = self.crash_upload.has_transport();
+        // Owned rows: the button below needs `&mut self`, so the queue must
+        // not stay borrowed while a row is drawn.
         let waiting: Vec<_> = self
             .crash_upload
             .queue()
             .entries()
             .iter()
             .filter(|entry| entry.state != rivulet_core::EntryState::Abandoned)
+            .map(|entry| {
+                (
+                    entry.id.clone(),
+                    entry.title.clone(),
+                    self.crash_upload_waiting_text(entry),
+                    entry.state == rivulet_core::EntryState::Pending,
+                )
+            })
             .collect();
         if !waiting.is_empty() {
             ui.label(self.tr("crash_upload_waiting_list"));
-            for entry in waiting {
-                ui.add(egui::Label::new(entry.title.as_str()).truncate());
-                ui.small(self.crash_upload_waiting_text(entry));
+            for (id, title, text, pending) in &waiting {
+                ui.add(egui::Label::new(title.as_str()).truncate());
+                ui.horizontal(|ui| {
+                    ui.small(text);
+                    // Only a pending report can be sent, only one attempt may
+                    // run, and a build without a transport must not offer the
+                    // button at all: the row text above names the first two.
+                    if *pending && has_transport {
+                        let response = ui.add_enabled(
+                            !in_flight,
+                            egui::Button::new(self.tr("crash_upload_waiting_try_now")),
+                        );
+                        if response.clicked() {
+                            self.crash_upload.retry_now(id, now_unix());
+                        }
+                    }
+                });
             }
         }
         // A report past its month leaves the queue without a decision: its

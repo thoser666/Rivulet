@@ -286,6 +286,50 @@ pub(crate) enum UpdateUi {
     Error(String),
 }
 
+/// What the update worker learned, handed to the UI thread once.
+///
+/// The worker cannot write the persisted fields: it leaves the answer here,
+/// and `handle_update_actions` moves it over.
+#[derive(Debug, Clone)]
+pub(crate) struct UpdateHandoff {
+    /// ETag of the release list for the next `If-None-Match`.
+    pub(crate) etag: Option<String>,
+    /// The release the check offered, kept so a `304` can offer it again.
+    pub(crate) available: Option<rivulet_updater::UpdateInfo>,
+}
+
+/// What a finished check means for the UI, the cache and the next ETag.
+///
+/// A `304` names no release: the answer is the last fetched one, kept only
+/// while it is still newer than this build. It also names no ETag, so the
+/// stored one still describes the list.
+pub(crate) fn resolve_update_check(
+    outcome: rivulet_updater::CheckOutcome,
+    cached: Option<rivulet_updater::UpdateInfo>,
+    sent_etag: Option<&str>,
+    current: &str,
+) -> (
+    UpdateUi,
+    Option<rivulet_updater::UpdateInfo>,
+    Option<String>,
+) {
+    let available = match outcome.update {
+        Some(info) => Some(info),
+        None if outcome.not_modified => cached.filter(|info| info.is_newer_than(current)),
+        None => None,
+    };
+    let etag = if outcome.not_modified {
+        sent_etag.map(str::to_owned)
+    } else {
+        outcome.etag
+    };
+    let state = match &available {
+        Some(info) => UpdateUi::Available(info.clone()),
+        None => UpdateUi::UpToDate,
+    };
+    (state, available, etag)
+}
+
 // --- Main navigation ---
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum AppView {
@@ -2269,6 +2313,23 @@ pub struct RivuletApp {
     update_ui: std::sync::Arc<std::sync::Mutex<UpdateUi>>,
     #[serde(skip)]
     update_auto_checked: bool,
+    /// Unix time of the last update check, startup or manual. Persisted, so a
+    /// restart inside the throttle window does not spend another request on
+    /// GitHub's unauthenticated rate limit.
+    update_last_checked_unix: u64,
+    /// Release the user chose to skip in Settings → Updates. Persisted; the
+    /// top-bar hint stays quiet for exactly this version and returns when a
+    /// newer release appears.
+    update_skipped_version: Option<String>,
+    /// ETag of the last release list, sent as `If-None-Match`: an unchanged
+    /// list answers `304`, which does not count against GitHub's rate limit.
+    update_etag: Option<String>,
+    /// The release the last check offered, kept across launches so a `304`
+    /// can offer it again without a second request.
+    update_available: Option<rivulet_updater::UpdateInfo>,
+    /// The worker's answer, taken once per frame.
+    #[serde(skip)]
+    update_handoff: std::sync::Arc<std::sync::Mutex<Option<UpdateHandoff>>>,
     #[serde(skip)]
     update_check_clicked: bool,
     #[serde(skip)]
@@ -2777,6 +2838,11 @@ impl Default for RivuletApp {
 
             update_ui: std::sync::Arc::new(std::sync::Mutex::new(UpdateUi::default())),
             update_auto_checked: false,
+            update_last_checked_unix: 0,
+            update_skipped_version: None,
+            update_etag: None,
+            update_available: None,
+            update_handoff: std::sync::Arc::new(std::sync::Mutex::new(None)),
             update_check_clicked: false,
             update_download_clicked: false,
             update_install_clicked: false,
@@ -2896,6 +2962,17 @@ struct SceneDeviceEntry {
 /// setting: the report is a bug report for *this* project, and a build of a
 /// fork should still point at the tracker that will act on it.
 const CRASH_REPORT_REPOSITORY: &str = "thoser666/Rivulet";
+
+/// Seconds since the Unix epoch, or 0 if the clock is before it.
+///
+/// Shared by the update check and the crash-upload queue: both stamp "now",
+/// and both must survive a clock that is set before 1970.
+pub(crate) fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
+}
 
 impl RivuletApp {
     // == Multi-track audio routing (issue #154 Phase 2) ==================
@@ -9622,6 +9699,84 @@ impl RivuletApp {
         }
         app
     }
+
+    /// Draw the page body of the active view.
+    ///
+    /// One page, never a mix. The view functions draw unconditionally, so this
+    /// match is the only thing that keeps the pages apart; the `match` also
+    /// makes a new view a compile error instead of a page that never draws.
+    pub(crate) fn draw_active_view(&mut self, ui: &mut egui::Ui, colors: &theme::StatusColors) {
+        match self.view {
+            // Fills the viewport exactly, so `ui()` draws it outside the page's
+            // scroll area.
+            AppView::Live => {}
+            AppView::Record => self.draw_record_view(ui, colors),
+            AppView::Mixer => self.draw_mixer_view(ui, colors),
+            AppView::Scenes => {
+                self.draw_scenes_view(ui, colors);
+                self.draw_source_composition(ui, colors);
+                self.draw_scene_overlay_panel(ui);
+                self.draw_chroma_key_panel(ui);
+                self.draw_browser_source_panel(ui, colors);
+            }
+            AppView::Stream => self.draw_stream_view(ui, colors),
+            AppView::Assistant => self.draw_assistant_view(ui),
+            AppView::Settings => self.draw_settings_view(ui, colors),
+            AppView::Help => self.draw_help_view(ui),
+        }
+    }
+
+    /// The top bar: the app-level menus on the left and the update hint on
+    /// the right.
+    ///
+    /// Split out of [`eframe::App::ui`] so a kittest can render the real
+    /// `Panel::top` + `MenuBar` chrome instead of the hint alone: its place,
+    /// its spacing and its keyboard focus depend on that bar.
+    pub(crate) fn draw_top_bar(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::top("top_panel")
+            .frame(theme::glass_frame(ui))
+            .show(ui, |ui| {
+                egui::MenuBar::new().ui(ui, |ui| {
+                    ui.menu_button(self.tr("file_menu"), |ui| {
+                        if theme::accent_button(ui, self.tr("quit")).clicked() {
+                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    });
+                    ui.menu_button(self.tr("language"), |ui| {
+                        for locale in Locale::all() {
+                            let response =
+                                ui.selectable_label(self.locale == *locale, locale.name());
+                            theme::paint_interaction_stroke(ui, &response);
+                            if response.clicked() {
+                                self.locale = *locale;
+                            }
+                        }
+                    });
+                    // Help -> Crash reports, the OBS path. A panic aborts the
+                    // process, so the upload cannot be offered then; it is
+                    // offered here on the next launch, and only on a click.
+                    ui.menu_button(self.tr("help_menu"), |ui| {
+                        ui.menu_button(self.tr("crash_report_menu"), |ui| {
+                            let crashed = !self.crash_record_pending.is_empty();
+                            let upload = egui::Button::new(self.tr("crash_upload_previous"));
+                            if ui.add_enabled(crashed, upload).clicked() {
+                                self.request_crash_report();
+                            }
+                            if !crashed {
+                                ui.small(self.tr("crash_upload_none"));
+                            }
+                            ui.separator();
+                            if ui.button(self.tr("crash_report_button")).clicked() {
+                                self.request_crash_report();
+                            }
+                        });
+                    });
+                    // Only a hint: the check runs on the first frame, and
+                    // nothing is downloaded or installed without a click.
+                    self.draw_update_hint(ui);
+                });
+            });
+    }
 }
 
 impl eframe::App for RivuletApp {
@@ -10068,49 +10223,7 @@ impl eframe::App for RivuletApp {
 
         self.update_recording_preview(ctx);
 
-        egui::Panel::top("top_panel")
-            .frame(theme::glass_frame(ui))
-            .show(ui, |ui| {
-                egui::MenuBar::new().ui(ui, |ui| {
-                    ui.menu_button(self.tr("file_menu"), |ui| {
-                        if theme::accent_button(ui, self.tr("quit")).clicked() {
-                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                        }
-                    });
-                    ui.menu_button(self.tr("language"), |ui| {
-                        for locale in Locale::all() {
-                            let response =
-                                ui.selectable_label(self.locale == *locale, locale.name());
-                            theme::paint_interaction_stroke(ui, &response);
-                            if response.clicked() {
-                                self.locale = *locale;
-                            }
-                        }
-                    });
-                    // Help -> Crash reports, the OBS path. A panic aborts the
-                    // process, so the upload cannot be offered then; it is
-                    // offered here on the next launch, and only on a click.
-                    ui.menu_button(self.tr("help_menu"), |ui| {
-                        ui.menu_button(self.tr("crash_report_menu"), |ui| {
-                            let crashed = !self.crash_record_pending.is_empty();
-                            let upload = egui::Button::new(self.tr("crash_upload_previous"));
-                            if ui.add_enabled(crashed, upload).clicked() {
-                                self.request_crash_report();
-                            }
-                            if !crashed {
-                                ui.small(self.tr("crash_upload_none"));
-                            }
-                            ui.separator();
-                            if ui.button(self.tr("crash_report_button")).clicked() {
-                                self.request_crash_report();
-                            }
-                        });
-                    });
-                    // Only a hint: the check runs on the first frame, and
-                    // nothing is downloaded or installed without a click.
-                    self.draw_update_hint(ui);
-                });
-            });
+        self.draw_top_bar(ui);
 
         egui::Panel::left("nav_panel")
             .resizable(false)
@@ -10173,9 +10286,6 @@ impl eframe::App for RivuletApp {
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    // Hotkey hints (only on the Record view)
-                    self.draw_record_view(ui, &colors);
-
                     #[cfg(target_os = "linux")]
                     {
                         self.drain_linux_frames();
@@ -10214,41 +10324,8 @@ impl eframe::App for RivuletApp {
                         }
                     }
 
-                    // Multi-track audio routing matrix (issue #154 Phase 2):
-                    // the Mixer view is the one place with the full matrix.
-                    self.draw_mixer_view(ui, &colors);
-
-                    // Scenes: list, switching, add/rename/remove
-                    if self.view == AppView::Scenes {
-                        self.draw_scenes_view(ui, &colors);
-                    }
-                    if self.view == AppView::Scenes {
-                        self.draw_source_composition(ui, &colors);
-                        self.draw_scene_overlay_panel(ui);
-                        self.draw_chroma_key_panel(ui);
-                        self.draw_browser_source_panel(ui, &colors);
-                    }
-
-                    // Streaming controls are implemented in M3 and must not render
-                    // the generic planned-section placeholder. The Stream view is
-                    // the Meld-style broadcast workspace: chat dock, stream
-                    // status and compact audio all live on this single page.
-                    if self.view == AppView::Stream {
-                        self.draw_stream_view(ui, &colors);
-                    }
-                    if self.view == AppView::Help {
-                        self.draw_help_view(ui);
-                    }
-
-                    // Placeholder views (still-planned milestones)
-                    if self.view == AppView::Assistant {
-                        self.draw_assistant_view(ui);
-                    }
-
-                    // Settings: four collapsible groups (recording, streaming,
-                    // signals, then the rarely touched settings) instead of one
-                    // flat column.
-                    self.draw_settings_view(ui, &colors);
+                    // The body of the active view: exactly one page, never a mix.
+                    self.draw_active_view(ui, &colors);
 
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 0.0;
@@ -19718,53 +19795,216 @@ type = {{ kind = "ui_panel", entry_point = "plugin.wasm" }}
         }
     }
 
+    /// The startup check is throttled: a launch right after a check must not
+    /// spend another request on GitHub's unauthenticated rate limit.
+    #[test]
+    fn the_startup_update_check_waits_between_checks() {
+        let now = 1_800_000_000_u64;
+        let mut app = RivuletApp::default();
+        assert!(
+            app.startup_update_check_due(now),
+            "a first launch must check"
+        );
+
+        app.update_last_checked_unix = now - 60 * 60;
+        assert!(
+            !app.startup_update_check_due(now),
+            "one hour after a check, a launch must not check again"
+        );
+
+        app.update_last_checked_unix = now - 6 * 60 * 60 + 1;
+        assert!(
+            !app.startup_update_check_due(now),
+            "one second before the window ends, the check must still wait"
+        );
+
+        app.update_last_checked_unix = now - 6 * 60 * 60;
+        assert!(
+            app.startup_update_check_due(now),
+            "six hours after the last check, a launch checks again"
+        );
+
+        app.update_last_checked_unix = now + 60;
+        assert!(
+            app.startup_update_check_due(now),
+            "a stored time in the future must not block the check forever"
+        );
+    }
+
+    #[test]
+    fn the_last_update_check_time_survives_a_restart() {
+        let mut app = RivuletApp {
+            update_last_checked_unix: 1_800_000_000,
+            ..Default::default()
+        };
+        let mut storage = MemoryStorage::default();
+        eframe::App::save(&mut app, &mut storage);
+
+        let restored = RivuletApp::restore_from_storage(Some(&storage))
+            .expect("persisted app state must be restored");
+        assert_eq!(
+            restored.update_last_checked_unix, 1_800_000_000,
+            "the throttle must survive a restart, or every launch checks again"
+        );
+    }
+
+    /// A `304` names no release: the last offer must come back while it is
+    /// still newer, and the stored ETag stays for the next request.
+    #[test]
+    fn a_not_modified_answer_comes_from_the_last_offer() {
+        let outcome = |update, not_modified| rivulet_updater::CheckOutcome {
+            update,
+            not_modified,
+            etag: None,
+        };
+        let newer = available_update();
+
+        // A 304 with a cached release that is still newer: offer it again.
+        let (state, available, etag) = resolve_update_check(
+            outcome(None, true),
+            Some(newer.clone()),
+            Some("\"v1\""),
+            "0.65.0",
+        );
+        assert_eq!(state, UpdateUi::Available(newer.clone()));
+        assert_eq!(available, Some(newer.clone()));
+        assert_eq!(
+            etag.as_deref(),
+            Some("\"v1\""),
+            "a 304 names no ETag, so the stored one must stay"
+        );
+
+        // A 304 after the cached release was installed: nothing to offer.
+        let (state, available, _) = resolve_update_check(
+            outcome(None, true),
+            Some(newer.clone()),
+            Some("\"v1\""),
+            "0.66.0",
+        );
+        assert_eq!(state, UpdateUi::UpToDate);
+        assert!(
+            available.is_none(),
+            "a cached release must not come back once it is installed"
+        );
+
+        // A 200 without a newer release clears the cache.
+        let (state, available, etag) =
+            resolve_update_check(outcome(None, false), Some(newer), None, "0.65.0");
+        assert_eq!(state, UpdateUi::UpToDate);
+        assert!(available.is_none());
+        assert!(etag.is_none());
+    }
+
+    #[test]
+    fn the_stored_etag_and_offer_survive_a_restart() {
+        let mut app = RivuletApp {
+            update_etag: Some("\"v1\"".to_owned()),
+            update_available: Some(available_update()),
+            ..Default::default()
+        };
+        let mut storage = MemoryStorage::default();
+        eframe::App::save(&mut app, &mut storage);
+
+        let restored = RivuletApp::restore_from_storage(Some(&storage))
+            .expect("persisted app state must be restored");
+        assert_eq!(
+            restored.update_etag.as_deref(),
+            Some("\"v1\""),
+            "a 304 needs the ETag that was stored with the last check"
+        );
+        assert_eq!(
+            restored.update_available,
+            Some(available_update()),
+            "a 304 can only answer from the offer that survived the restart"
+        );
+    }
+
+    /// A skipped version must silence the hint, but only for itself: a newer
+    /// release must show again.
+    #[test]
+    fn a_skipped_version_keeps_the_top_bar_quiet() {
+        use egui_kittest::kittest::Queryable;
+
+        let hint_shown = |skipped: Option<&str>| {
+            let mut app = app_with_update(UpdateUi::Available(available_update()));
+            app.update_skipped_version = skipped.map(str::to_owned);
+            let mut harness = egui_kittest::Harness::new_ui_state(
+                |ui: &mut egui::Ui, app: &mut RivuletApp| app.draw_top_bar(ui),
+                app,
+            );
+            harness.set_size(egui::vec2(1024.0, 300.0));
+            harness.run();
+            harness.run();
+            harness.root().query_by_label("Update 0.66.0").is_some()
+        };
+        assert!(hint_shown(None), "an offered release must show the hint");
+        assert!(
+            !hint_shown(Some("0.66.0")),
+            "a skipped version must stay quiet in the top bar"
+        );
+        assert!(
+            hint_shown(Some("0.65.0")),
+            "an older skip must not hide a newer release"
+        );
+    }
+
+    #[test]
+    fn the_updates_section_can_skip_and_restore_the_offered_version() {
+        use egui_kittest::kittest::Queryable;
+
+        let mut app = app_with_update(UpdateUi::Available(available_update()));
+        app.view = AppView::Settings;
+        app.settings_groups.set_open(SettingsGroup::Advanced, true);
+        let mut harness = egui_kittest::Harness::new_ui_state(
+            |ui: &mut egui::Ui, app: &mut RivuletApp| {
+                let colors = crate::theme::StatusColors::for_ui(ui);
+                app.draw_settings_view(ui, &colors);
+            },
+            app,
+        );
+        harness.set_size(egui::vec2(1000.0, 4000.0));
+        harness.run();
+        harness.root().get_by_label("Skip this version").click();
+        harness.run();
+        harness.run();
+        assert_eq!(
+            harness.state().update_skipped_version.as_deref(),
+            Some("0.66.0"),
+            "the Settings button must remember the skipped version"
+        );
+
+        harness.root().get_by_label("Show it again").click();
+        harness.run();
+        harness.run();
+        assert_eq!(
+            harness.state().update_skipped_version,
+            None,
+            "the undo must clear the skipped version"
+        );
+    }
+
+    #[test]
+    fn the_skipped_version_survives_a_restart() {
+        let mut app = RivuletApp {
+            update_skipped_version: Some("0.66.0".to_owned()),
+            ..Default::default()
+        };
+        let mut storage = MemoryStorage::default();
+        eframe::App::save(&mut app, &mut storage);
+
+        let restored = RivuletApp::restore_from_storage(Some(&storage))
+            .expect("persisted app state must be restored");
+        assert_eq!(
+            restored.update_skipped_version.as_deref(),
+            Some("0.66.0"),
+            "a skip must survive a restart, or the hint returns every launch"
+        );
+    }
+
     fn app_with_update(state: UpdateUi) -> RivuletApp {
         let app = RivuletApp::default();
         *app.update_ui.lock().unwrap_or_else(|e| e.into_inner()) = state;
         app
-    }
-
-    #[test]
-    fn the_top_bar_hint_names_an_available_update() {
-        use egui_kittest::kittest::Queryable;
-
-        let app = app_with_update(UpdateUi::Available(available_update()));
-        let mut harness = egui_kittest::Harness::new_ui_state(
-            |ui: &mut egui::Ui, app: &mut RivuletApp| app.draw_update_hint(ui),
-            app,
-        );
-        harness.set_size(egui::vec2(600.0, 80.0));
-        harness.run();
-        assert!(
-            harness.root().query_by_label("Update 0.66.0").is_some(),
-            "a known newer release needs a visible hint"
-        );
-    }
-
-    #[test]
-    fn the_top_bar_hint_opens_settings_updates() {
-        use egui_kittest::kittest::Queryable;
-
-        let app = app_with_update(UpdateUi::Available(available_update()));
-        let opened = std::sync::Arc::new(std::sync::Mutex::new(None));
-        let probe = std::sync::Arc::clone(&opened);
-        let mut harness = egui_kittest::Harness::new_ui_state(
-            move |ui: &mut egui::Ui, app: &mut RivuletApp| {
-                app.draw_update_hint(ui);
-                *probe.lock().unwrap_or_else(|e| e.into_inner()) =
-                    Some((app.view, app.settings_scroll_updates));
-            },
-            app,
-        );
-        harness.set_size(egui::vec2(600.0, 80.0));
-        harness.run();
-        harness.root().get_by_label("Update 0.66.0").click();
-        harness.run();
-        assert_eq!(
-            *opened.lock().unwrap_or_else(|e| e.into_inner()),
-            Some((AppView::Settings, true)),
-            "a click must open Settings and ask it to scroll to Updates"
-        );
     }
 
     #[test]
@@ -19788,6 +20028,296 @@ type = {{ kind = "ui_panel", entry_point = "plugin.wasm" }}
                 harness.root().query_by_label("Update 0.66.0").is_none(),
                 "only an available update may show the hint"
             );
+        }
+    }
+    /// The hint must sit at the right edge of the real top bar, clear of the
+    /// menus, on the menus' row and without growing the bar. Rendered through
+    /// `draw_top_bar`, so `Panel::top` + `MenuBar` do the layout.
+    #[test]
+    fn the_top_bar_hint_sits_at_the_right_edge_of_the_bar() {
+        use egui_kittest::kittest::Queryable;
+
+        for width in [1280.0_f32, 800.0, 480.0] {
+            let app = app_with_update(UpdateUi::Available(available_update()));
+            let mut harness = egui_kittest::Harness::new_ui_state(
+                |ui: &mut egui::Ui, app: &mut RivuletApp| app.draw_top_bar(ui),
+                app,
+            );
+            harness.set_size(egui::vec2(width, 300.0));
+            harness.run();
+            harness.run();
+            let hint = harness.root().get_by_label("Update 0.66.0").rect();
+            let help = harness.root().get_by_label("Help").rect();
+            assert!(
+                hint.left() > help.right() + 4.0,
+                "at {width} px the hint starts at {} and covers the menus: {hint:?} vs {help:?}",
+                hint.left()
+            );
+            assert!(
+                (hint.right() - (width - 16.0)).abs() <= 1.0,
+                "at {width} px the hint must end at the bar's right padding, got {hint:?}"
+            );
+            assert!(
+                (hint.center().y - help.center().y).abs() <= 1.0,
+                "the hint must share the menus' row: {hint:?} vs {help:?}"
+            );
+            assert_eq!(
+                hint.height(),
+                help.height(),
+                "the hint must not make the menu row taller"
+            );
+        }
+    }
+
+    /// The bar height and the menus' place must not depend on the hint.
+    #[test]
+    fn the_top_bar_hint_does_not_move_the_menus() {
+        use egui_kittest::kittest::Queryable;
+
+        let menu_rects = |state: UpdateUi| {
+            let app = app_with_update(state);
+            let mut harness = egui_kittest::Harness::new_ui_state(
+                |ui: &mut egui::Ui, app: &mut RivuletApp| app.draw_top_bar(ui),
+                app,
+            );
+            harness.set_size(egui::vec2(1024.0, 300.0));
+            harness.run();
+            harness.run();
+            (
+                harness.root().get_by_label("File").rect(),
+                harness.root().get_by_label("Help").rect(),
+            )
+        };
+        assert_eq!(
+            menu_rects(UpdateUi::Available(available_update())),
+            menu_rects(UpdateUi::Idle),
+            "the hint must not change the menu row's place or the bar's height"
+        );
+    }
+
+    /// A prerelease tag is long. In a narrow window it must be cut at the
+    /// menus, not drawn over them.
+    #[test]
+    fn a_long_version_tag_never_lands_on_the_menus() {
+        use egui_kittest::kittest::Queryable;
+
+        let mut info = available_update();
+        info.version = "0.66.0-alpha.55+build.20261209123456".to_owned();
+        let label = format!("Update {}", info.version);
+        for width in [480.0_f32, 320.0, 260.0] {
+            let app = app_with_update(UpdateUi::Available(info.clone()));
+            let mut harness = egui_kittest::Harness::new_ui_state(
+                |ui: &mut egui::Ui, app: &mut RivuletApp| app.draw_top_bar(ui),
+                app,
+            );
+            harness.set_size(egui::vec2(width, 300.0));
+            harness.run();
+            harness.run();
+            let hint = harness.root().get_by_label(&label).rect();
+            let help = harness.root().get_by_label("Help").rect();
+            assert!(
+                hint.left() > help.right(),
+                "at {width} px a long tag starts at {} and covers the menus: {hint:?} vs {help:?}",
+                hint.left()
+            );
+            assert!(
+                hint.right() <= width - 15.0,
+                "at {width} px the hint must stay inside the bar, got {hint:?}"
+            );
+        }
+    }
+
+    /// The scroll request is spent at the start of the Settings draw, so a
+    /// folded group cannot leave it armed for a later visit.
+    #[test]
+    fn the_updates_scroll_request_is_consumed_at_the_start_of_the_view() {
+        use egui_kittest::kittest::Queryable;
+
+        let app = RivuletApp {
+            settings_scroll_updates: true,
+            ..Default::default()
+        };
+        assert!(
+            !app.settings_groups.is_open(SettingsGroup::Advanced),
+            "Advanced, which holds Updates, starts folded"
+        );
+        let consumed = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let probe = std::sync::Arc::clone(&consumed);
+        let mut harness = egui_kittest::Harness::new_ui_state(
+            move |ui: &mut egui::Ui, app: &mut RivuletApp| {
+                let colors = crate::theme::StatusColors::for_ui(ui);
+                app.draw_settings_view(ui, &colors);
+                *probe.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(app.settings_scroll_updates);
+            },
+            app,
+        );
+        harness.set_size(egui::vec2(1000.0, 900.0));
+        harness.run();
+        assert_eq!(
+            *consumed.lock().unwrap_or_else(|e| e.into_inner()),
+            Some(false),
+            "a folded Updates section must not keep the scroll request armed"
+        );
+        assert!(
+            harness.root().query_by_label("Updates").is_none(),
+            "the folded group draws no Updates header"
+        );
+    }
+
+    /// A click on the hint must land on a Settings page that really shows
+    /// Updates: the group is open, so the section and its button are drawn.
+    #[test]
+    fn a_hint_click_shows_the_updates_section() {
+        use egui_kittest::kittest::Queryable;
+
+        let app = app_with_update(UpdateUi::Available(available_update()));
+        let mut harness = egui_kittest::Harness::new_ui_state(
+            |ui: &mut egui::Ui, app: &mut RivuletApp| {
+                app.draw_top_bar(ui);
+                if app.view == AppView::Settings {
+                    let colors = crate::theme::StatusColors::for_ui(ui);
+                    app.draw_settings_view(ui, &colors);
+                }
+            },
+            app,
+        );
+        harness.set_size(egui::vec2(1000.0, 4000.0));
+        harness.run();
+        harness.run();
+        assert!(
+            harness.root().query_by_label("Check for updates").is_none(),
+            "no Settings page before the click"
+        );
+
+        harness.root().get_by_label("Update 0.66.0").click();
+        harness.run();
+        harness.run();
+        assert!(
+            harness.root().query_by_label("Check for updates").is_some(),
+            "the click must show a Settings page with the Updates section"
+        );
+    }
+
+    /// The hint must answer a click at its place inside the real top bar.
+    #[test]
+    fn the_top_bar_hint_answers_a_click_in_the_bar() {
+        use egui_kittest::kittest::Queryable;
+
+        let app = app_with_update(UpdateUi::Available(available_update()));
+        let opened = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let probe = std::sync::Arc::clone(&opened);
+        let mut harness = egui_kittest::Harness::new_ui_state(
+            move |ui: &mut egui::Ui, app: &mut RivuletApp| {
+                app.draw_top_bar(ui);
+                *probe.lock().unwrap_or_else(|e| e.into_inner()) = Some((
+                    app.view,
+                    app.settings_scroll_updates,
+                    app.settings_groups.is_open(SettingsGroup::Advanced),
+                ));
+            },
+            app,
+        );
+        harness.set_size(egui::vec2(1024.0, 300.0));
+        harness.run();
+        harness.run();
+        harness.root().get_by_label("Update 0.66.0").click();
+        harness.run();
+        assert_eq!(
+            *opened.lock().unwrap_or_else(|e| e.into_inner()),
+            Some((AppView::Settings, true, true)),
+            "a click in the bar must open Settings and ask it to scroll to Updates"
+        );
+    }
+
+    /// Tab must reach the hint inside the real top bar, and Enter must open
+    /// Settings: the hint is not mouse-only.
+    #[test]
+    fn the_top_bar_hint_is_reachable_by_keyboard() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+
+        let app = app_with_update(UpdateUi::Available(available_update()));
+        let opened = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let probe = std::sync::Arc::clone(&opened);
+        let mut harness = egui_kittest::Harness::new_ui_state(
+            move |ui: &mut egui::Ui, app: &mut RivuletApp| {
+                app.draw_top_bar(ui);
+                *probe.lock().unwrap_or_else(|e| e.into_inner()) = Some((
+                    app.view,
+                    app.settings_scroll_updates,
+                    app.settings_groups.is_open(SettingsGroup::Advanced),
+                ));
+            },
+            app,
+        );
+        harness.set_size(egui::vec2(1024.0, 300.0));
+        harness.run();
+        harness.run();
+        let mut reached = false;
+        for _ in 0..8 {
+            harness.key_press(egui::Key::Tab);
+            harness.run();
+            let focused = harness
+                .root()
+                .get_by_label("Update 0.66.0")
+                .accesskit_node()
+                .is_focused();
+            if focused {
+                reached = true;
+                break;
+            }
+        }
+        assert!(reached, "Tab must reach the update hint in the top bar");
+        harness.key_press(egui::Key::Enter);
+        harness.run();
+        assert_eq!(
+            *opened.lock().unwrap_or_else(|e| e.into_inner()),
+            Some((AppView::Settings, true, true)),
+            "Enter on the focused hint must open Settings and scroll to Updates"
+        );
+    }
+    /// Only the active view's page may draw. The views split once dropped
+    /// the gates, and Record, Mixer and Settings were drawn on every page.
+    #[test]
+    fn only_the_active_view_draws_its_page() {
+        use egui_kittest::kittest::Queryable;
+
+        // Markers that only one page can produce: the Record page's hotkey
+        // line and the Settings page's NDI section.
+        let page_markers = |view: AppView| {
+            let app = RivuletApp {
+                view,
+                ..Default::default()
+            };
+            let mut harness = egui_kittest::Harness::new_ui_state(
+                |ui: &mut egui::Ui, app: &mut RivuletApp| {
+                    let colors = crate::theme::StatusColors::for_ui(ui);
+                    app.draw_active_view(ui, &colors);
+                },
+                app,
+            );
+            harness.set_size(egui::vec2(1000.0, 900.0));
+            harness.run();
+            (
+                harness
+                    .root()
+                    .query_by_label_contains("Hotkeys: ")
+                    .is_some(),
+                harness.root().query_by_label("NDI output (LAN)").is_some(),
+            )
+        };
+
+        for view in AppView::all() {
+            let (record, settings) = page_markers(*view);
+            let only_on = |drawn: bool, home: AppView, label: &str| {
+                assert_eq!(
+                    drawn,
+                    *view == home,
+                    "the {label} page belongs on {home:?}, but {view:?} drew it: {drawn}"
+                );
+            };
+            only_on(record, AppView::Record, "Record");
+            only_on(settings, AppView::Settings, "Settings");
         }
     }
 }

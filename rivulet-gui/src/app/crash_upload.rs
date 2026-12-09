@@ -23,7 +23,7 @@ use rivulet_core::{
     Consent, CrashEnvelope, CrashUploadTransport, Enqueue, EntryState, UploadOutcome, UploadQueue,
 };
 
-use super::RivuletApp;
+use super::{now_unix, RivuletApp};
 
 /// One finished attempt, handed from the worker thread to the UI thread.
 struct Attempt {
@@ -215,6 +215,39 @@ impl CrashUploadHost {
         self.save();
     }
 
+    /// The Settings "Try now" button: one attempt for `id`, right now.
+    ///
+    /// The clicked row starts, not the oldest due report: `start_due` would
+    /// send another report and spend the freed launch attempt on it. The
+    /// in-flight guard stays, and without a transport nothing is spent: a
+    /// click that cannot act must not change the queue.
+    pub(crate) fn retry_now(&mut self, id: &str, now_unix: u64) {
+        if self.in_flight.is_some() || self.transport.is_none() {
+            return;
+        }
+        if !self.queue.retry_now(id, now_unix) {
+            return;
+        }
+        self.save();
+        let Some(transport) = self.transport.clone() else {
+            return;
+        };
+        let Some(entry) = self
+            .queue
+            .entries()
+            .iter()
+            .find(|entry| entry.id == id && entry.state == EntryState::Pending)
+        else {
+            // `retry_now` only says yes for a pending entry, so this is a
+            // queue that changed underneath the click: keep the budget free
+            // for the next frame instead of starting a report that is gone.
+            return;
+        };
+        let envelope = entry.envelope();
+        let id = entry.id.clone();
+        self.start(envelope, id, now_unix, transport);
+    }
+
     /// Advance the host once per frame: poll the worker, offer the next
     /// dialog and start the next due attempt, at most one in flight.
     pub(crate) fn pump(&mut self, now_unix: u64) {
@@ -376,10 +409,6 @@ impl CrashUploadHost {
     }
 
     /// Start one attempt for the oldest due entry, at most one at a time.
-    ///
-    /// The attempt runs on its own thread (the `chat_info_rx` precedent): the
-    /// UI thread only starts it and polls the result, so the frame loop never
-    /// blocks on network I/O.
     fn start_due(&mut self, now_unix: u64) {
         if self.in_flight.is_some() {
             return;
@@ -392,6 +421,19 @@ impl CrashUploadHost {
         };
         let envelope = entry.envelope();
         let id = entry.id.clone();
+        self.start(envelope, id, now_unix, transport);
+    }
+
+    /// Run one attempt on its own thread (the `chat_info_rx` precedent): the
+    /// UI thread only starts it and polls the result, so the frame loop never
+    /// blocks on network I/O.
+    fn start(
+        &mut self,
+        envelope: CrashEnvelope,
+        id: String,
+        now_unix: u64,
+        transport: SharedTransport,
+    ) {
         let attempt_id = id.clone();
         let (tx, rx) = mpsc::channel();
         let spawned = std::thread::Builder::new()
@@ -650,14 +692,6 @@ impl RivuletApp {
     }
 }
 
-/// Seconds since the Unix epoch, or 0 if the clock is before it.
-fn now_unix() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_secs())
-        .unwrap_or(0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -740,6 +774,9 @@ mod tests {
     /// A transport that never answers until the test releases it.
     struct HangingTransport {
         release: Arc<AtomicBool>,
+        /// Attempts the host asked for, so a test can see a click that starts
+        /// no second request.
+        calls: Arc<AtomicUsize>,
     }
 
     impl HangingTransport {
@@ -748,6 +785,7 @@ mod tests {
             (
                 Self {
                     release: release.clone(),
+                    calls: Arc::new(AtomicUsize::new(0)),
                 },
                 release,
             )
@@ -756,6 +794,7 @@ mod tests {
 
     impl CrashUploadTransport for HangingTransport {
         fn upload(&mut self, _envelope: &CrashEnvelope) -> UploadOutcome {
+            self.calls.fetch_add(1, Ordering::SeqCst);
             while !self.release.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(1));
             }
@@ -809,6 +848,198 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         panic!("the crash-upload worker did not finish the attempt");
+    }
+
+    /// A host whose launch already spent all three attempts on one queued
+    /// report, with a fake transport that always asks for a retry.
+    ///
+    /// Returns the scratch dir (keep it alive), the host, the transport's call
+    /// counter and the queued report's id. The report is due again by the real
+    /// clock, so the row shows the spent budget, not a backoff time.
+    fn spent_launch(name: &str) -> (TempDir, CrashUploadHost, Arc<AtomicUsize>, String) {
+        let now = now_unix();
+        let (dir, mut host) = host(name);
+        let calls = Arc::new(AtomicUsize::new(0));
+        host.install_transport(Box::new(FakeTransport::new(
+            &calls,
+            UploadOutcome::Retry { after: None },
+        )));
+        let base = now.saturating_sub(10_000);
+        let mut report = envelope("boom");
+        report.created_unix = base;
+        let id = report.id.clone();
+        assert_eq!(host.offer(report), Enqueue::Queued);
+        host.pump(base);
+        host.accept(&id, base);
+        let mut at = base;
+        for step in 0..rivulet_core::crash_upload::MAX_ATTEMPTS_PER_LAUNCH {
+            loop {
+                host.pump(at);
+                if host.take_event().is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            at += if step == 0 { 40 } else { 200 };
+        }
+        assert!(host.queue().launch_budget_spent());
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert!(
+            host.queue().entries()[0].is_due(now),
+            "the fixture must be due, so the row shows the spent budget"
+        );
+        assert!(
+            host.queue().due(now).is_none(),
+            "the spent budget must block a start"
+        );
+        (dir, host, calls, id)
+    }
+
+    /// A spent launch still gets one attempt from the waiting row.
+    #[test]
+    fn the_waiting_row_offers_one_attempt_after_the_budget_is_spent() {
+        let (dir, busy, calls, id) = spent_launch("try-now");
+        let app = RivuletApp {
+            crash_upload: busy,
+            ..Default::default()
+        };
+        let mut harness = egui_kittest::Harness::new_ui_state(
+            |ui: &mut egui::Ui, app: &mut RivuletApp| app.draw_crash_upload_reports(ui),
+            app,
+        );
+        harness.set_size(egui::vec2(900.0, 400.0));
+        harness.run();
+        assert!(
+            harness.root().query_by_label("Try now").is_some(),
+            "a spent launch must offer the attempt in the row"
+        );
+        harness.root().get_by_label("Try now").click();
+        harness.run();
+        assert_eq!(
+            harness.state().crash_upload.in_flight(),
+            Some(id.as_str()),
+            "the click must start an attempt at once"
+        );
+        for _ in 0..1_000 {
+            if calls.load(Ordering::SeqCst) >= 4 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            4,
+            "the click must start exactly one attempt"
+        );
+        drop(dir);
+    }
+
+    /// A click on one row must start that report, not the oldest due one:
+    /// `start_due` would send the older report and spend the freed attempt on
+    /// it.
+    #[test]
+    fn retry_now_starts_the_report_it_was_pressed_on() {
+        let now = now_unix();
+        let (dir, mut host, _calls, first_id) = spent_launch("try-now-second");
+
+        // A second waiting report, newer than the first, so two rows exist.
+        let mut second = envelope("other");
+        second.created_unix = now;
+        let second_id = second.id.clone();
+        assert_eq!(host.offer(second), Enqueue::Queued);
+        host.pump(now);
+        host.accept(&second_id, now);
+        assert_eq!(
+            host.in_flight(),
+            None,
+            "the spent budget blocks every start"
+        );
+
+        host.retry_now(&second_id, now);
+
+        assert_eq!(
+            host.in_flight(),
+            Some(second_id.as_str()),
+            "the click must start its own row, not the older {first_id}"
+        );
+        drop(dir);
+    }
+
+    /// Without a transport the row must not offer the button: a click that
+    /// cannot act is a promise the build does not keep.
+    #[test]
+    fn the_waiting_row_hides_try_now_without_a_transport() {
+        let now = now_unix();
+        let (dir, mut host) = host("try-now-no-transport");
+        let mut report = envelope("boom");
+        report.created_unix = now;
+        let id = report.id.clone();
+        assert_eq!(host.offer(report), Enqueue::Queued);
+        // No transport: no dialog is offered, so approve the report directly.
+        host.accept(&id, now);
+        assert_eq!(host.in_flight(), None);
+
+        let app = RivuletApp {
+            crash_upload: host,
+            ..Default::default()
+        };
+        let mut harness = egui_kittest::Harness::new_ui_state(
+            |ui: &mut egui::Ui, app: &mut RivuletApp| app.draw_crash_upload_reports(ui),
+            app,
+        );
+        harness.set_size(egui::vec2(900.0, 400.0));
+        harness.run();
+        assert!(
+            harness.root().query_by_label("Try now").is_none(),
+            "a build without a transport must not offer the attempt"
+        );
+        drop(dir);
+    }
+
+    /// The in-flight guard, directly: a click during an attempt must change
+    /// nothing, so it cannot free an attempt that never starts.
+    #[test]
+    fn retry_now_does_nothing_while_an_attempt_is_in_flight() {
+        let now = now_unix();
+        let (dir, mut holding) = host("try-now-guard");
+        let (transport, release) = HangingTransport::hanging();
+        let calls = Arc::clone(&transport.calls);
+        holding.install_transport(Box::new(transport));
+        let mut report = envelope("boom");
+        report.created_unix = now;
+        let id = report.id.clone();
+        assert_eq!(holding.offer(report), Enqueue::Queued);
+        holding.pump(now);
+        holding.accept(&id, now);
+        assert_eq!(holding.in_flight(), Some(id.as_str()));
+        // The worker counts the request when it enters `upload`: wait for
+        // that, so "still one request" means something.
+        for _ in 0..1_000 {
+            if calls.load(Ordering::SeqCst) >= 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // The whole queue, not two fields: a freed attempt, a moved backoff
+        // or a changed state must all show up as a difference.
+        let queue_before = format!("{:?}", holding.queue().entries());
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "one request is running");
+
+        holding.retry_now(&id, now + 10);
+
+        assert_eq!(
+            format!("{:?}", holding.queue().entries()),
+            queue_before,
+            "a click must leave the queue untouched while an attempt runs"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "a click must not start a second request"
+        );
+        assert_eq!(holding.in_flight(), Some(id.as_str()));
+        release.store(true, Ordering::SeqCst);
+        drop(dir);
     }
 
     #[test]
@@ -1379,39 +1610,8 @@ mod tests {
         release.store(true, Ordering::SeqCst);
         drop(dir);
 
-        // The launch made its three attempts, and the entry is due again
-        // after its backoff: the next start has to try, not this one.
-        let (dir, mut busy) = host("budget-row");
-        busy.install_transport(Box::new(FakeTransport::new(
-            &Arc::new(AtomicUsize::new(0)),
-            UploadOutcome::Retry { after: None },
-        )));
-        let base = now.saturating_sub(10_000);
-        let mut report = envelope("boom");
-        report.created_unix = base;
-        let id = report.id.clone();
-        assert_eq!(busy.offer(report), Enqueue::Queued);
-        busy.pump(base);
-        busy.accept(&id, base);
-        let mut at = base;
-        for step in 0..rivulet_core::crash_upload::MAX_ATTEMPTS_PER_LAUNCH {
-            loop {
-                busy.pump(at);
-                if busy.take_event().is_some() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            at += if step == 0 { 40 } else { 200 };
-        }
-        assert!(busy.queue().launch_budget_spent());
-        assert!(
-            busy.queue()
-                .entries()
-                .first()
-                .is_some_and(|entry| entry.is_due(now)),
-            "the seeded entry must be due again by the real clock"
-        );
+        // The launch made its three attempts: the row names the next start.
+        let (dir, busy, _calls, _id) = spent_launch("budget-row");
         let app = RivuletApp {
             crash_upload: busy,
             ..Default::default()

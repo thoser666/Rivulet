@@ -1,5 +1,28 @@
 ## [Unreleased]
 
+- fix(updater): **a stalled update request gives up instead of hanging.** The
+  check stops after 30 seconds (10 to connect) and a package download after
+  five minutes; a timed-out attempt shows the usual error and can be retried.
+  Before, one stalled request left `Checking` on screen and kept Download and
+  Install disabled for the rest of the session.
+- feat(gui): **a waiting crash report can be retried from Settings.** The row
+  in Settings → Crash report now offers "Try now", which starts one attempt
+  even after the launch's three attempts are spent; without it the only way
+  was a restart. The attempt still runs alone: the button is disabled while
+  another attempt is in flight.
+- feat(gui): **a release can be skipped for good.** Settings → Updates offers
+  "Skip this version"; the choice is kept across restarts and the top-bar hint
+  stays quiet for that release until a newer one appears. "Show it again"
+  clears it, and the download button stays available either way.
+- feat(updater): **the update check sends the release list's ETag.** An
+  unchanged list answers `304 Not Modified`, which costs no GitHub rate-limit
+  request; the last offered release stays in a cache, so the hint does not
+  disappear when the list is unchanged.
+- feat(gui): **the startup update check is throttled.** The time of the last
+  check is kept across restarts, and a launch less than six hours after it
+  skips the automatic check: the request needs no token, so it shares GitHub's
+  per-IP rate limit, and a restart loop must not spend one request per launch.
+  The Settings button still checks immediately.
 - feat(gui): **a newer release is visible from the first frame.** The update
   check now runs once at startup instead of waiting for Settings to be
   opened, and a quiet top-bar hint opens Settings → Updates; nothing is

@@ -322,7 +322,8 @@ own day, so the same record rebuilds the same id on the next launch.
 Three scopes keep a crash from being offered twice: in the queue (one entry
 per id), across launches (a ledger of the
 last 32 delivered reports) and within a launch (at most three attempts,
-one in flight).
+one in flight). A click on **Try now** in a waiting row buys one attempt
+past that cap; the in-flight rule still holds.
 
 ### Retry, without a held thread
 
@@ -362,8 +363,9 @@ send.
 Above the delivered links the section lists the reports still waiting —
 their title and the next attempt in UTC with the attempt count, or why no
 attempt starts: the decision is missing, an attempt is running, the
-launch's three attempts are spent (the next start tries again), or the
-attempt starts in the next frame — and the last refusal of the service.
+launch's three attempts are spent (the next start tries again, or **Try
+now** in the row), or the attempt starts in the next frame — and the last
+refusal of the service.
 Without those rows a report that keeps failing would be invisible: only
 successes would appear, and the first real failure would look like
 nothing happened.

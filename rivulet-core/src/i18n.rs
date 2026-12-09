@@ -371,6 +371,12 @@ impl Locale {
                 ("update_asset_size", "Size: {0}"),
                 ("update_download_install", "Download & Install"),
                 ("update_release_notes", "Release notes"),
+                ("update_skip_version", "Skip this version"),
+                (
+                    "update_version_skipped",
+                    "Version {0} is skipped. Hints return for a newer release.",
+                ),
+                ("update_show_skipped_version", "Show it again"),
                 ("update_downloading", "Downloading {0}..."),
                 ("update_downloaded", "Update downloaded."),
                 ("update_install", "Install & Restart"),
@@ -513,6 +519,7 @@ Discord Rich Presence. Never includes stream keys, URLs, paths or window titles.
                 ("crash_upload_waiting_next_launch", "spent all attempts for this start"),
                 ("crash_upload_waiting_due", "starts in a moment"),
                 ("crash_upload_waiting_next", "next attempt {0} · attempt {1}"),
+                ("crash_upload_waiting_try_now", "Try now"),
 
                 ("discord_client_id", "Application client ID"),
                 ("discord_client_id_hint", "e.g. 1234567890123456789"),
@@ -1331,6 +1338,12 @@ Discord Rich Presence. Never includes stream keys, URLs, paths or window titles.
                 ("update_asset_size", "Größe: {0}"),
                 ("update_download_install", "Herunterladen & Installieren"),
                 ("update_release_notes", "Versionshinweise"),
+                ("update_skip_version", "Diese Version überspringen"),
+                (
+                    "update_version_skipped",
+                    "Version {0} wird übersprungen. Hinweise erscheinen wieder für ein neueres Release.",
+                ),
+                ("update_show_skipped_version", "Wieder anzeigen"),
                 ("update_downloading", "Lade {0} herunter..."),
                 ("update_downloaded", "Update heruntergeladen."),
                 ("update_install", "Installieren & Neu starten"),
@@ -1473,6 +1486,7 @@ Discord Rich Presence. Enthält nie Stream-Keys, URLs, Pfade oder Fenstertitel."
                 ("crash_upload_waiting_next_launch", "alle Versuche für diesen Start verbraucht"),
                 ("crash_upload_waiting_due", "startet gleich"),
                 ("crash_upload_waiting_next", "nächster Versuch {0} · Versuch {1}"),
+                ("crash_upload_waiting_try_now", "Jetzt versuchen"),
 
                 ("discord_client_id", "Anwendungs-Client-ID"),
                 ("discord_client_id_hint", "z. B. 1234567890123456789"),
