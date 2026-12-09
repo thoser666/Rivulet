@@ -9779,10 +9779,17 @@ impl RivuletApp {
             .collect();
         let mut open = true;
         let mut close_clicked = false;
+        // The first open lands at the bottom right of the work area: egui's
+        // cascade starts at the top left, which covers the navigation rail and
+        // hides the view entries under the dock. A position the user drags to
+        // is remembered from then on.
+        let work_area = ctx.content_rect();
         egui::Window::new(title)
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
+            .pivot(egui::Align2::RIGHT_BOTTOM)
+            .default_pos(work_area.right_bottom() + egui::vec2(-24.0, -24.0))
             .show(ctx, |ui| {
                 if active {
                     egui::Grid::new("rivulet_stats_rows")
@@ -10116,8 +10123,8 @@ impl RivuletApp {
             ui.add_space(8.0);
             ui.label(mode_label);
             ui.horizontal(|ui| {
-                ui.radio_value(&mut merge, false, mode_replace);
-                ui.radio_value(&mut merge, true, mode_merge);
+                theme::radio_value(ui, &mut merge, false, mode_replace);
+                theme::radio_value(ui, &mut merge, true, mode_merge);
             });
             ui.add_space(8.0);
             ui.label(report_label);

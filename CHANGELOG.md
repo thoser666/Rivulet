@@ -1,5 +1,16 @@
 ## [Unreleased]
 
+- fix(gui): **the Replace/Merge choice in the OBS import is visible.** The
+  palette fills an inactive radio with the panel color and egui draws no
+  inactive border, so the option that was not selected looked like plain text
+  next to the selected dot. `theme::radio_value` pins a visible ring stroke on
+  the indicator in the inactive, hovered and active state (~4:1 against both
+  panel fills, WCAG 1.4.11), the import modal uses it, and a kittest asserts
+  that both states draw the ring.
+- fix(gui): **the statistics dock no longer opens over the navigation rail.**
+  egui's cascade put the first open at the top left, on top of the view
+  entries. It now opens at the bottom right of the work area; a position the
+  user drags it to is remembered (`docs/statistics.md`).
 - ci(deps): **`github/codeql-action` moves to v4.39.6.** Upstream published
   v4.39.6 while the branch was in review, and the blocking
   `Stale Action Pins (gate)` fails a PR on any same-major release it has not

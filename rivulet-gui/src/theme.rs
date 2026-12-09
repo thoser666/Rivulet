@@ -448,6 +448,38 @@ pub fn glass_frame(ui: &egui::Ui) -> egui::Frame {
         .corner_radius(egui::CornerRadius::same(4))
 }
 
+/// Ring color of the radio indicator.
+///
+/// egui's `inactive` widget visuals carry no `bg_stroke`, and [`init`] fills
+/// them with the panel color, so a plain `ui.radio_value` draws a ring whose
+/// fill and edge both match the surface: the option that is not selected shows
+/// its label only, without any control. This grey holds about 4:1 against both
+/// panel fills, above the 3:1 that WCAG 1.4.11 asks of a control boundary.
+const CONTROL_RING: egui::Color32 = egui::Color32::from_gray(120);
+
+/// A radio button whose indicator stays visible on every surface of this
+/// theme: the ring carries [`CONTROL_RING`] in the inactive, hovered and
+/// active state, everything else is `egui::Ui::radio_value`.
+pub fn radio_value<Value: PartialEq>(
+    ui: &mut egui::Ui,
+    current_value: &mut Value,
+    value: Value,
+    text: impl Into<egui::WidgetText>,
+) -> egui::Response {
+    ui.scope(|ui| {
+        let widgets = &mut ui.style_mut().visuals.widgets;
+        for state in [
+            &mut widgets.inactive,
+            &mut widgets.hovered,
+            &mut widgets.active,
+        ] {
+            state.bg_stroke = egui::Stroke::new(1.0, CONTROL_RING);
+        }
+        ui.radio_value(current_value, value, text)
+    })
+    .inner
+}
+
 /// Apply the semantic accent stroke to a button while preserving egui's
 /// normal widget visuals for disabled and inactive states.
 pub fn accent_button(ui: &mut egui::Ui, label: impl Into<egui::WidgetText>) -> egui::Response {
@@ -546,6 +578,50 @@ mod tests {
                 ratio >= 4.5,
                 "{scheme}: {name} contrast {ratio:.2}:1 < 4.5:1 (WCAG AA)"
             );
+        }
+    }
+
+    /// The ring is the only thing that says "this is a choice": the palette
+    /// fills an inactive radio with the panel color and egui draws no inactive
+    /// border, so a ring below 3:1 would be an invisible control (WCAG 1.4.11).
+    #[test]
+    fn the_radio_ring_meets_the_control_boundary_contrast() {
+        for (name, background) in [("dark", DARK_BG), ("light", LIGHT_BG)] {
+            let ratio = contrast(CONTROL_RING, background);
+            assert!(
+                ratio >= 3.0,
+                "{name}: radio ring contrast {ratio:.2}:1 < 3:1 (WCAG 1.4.11)"
+            );
+        }
+    }
+
+    /// Both states must draw the ring. Only the selected radio has the inner
+    /// dot, so the unselected one needs the ring to look like a control at all.
+    #[test]
+    fn a_radio_indicator_draws_a_visible_ring_in_both_states() {
+        fn collect(shape: &egui::Shape, out: &mut Vec<egui::Stroke>) {
+            match shape {
+                egui::Shape::Circle(circle) => out.push(circle.stroke),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, out)),
+                _ => {}
+            }
+        }
+
+        let mut harness = egui_kittest::Harness::new_ui(|ui| {
+            let mut merge = false;
+            radio_value(ui, &mut merge, false, "Replace");
+            radio_value(ui, &mut merge, true, "Merge");
+        });
+        harness.run();
+
+        let mut strokes = Vec::new();
+        for clipped in &harness.output().shapes {
+            collect(&clipped.shape, &mut strokes);
+        }
+        let rings: Vec<egui::Stroke> = strokes.into_iter().filter(|s| s.width > 0.0).collect();
+        assert_eq!(rings.len(), 2, "one ring per radio, selected or not");
+        for ring in rings {
+            assert_eq!(ring.color, CONTROL_RING, "the ring keeps its visible color");
         }
     }
 
