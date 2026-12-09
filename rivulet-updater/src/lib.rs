@@ -149,24 +149,6 @@ pub enum CheckError {
     },
 }
 
-impl std::fmt::Display for CheckError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::RateLimited {
-                reset_unix: Some(at),
-            } => write!(f, "GitHub rate limit is used up until {at}"),
-            Self::RateLimited { reset_unix: None } => f.write_str("GitHub rate limit is used up"),
-            Self::Offline => f.write_str("GitHub cannot be reached"),
-            Self::Server {
-                status: Some(status),
-            } => write!(f, "GitHub answered HTTP {status}"),
-            Self::Server { status: None } => f.write_str("GitHub sent an unreadable release list"),
-        }
-    }
-}
-
-impl std::error::Error for CheckError {}
-
 #[derive(Debug, serde::Deserialize)]
 struct GitHubRelease {
     tag_name: String,

@@ -393,7 +393,7 @@ impl Locale {
                     "update_installed_restart",
                     "Update installed. Please restart Rivulet.",
                 ),
-                ("update_error", "Update check failed: {0}"),
+                ("update_error", "Update failed: {0}"),
                 (
                     "update_error_rate_limited",
                     "GitHub's request limit is used up. Try again later.",
@@ -1388,7 +1388,7 @@ Discord Rich Presence. Never includes stream keys, URLs, paths or window titles.
                     "update_installed_restart",
                     "Update installiert. Bitte starte Rivulet neu.",
                 ),
-                ("update_error", "Update-Check fehlgeschlagen: {0}"),
+                ("update_error", "Update fehlgeschlagen: {0}"),
                 (
                     "update_error_rate_limited",
                     "Das Anfrage-Limit von GitHub ist aufgebraucht. Versuche es später erneut.",
