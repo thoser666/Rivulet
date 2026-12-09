@@ -678,6 +678,36 @@ impl SourceManager {
         (self.sources.clone(), self.bindings.clone())
     }
 
+    /// Add another collection's sources and bindings without touching the
+    /// current ones.
+    ///
+    /// Ids stay as they are, so bindings keep pointing at the scenes the
+    /// caller added from the same import. A source whose id already exists and
+    /// a binding that already exists are skipped, so importing the same
+    /// collection twice adds nothing. Returns the number of bindings added.
+    pub fn merge_collection(&mut self, sources: Vec<Source>, bindings: Vec<SceneSource>) -> usize {
+        let new_sources: Vec<Source> = sources
+            .into_iter()
+            .filter(|source| !self.sources.iter().any(|existing| existing.id == source.id))
+            .collect();
+        let new_bindings: Vec<SceneSource> = bindings
+            .into_iter()
+            .filter(|binding| {
+                !self.bindings.iter().any(|existing| {
+                    existing.source_id == binding.source_id && existing.scene_id == binding.scene_id
+                })
+            })
+            .collect();
+        if new_sources.is_empty() && new_bindings.is_empty() {
+            return 0;
+        }
+        self.record_paste_change();
+        let added = new_bindings.len();
+        self.sources.extend(new_sources);
+        self.bindings.extend(new_bindings);
+        added
+    }
+
     /// Convenience wrapper: duplicate a scene item within its own scene.
     pub fn duplicate_scene_item(&mut self, source_id: Uuid, scene_id: Uuid) -> Option<Uuid> {
         let clipboard = self.copy_scene_item(source_id, scene_id)?;

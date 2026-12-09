@@ -1,5 +1,21 @@
 ## [Unreleased]
 
+- docs: the OBS roadmap lists the open OBS switcher gaps (docks, transitions,
+  advanced audio, statistics, filter chain, source groups, collection manager,
+  menu bar) and links the three most important ones to their issues (#484,
+  #485, #486). No code changes.
+- feat(gui): **the first start offers to take over an OBS collection.** The
+  welcome step looks in the standard `obs-studio/basic/scenes` folders (new
+  core helpers `default_collection_roots`, `find_collections` and
+  `find_default_collections`), preselects the most recently written collection,
+  imports it through the existing `obs_import` mapper and merges the scenes and
+  sources into the current profile (`SourceManager::merge_collection` keeps the
+  ids and skips a second import of the same file). It names the differences
+  before the user relies on the result: OBS groups become folders, a non-1080p
+  canvas is scaled, transitions move from the collection to folders, filters and
+  unknown source types do not carry over, and the core report lists every skipped
+  or approximated item. The step shows once (`obs_welcome_seen`, persisted),
+  and its text exists in English and German.
 - feat(gui): **the source list has an OBS-style right-click menu and drag
   order.** A layer row now opens Filters, Properties, Transform (reset
   position/size, reset crop), Order (front, raise, lower, back) and Copy;

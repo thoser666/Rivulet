@@ -344,8 +344,8 @@ pub use source::{
 /// Import an OBS Studio scene collection into the scene and source model.
 pub mod obs_import;
 pub use obs_import::{
-    import_collection, import_file, source_kind, ObsImport, ObsImportError, ObsImportNote,
-    ObsImportReport,
+    default_collection_roots, find_collections, find_default_collections, import_collection,
+    import_file, source_kind, ObsImport, ObsImportError, ObsImportNote, ObsImportReport,
 };
 
 /// Image sources: supported formats and file detection.

@@ -56,7 +56,7 @@
 //! the collection file, so the mapper is testable in milliseconds.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -290,6 +290,91 @@ pub fn import_file(path: &Path) -> Result<ObsImport, ObsImportError> {
     let raw = std::fs::read_to_string(path)
         .map_err(|error| ObsImportError::Io(format!("{}: {error}", path.display())))?;
     import_collection(&raw)
+}
+
+/// The folders OBS writes scene collections to, in search order.
+///
+/// OBS uses `%APPDATA%\obs-studio\basic\scenes` on Windows,
+/// `$XDG_CONFIG_HOME/obs-studio/basic/scenes` (usually `~/.config/...`) and
+/// `~/Library/Application Support/obs-studio/basic/scenes` on macOS. A portable
+/// install keeps its collection next to the OBS binary, which only the user
+/// knows; the welcome step lists what these standard folders hold.
+pub fn default_collection_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        roots.push(
+            PathBuf::from(appdata)
+                .join("obs-studio")
+                .join("basic")
+                .join("scenes"),
+        );
+    }
+    if let Some(config) = std::env::var_os("XDG_CONFIG_HOME") {
+        roots.push(
+            PathBuf::from(config)
+                .join("obs-studio")
+                .join("basic")
+                .join("scenes"),
+        );
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = PathBuf::from(home);
+        roots.push(
+            home.join(".config")
+                .join("obs-studio")
+                .join("basic")
+                .join("scenes"),
+        );
+        roots.push(
+            home.join("Library")
+                .join("Application Support")
+                .join("obs-studio")
+                .join("basic")
+                .join("scenes"),
+        );
+    }
+    roots
+}
+
+/// The scene collections (`.json` files) in one OBS scenes folder, by name.
+///
+/// A missing folder is not an error: a computer without OBS simply has none.
+pub fn find_collections(root: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut found: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_file()
+                && path
+                    .extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("json"))
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+/// Every collection in the standard OBS folders, most recently written first,
+/// so the collection the user last worked on is the one the welcome step
+/// preselects. Copies in two roots are reported once.
+pub fn find_default_collections() -> Vec<PathBuf> {
+    let mut found: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for root in default_collection_roots() {
+        for path in find_collections(&root) {
+            if found.iter().any(|(_, seen)| *seen == path) {
+                continue;
+            }
+            let modified = std::fs::metadata(&path)
+                .and_then(|meta| meta.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            found.push((modified, path));
+        }
+    }
+    found.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
+    found.into_iter().map(|(_, path)| path).collect()
 }
 
 /// Map an OBS collection document.
@@ -935,4 +1020,54 @@ fn crop_for(item: &RawItem) -> Crop {
         item.crop_right.max(0) as u32,
         item.crop_bottom.max(0) as u32,
     )
+}
+
+#[cfg(test)]
+mod welcome_tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("rivulet-obs-welcome-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch directory");
+        dir
+    }
+
+    #[test]
+    fn find_collections_lists_json_files_by_name_only() {
+        let dir = scratch("find");
+        std::fs::write(dir.join("b.json"), "{}").expect("b");
+        std::fs::write(dir.join("a.JSON"), "{}").expect("a");
+        std::fs::write(dir.join("notes.txt"), "x").expect("txt");
+        std::fs::create_dir_all(dir.join("folder.json")).expect("dir");
+        let found = find_collections(&dir);
+        let names: Vec<String> = found
+            .iter()
+            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["a.JSON".to_string(), "b.json".to_string()]);
+        assert!(find_collections(&dir.join("missing")).is_empty());
+    }
+
+    #[test]
+    fn merge_collection_keeps_ids_and_skips_a_second_import() {
+        let mut manager = SourceManager::new();
+        let scene = Uuid::new_v4();
+        let source = Source::new("Facecam".to_string(), SourceKind::Webcam);
+        let source_id = source.id;
+        let binding = crate::SceneSource::new(source_id, scene);
+        assert_eq!(
+            manager.merge_collection(vec![source.clone()], vec![binding.clone()]),
+            1
+        );
+        assert_eq!(manager.scene_sources(scene).len(), 1);
+        assert_eq!(
+            manager.get_source(source_id).map(|s| s.name.as_str()),
+            Some("Facecam")
+        );
+        // The same collection again adds nothing, and the binding count says so.
+        assert_eq!(manager.merge_collection(vec![source], vec![binding]), 0);
+        assert_eq!(manager.scene_sources(scene).len(), 1);
+    }
 }

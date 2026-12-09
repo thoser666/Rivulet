@@ -2269,6 +2269,25 @@ pub struct RivuletApp {
     /// undoable via the SourceManager paste stack.
     #[serde(skip)]
     scene_item_clipboard: Option<rivulet_core::SceneItemClipboard>,
+    /// The OBS welcome step is finished (imported or skipped). Persisted, so
+    /// the step shows once; an older saved blob without the key gets `false`
+    /// and shows the step on the next start.
+    #[serde(default)]
+    obs_welcome_seen: bool,
+    /// Collections found in the OBS folders. `None` until the first frame
+    /// scans, `Some` afterwards, so the open window does not read the disk on
+    /// every frame.
+    #[serde(skip)]
+    obs_welcome_collections: Option<Vec<std::path::PathBuf>>,
+    /// Index into `obs_welcome_collections`.
+    #[serde(skip)]
+    obs_welcome_selected: usize,
+    /// Localized summary and the core's detail lines after an import.
+    #[serde(skip)]
+    obs_welcome_result: Option<(String, Vec<String>)>,
+    /// Localized failure text of the last import attempt.
+    #[serde(skip)]
+    obs_welcome_error: Option<String>,
     /// Scene item being dragged in the sources list. The drop target is the
     /// row under the pointer when the button is released.
     #[serde(skip)]
@@ -2838,6 +2857,11 @@ impl Default for RivuletApp {
             composition_drag: None,
             composition_drop_hover: None,
             composition_filters_for: None,
+            obs_welcome_seen: false,
+            obs_welcome_collections: None,
+            obs_welcome_selected: 0,
+            obs_welcome_result: None,
+            obs_welcome_error: None,
             selected_scene_device_idx: None,
             scene_overlay_text: String::new(),
             scene_overlay_enabled: false,
@@ -6352,6 +6376,148 @@ impl RivuletApp {
             });
         if !open {
             self.composition_filters_for = None;
+        }
+    }
+
+    /// The first-start step for people who come from OBS: find an OBS scene
+    /// collection, take it over through the same mapper the CLI uses, and name
+    /// what does not map one-to-one before the user relies on the result.
+    fn draw_obs_welcome_window(&mut self, ctx: &egui::Context) {
+        if self.obs_welcome_seen {
+            return;
+        }
+        if self.obs_welcome_collections.is_none() {
+            // One scan per run: the file system is not touched again while the
+            // step is open.
+            self.obs_welcome_collections = Some(rivulet_core::find_default_collections());
+        }
+        let collections = self.obs_welcome_collections.clone().unwrap_or_default();
+        let title = self.tr("obs_welcome_title").to_owned();
+        let mut import = false;
+        let mut close = false;
+        egui::Window::new(title)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_max_width(520.0);
+                ui.label(self.tr("obs_welcome_intro"));
+                ui.add_space(8.0);
+                if self.obs_welcome_result.is_none() {
+                    if collections.is_empty() {
+                        ui.label(self.tr("obs_welcome_none"));
+                        for root in rivulet_core::default_collection_roots() {
+                            ui.small(root.display().to_string());
+                        }
+                    } else {
+                        ui.label(self.tr("obs_welcome_found"));
+                        let selected = self.obs_welcome_selected.min(collections.len() - 1);
+                        for (index, path) in collections.iter().enumerate() {
+                            let name = path
+                                .file_name()
+                                .and_then(|name| name.to_str())
+                                .unwrap_or_default()
+                                .to_owned();
+                            if ui.selectable_label(index == selected, name).clicked() {
+                                self.obs_welcome_selected = index;
+                            }
+                        }
+                    }
+                }
+                ui.add_space(8.0);
+                ui.label(egui::RichText::new(self.tr("obs_welcome_differences")).strong());
+                for key in [
+                    "obs_welcome_diff_folder",
+                    "obs_welcome_diff_canvas",
+                    "obs_welcome_diff_transition",
+                    "obs_welcome_diff_filters",
+                ] {
+                    ui.label(format!("• {}", self.tr(key)));
+                }
+                ui.add_space(8.0);
+                if let Some((summary, notes)) = &self.obs_welcome_result {
+                    ui.label(egui::RichText::new(summary.clone()).strong());
+                    if notes.is_empty() {
+                        ui.label(self.tr("obs_welcome_no_differences"));
+                    }
+                    for note in notes {
+                        ui.small(note);
+                    }
+                }
+                if let Some(error) = &self.obs_welcome_error {
+                    let color = ui.visuals().error_fg_color;
+                    ui.colored_label(color, error);
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if self.obs_welcome_result.is_some() {
+                        if theme::accent_button(ui, self.tr("obs_welcome_close")).clicked() {
+                            close = true;
+                        }
+                    } else {
+                        if !collections.is_empty()
+                            && theme::accent_button(ui, self.tr("obs_welcome_import")).clicked()
+                        {
+                            import = true;
+                        }
+                        if ui.button(self.tr("obs_welcome_skip")).clicked() {
+                            close = true;
+                        }
+                    }
+                });
+            });
+        if import {
+            let chosen = collections.clone();
+            self.import_obs_welcome_collection(&chosen);
+        }
+        if close {
+            self.obs_welcome_seen = true;
+            self.obs_welcome_collections = None;
+            self.obs_welcome_result = None;
+            self.obs_welcome_error = None;
+        }
+    }
+
+    /// Import the collection chosen in the welcome step. Scenes and sources
+    /// keep their ids and are merged into the current profile, so nothing the
+    /// user already built is lost. The report stays on screen until "Close".
+    fn import_obs_welcome_collection(&mut self, collections: &[std::path::PathBuf]) {
+        let Some(path) = collections
+            .get(self.obs_welcome_selected)
+            .or_else(|| collections.first())
+        else {
+            return;
+        };
+        match rivulet_core::import_file(path) {
+            Ok(imported) => {
+                for scene in imported.scenes.scenes() {
+                    self.scenes.add(scene.clone());
+                }
+                if let Some(active) = imported.scenes.active() {
+                    self.scenes.switch_to(active);
+                }
+                let (sources, bindings) = imported.sources.current_collection();
+                self.source_manager.merge_collection(sources, bindings);
+                let summary = self.tr_fmt(
+                    "obs_welcome_imported",
+                    &[
+                        imported.report.scenes.to_string(),
+                        imported.report.sources.to_string(),
+                    ],
+                );
+                let notes = imported
+                    .report
+                    .notes
+                    .iter()
+                    .map(|note| note.describe())
+                    .collect();
+                self.obs_welcome_result = Some((summary, notes));
+                self.obs_welcome_error = None;
+            }
+            Err(error) => {
+                self.obs_welcome_error =
+                    Some(self.tr_fmt("obs_welcome_import_failed", &[error.to_string()]));
+            }
         }
     }
 
@@ -10146,6 +10312,10 @@ impl eframe::App for RivuletApp {
         // hint must not wait until Settings is opened. Queued check, download
         // and install clicks are handled here as well.
         self.handle_update_actions(ctx.clone());
+        // First start: offer the OBS collection before anything else asks for
+        // attention, so the user lands in their own scenes.
+        self.draw_obs_welcome_window(&ctx.clone());
+
         // Flip "Finalizing recording…" → "Recording saved." as soon as the
         // background stop teardown (EOS, auto-remux, cloud upload) finished.
         self.poll_stop_finalization();
@@ -21034,5 +21204,153 @@ mod composition_menu_tests {
                 assert!(!text.is_empty(), "{key} must not be empty for {locale:?}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod obs_welcome_tests {
+    use super::*;
+
+    const COLLECTION: &str = r#"{
+      "name": "Legacy",
+      "current_scene": "Game",
+      "scene_order": [{"name": "Intro"}, {"name": "Game"}],
+      "sources": [
+        {"name": "Intro", "id": "scene", "settings": {}},
+        {"name": "Game", "id": "scene", "settings": {"items": [{"name": "Facecam"}]}},
+        {"name": "Facecam", "id": "v4l2_input", "settings": {"device_id": "/dev/video0"}},
+        {"name": "Denoise", "id": "obs_nvidia_denoiser", "settings": {}}
+      ]
+    }"#;
+
+    fn write_collection(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rivulet-gui-obs-welcome-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch directory");
+        let path = dir.join("Legacy.json");
+        std::fs::write(&path, COLLECTION).expect("collection file");
+        path
+    }
+
+    #[test]
+    fn the_welcome_step_imports_the_found_collection() {
+        let path = write_collection("import");
+        let mut app = RivuletApp::default();
+        let scenes_before = app.scenes.scenes().len();
+        app.import_obs_welcome_collection(&[path]);
+        assert_eq!(app.scenes.scenes().len(), scenes_before + 2);
+        assert!(
+            !app.source_manager.current_collection().0.is_empty(),
+            "the sources of the collection must land in the profile"
+        );
+        let (summary, notes) = app.obs_welcome_result.clone().expect("an import result");
+        assert!(summary.contains('2'), "{summary}");
+        assert!(
+            notes
+                .iter()
+                .any(|note| note.contains("obs_nvidia_denoiser")),
+            "the skipped source type must be named: {notes:?}"
+        );
+        assert!(
+            !app.obs_welcome_seen,
+            "the step stays open to show the report"
+        );
+    }
+
+    #[test]
+    fn a_broken_collection_reports_an_error_and_changes_nothing() {
+        let dir = std::env::temp_dir().join(format!(
+            "rivulet-gui-obs-welcome-broken-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch directory");
+        let path = dir.join("Broken.json");
+        std::fs::write(&path, "not json").expect("collection file");
+        let mut app = RivuletApp::default();
+        let scenes_before = app.scenes.scenes().len();
+        app.import_obs_welcome_collection(&[path]);
+        assert!(app.obs_welcome_result.is_none());
+        assert!(app.obs_welcome_error.is_some());
+        assert_eq!(app.scenes.scenes().len(), scenes_before);
+    }
+
+    #[test]
+    fn the_welcome_window_imports_and_closes() {
+        use egui_kittest::kittest::Queryable;
+
+        let path = write_collection("window");
+        let app = RivuletApp {
+            obs_welcome_collections: Some(vec![path]),
+            ..RivuletApp::default()
+        };
+        let scenes_before = app.scenes.scenes().len();
+        let mut harness = egui_kittest::Harness::new_ui_state(
+            |ui: &mut egui::Ui, app: &mut RivuletApp| {
+                let ctx = ui.ctx().clone();
+                app.draw_obs_welcome_window(&ctx);
+            },
+            app,
+        );
+        harness.set_size(egui::vec2(900.0, 700.0));
+        harness.run();
+        assert!(
+            harness
+                .root()
+                .query_by_label("Welcome to Rivulet")
+                .is_some(),
+            "the step must open on the first start"
+        );
+        harness.root().get_by_label("Import collection").click();
+        harness.run();
+        assert!(
+            harness.state().scenes.scenes().len() > scenes_before,
+            "the import must add the scenes"
+        );
+        harness.root().get_by_label("Close").click();
+        harness.run();
+        assert!(harness.state().obs_welcome_seen);
+        harness.run();
+        assert!(
+            harness
+                .root()
+                .query_by_label("Welcome to Rivulet")
+                .is_none(),
+            "the step must not come back after it is closed"
+        );
+    }
+
+    #[test]
+    fn the_welcome_text_is_translated_in_both_languages() {
+        for key in [
+            "obs_welcome_title",
+            "obs_welcome_intro",
+            "obs_welcome_found",
+            "obs_welcome_none",
+            "obs_welcome_differences",
+            "obs_welcome_diff_folder",
+            "obs_welcome_diff_canvas",
+            "obs_welcome_diff_transition",
+            "obs_welcome_diff_filters",
+            "obs_welcome_import",
+            "obs_welcome_skip",
+            "obs_welcome_close",
+            "obs_welcome_imported",
+            "obs_welcome_no_differences",
+            "obs_welcome_import_failed",
+        ] {
+            let english = rivulet_core::Locale::En.tr(key);
+            let german = rivulet_core::Locale::De.tr(key);
+            assert_ne!(english, key, "{key} needs an English text");
+            assert_ne!(german, key, "{key} needs a German text");
+            assert_ne!(english, german, "{key} must be translated, not copied");
+        }
+        let summary = rivulet_core::Locale::De
+            .tr_fmt("obs_welcome_imported", &["2".to_string(), "3".to_string()]);
+        assert!(summary.contains("2 Szene(n)"), "{summary}");
+        assert!(summary.contains("3 Quelle(n)"), "{summary}");
     }
 }
