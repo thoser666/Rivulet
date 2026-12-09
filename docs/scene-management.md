@@ -240,6 +240,7 @@ window:
 | Concern | Rule |
 |---|---|
 | Canvas | Every composed frame is 1920x1080, the scene editor's coordinate space. Layer transforms therefore mean the same thing the editor shows, and the encoder sees one stable resolution. |
+| Rotated layers | A rotated layer is painted inside the bounding box of its rotated rect, not the unrotated rect, so a 90-degree turn is not clipped; the Live picture maps that same box. |
 | Capture layers | `ScreenCapture`, `GameCapture` and `Webcam` layers receive the picture the capture pipeline just produced, whatever its native size. |
 | Browser layers | Receive the newest browser-source frame (`BrowserSource::latest_frame`). |
 | Other kinds | `Image`, `Text`, `Media`, `Color` and `Audio` keep their stable layout tile until their platform renderers exist ([#217](https://github.com/thoser666/Rivulet/issues/217)); they are never silently blanked. |
@@ -286,6 +287,7 @@ The importer maps:
 | `pos` and `alignment` | `Transform::x` / `y`, with the anchor converted to a top-left corner |
 | `bounds` when `bounds_type` is set | `Transform::width` / `height` |
 | `rot` | `Transform::rotation` |
+| `resolution` (OBS 31+, else `migration_resolution`) | `pos` and `bounds` scaled onto the 1920x1080 program canvas; `CanvasRescaled` in the report. `canvases` names extra canvases but carries no resolution, so it is not read |
 | `crop_left` / `crop_top` / `crop_right` / `crop_bottom` | `Crop` on the binding |
 | `visible` / `locked` on the item | Binding visibility and lock |
 | `device_id`, `video_device_id`, `device`, `window`, `monitor` | `Source::device_id`, in OBS's own vocabulary |
@@ -327,7 +329,24 @@ capture hardware.
 In the GUI, **Scenes -> Import OBS collection...** applies the mapping to the
 running collection: the scene tree, group folders, every source and every scene
 binding. Nothing changes before the report modal is confirmed, so the user
-reads what was mapped, skipped and approximated first. Apply replaces the live
+reads what was mapped, skipped and approximated first. Below the report, the
+same dialog lists the differences as a checklist: each row names the fix for one
+note (add a missing source, check the layout, set the transition, and so on), so
+a skipped source type cannot hide in a paragraph. The first-start welcome step
+shows the same rows after its import.
+
+**Replace or merge.** The dialog offers both actions and computes the report for
+the chosen one before anything changes. *Replace* swaps the whole collection and
+its sources. *Merge* keeps every live scene, source and binding and adds the
+imported ones next to them: a scene whose name already exists gets a number
+(`Game` -> `Game (2)`, then `Game (3)`), and the modal lists those renames before
+Apply. Imported ids are kept, so an imported source is always its own instance
+even when a live source has the same name, and an item that an OBS file lists
+twice (once in `groups[].items` and once in the group's own item list) is bound
+once. The first-start welcome step uses the same merge rule, so a profile it
+just created is never replaced.
+
+Apply replaces the live
 collection and its sources together - the same state the next restart restores
 - and drops state that names the replaced collection: scene selection, fold
 state, the drag target, the copied scene item, the composition selection and
@@ -408,7 +427,13 @@ that is cut off, transform/crop/visibility/lock, every alignment anchor, the
 reversed item order (first OBS item front-most), unsupported plugin sources,
 payload keys, device ids, the global transition, a dangling item, an unknown
 `current_scene`, a missing `scene_order`, the JSON report shape, and the typed
-errors for invalid JSON, an empty collection and a missing file.
+errors for invalid JSON, an empty collection and a missing file. A collection
+authored on another base canvas is rescaled onto the 1920x1080 program canvas
+(positions and sizes scaled per axis, crop and rotation untouched) and says so
+through `CanvasRescaled`; a collection already on 1920x1080 keeps its numbers
+and carries no scaling note. A collection without `resolution` takes the canvas
+from `migration_resolution`, and one that only lists `canvases` (metadata
+without a size) is left unscaled.
 
 `rivulet-cli/src/import.rs` tests the command surface: flag validation (missing
 mode, `--dry-run` with `--out`, unknown flag, extra files), a dry run writing

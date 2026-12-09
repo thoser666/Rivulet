@@ -98,6 +98,14 @@ pub use crash_record::{
     read_latest as read_latest_crash_record, write_record as write_crash_record, CrashRecord,
     CrashReportSink, MAX_CRASH_RECORDS,
 };
+pub mod crash_upload;
+/// The sender for the deferred crash upload: one `PUT reports/{id}`.
+pub mod crash_upload_http;
+pub use crash_upload::{
+    Consent, CrashEnvelope, CrashUploadTransport, Enqueue, EntryState, UploadEntry, UploadOutcome,
+    UploadQueue, MAX_ENVELOPE_BYTES, MAX_LEDGER_ENTRIES,
+};
+pub mod feature_request;
 pub mod youtube_chat;
 pub use youtube_chat::{
     chat_auth_matrix, form_encode_component, youtube_insert_body, youtube_quota_exhausted,
@@ -298,12 +306,20 @@ pub use scene_dock::{
     SceneSearchMode, SceneSelection,
 };
 
+/// Chat overlay rendering for `SourceKind::Chat` scene layers.
+pub mod chat_overlay;
+
 /// Scene rasterization into RGBA frames and layers for preview and export.
 pub mod scene_snapshot;
-pub use scene_snapshot::{SceneSnapshot, SnapshotFrame, SnapshotLayer};
+pub use scene_snapshot::{
+    crop_region, layer_bounds, layer_tile_color, CropRegion, LayerBounds, SceneSnapshot,
+    SnapshotFrame, SnapshotLayer,
+};
 
 pub mod live_compositor;
-pub use live_compositor::{compose_scene, ComposedFrame, LIVE_CANVAS_HEIGHT, LIVE_CANVAS_WIDTH};
+pub use live_compositor::{
+    compose_scene, compose_scene_with_chat, ComposedFrame, LIVE_CANVAS_HEIGHT, LIVE_CANVAS_WIDTH,
+};
 
 pub mod render;
 pub use render::{
@@ -328,8 +344,9 @@ pub use source::{
 /// Import an OBS Studio scene collection into the scene and source model.
 pub mod obs_import;
 pub use obs_import::{
-    import_collection, import_file, source_kind, ObsImport, ObsImportError, ObsImportNote,
-    ObsImportReport,
+    default_collection_roots, find_collections, find_default_collections, import_collection,
+    import_file, source_kind, ObsImport, ObsImportError, ObsImportNote, ObsImportReport,
+    ObsMergePreview,
 };
 
 /// Image sources: supported formats and file detection.
@@ -4799,7 +4816,7 @@ mod tests {
         let pipeline_str = engine.build_recording_pipeline_str("/tmp/enc.mp4");
         assert!(
             pipeline_str.contains(
-                "video/x-raw,format=I420 ! x264enc name=video_enc bitrate=6000 tune=zerolatency"
+                "video/x-raw,format=I420,colorimetry=bt709,range=limited ! x264enc name=video_enc bitrate=6000 tune=zerolatency"
             ),
             "{}",
             pipeline_str
@@ -5071,7 +5088,7 @@ mod tests {
         let pipeline_str = engine.build_streaming_pipeline_str();
         assert!(
             pipeline_str.contains(
-                "video/x-raw,format=I420 ! x264enc name=video_enc bitrate=5000 tune=zerolatency"
+                "video/x-raw,format=I420,colorimetry=bt709,range=limited ! x264enc name=video_enc bitrate=5000 tune=zerolatency"
             ),
             "{}",
             pipeline_str
@@ -5092,7 +5109,7 @@ mod tests {
         let pipeline_str = engine.build_dual_output_pipeline_str();
         assert!(
             pipeline_str.contains(
-                "video/x-raw,format=I420 ! x264enc name=video_enc bitrate=5000 tune=zerolatency"
+                "video/x-raw,format=I420,colorimetry=bt709,range=limited ! x264enc name=video_enc bitrate=5000 tune=zerolatency"
             ),
             "{}",
             pipeline_str

@@ -43,10 +43,19 @@ pub struct CrashBlock {
     pub context: String,
     /// The `error:` field, already redacted.
     pub error: String,
+    /// The `backtrace:` frames of the marker, already redacted; empty for a
+    /// block written before records carried one.
+    pub backtrace: Vec<String>,
     /// The log lines that appeared before the block, oldest first, capped at
     /// [`CONTEXT_LINES`].
     pub context_lines: Vec<String>,
 }
+
+/// Longest backtrace a report prints per block.
+///
+/// The record bounds its own frames; this cap is for a hand-edited or
+/// third-party log that pastes an arbitrary stack into a block.
+pub const MAX_PRINTED_FRAMES: usize = 48;
 
 /// What a report is built from. Explicit, so a caller cannot accidentally
 /// attach the wrong log or forget the version.
@@ -114,6 +123,14 @@ pub fn build_report(input: &CrashReportInput<'_>) -> CrashReport {
             } else {
                 body.push_str(&format!("- error: `{}`\n", block.error));
             }
+            if !block.backtrace.is_empty() {
+                body.push_str(&format!(
+                    "\nBacktrace ({} frames):\n\n```\n",
+                    block.backtrace.len()
+                ));
+                body.push_str(&block.backtrace.join("\n"));
+                body.push_str("\n```\n");
+            }
             if !block.context_lines.is_empty() {
                 body.push_str(&format!(
                     "\nLast {} log line(s) before the crash:\n\n```\n",
@@ -167,12 +184,24 @@ const MIN_BODY_CHARS: usize = 512;
 /// issue composer. Kept here — rather than in the GUI — so the encoding is
 /// covered by tests instead of being trusted at the call site.
 pub fn issue_url(repository: &str, report: &CrashReport) -> String {
+    issue_url_for(repository, "bug", &report.title, &report.body)
+}
+
+/// Build the prefilled GitHub issue URL for a title and a body under `label`.
+///
+/// Shared by the crash report (`bug`) and the feature request
+/// (`enhancement`): one encoder and one URL shape, so the two prefilled
+/// issues cannot drift apart. `label` is a plain GitHub label token and the
+/// repository is trusted the same way — neither comes from user text.
+pub(crate) fn issue_url_for(repository: &str, label: &str, title: &str, body: &str) -> String {
     let mut url = String::from("https://github.com/");
     url.push_str(repository.trim_matches('/'));
-    url.push_str("/issues/new?labels=bug&title=");
-    url.push_str(&percent_encode(&report.title));
+    url.push_str("/issues/new?labels=");
+    url.push_str(label);
+    url.push_str("&title=");
+    url.push_str(&percent_encode(title));
     url.push_str("&body=");
-    url.push_str(&percent_encode(&report.body));
+    url.push_str(&percent_encode(body));
     url
 }
 
@@ -275,6 +304,31 @@ fn replace_path_aware(input: &str, needle: &str) -> (String, usize) {
     (out, count)
 }
 
+/// Redact text that is written to a crash record.
+///
+/// A record sits on disk until the next launch and is meant to be readable by
+/// hand, so its fields are redacted at capture time. The report builder
+/// redacts the whole log again when the record is handed over; running both is
+/// deliberate (a hand-copied record must already be clean) and idempotent,
+/// because the placeholders contain neither a stream scheme nor a home path.
+pub(crate) fn redact_record_text(input: &str, home_dir: Option<&std::path::Path>) -> String {
+    redact_counted(input, home_dir).0
+}
+
+/// Redact stream URLs and home paths, and count each replacement.
+///
+/// [`redact_record_text`] keeps no counts because a crash record is read by
+/// hand; the feature-request path does keep them, because its issue body
+/// discloses what was replaced.
+pub(crate) fn redact_counted(
+    input: &str,
+    home_dir: Option<&std::path::Path>,
+) -> (String, usize, usize) {
+    let (streams, stream_urls) = redact_stream_urls(input);
+    let (paths, home_paths) = redact_home_paths(&streams, home_dir);
+    (paths, stream_urls, home_paths)
+}
+
 fn redact_home_paths(input: &str, home_dir: Option<&std::path::Path>) -> (String, usize) {
     let Some(home) = home_dir.map(|h| h.as_os_str().to_string_lossy().to_string()) else {
         return (input.to_owned(), 0);
@@ -313,6 +367,8 @@ fn parse_blocks(log: &str) -> Vec<CrashBlock> {
         let start = index;
         let mut context = String::new();
         let mut error = String::new();
+        let mut backtrace: Vec<String> = Vec::new();
+        let mut in_backtrace = false;
         let mut end = index;
         while end < lines.len() {
             let line = lines[end].trim();
@@ -321,11 +377,20 @@ fn parse_blocks(log: &str) -> Vec<CrashBlock> {
             }
             if let Some(value) = line.strip_prefix("context:") {
                 context = value.trim().to_owned();
+                in_backtrace = false;
             } else if let Some(value) = line.strip_prefix("error:") {
                 error = value.trim().to_owned();
+                in_backtrace = false;
+            } else if line.starts_with("backtrace:") {
+                in_backtrace = true;
+            } else if in_backtrace && lines[end].starts_with("  ") {
+                backtrace.push(line.to_owned());
+            } else if !line.is_empty() {
+                in_backtrace = false;
             }
             end += 1;
         }
+        backtrace.truncate(MAX_PRINTED_FRAMES);
         let from = start.saturating_sub(CONTEXT_LINES);
         let context_lines = lines[from..start]
             .iter()
@@ -335,6 +400,7 @@ fn parse_blocks(log: &str) -> Vec<CrashBlock> {
         blocks.push(CrashBlock {
             context,
             error,
+            backtrace,
             context_lines,
         });
         index = end + 1;
@@ -423,6 +489,33 @@ error: buffer negotiation failed at /home/thouser/Videos/clip.mp4
             "the lines before the crash must be kept: {}",
             report.body
         );
+    }
+
+    #[test]
+    fn a_crash_block_backtrace_is_printed() {
+        let log = "\
+===== RIVULET CRASH =====\ncontext: panic\nerror: buffer negotiation failed at capture.rs:412\nbacktrace:\n   0: rivulet_core::capture::run\n             at ./src/capture.rs:412\n   1: rivulet_gui::main\n===== END RIVULET CRASH =====\n";
+        let report = build_report(&input(log, "/home/thouser"));
+        assert!(report.has_crash);
+        assert!(
+            report.body.contains("Backtrace (3 frames)"),
+            "the report must announce the backtrace: {}",
+            report.body
+        );
+        assert!(report.body.contains("rivulet_core::capture::run"));
+        assert!(
+            report.body.contains("at ./src/capture.rs:412"),
+            "a frame's location line belongs to the same frame: {}",
+            report.body
+        );
+    }
+
+    #[test]
+    fn a_block_without_a_backtrace_prints_none() {
+        // Old records and non-panic markers have no section; the report must
+        // not invent an empty one.
+        let report = build_report(&input(SAMPLE, "/home/thouser"));
+        assert!(!report.body.contains("Backtrace"));
     }
 
     #[test]

@@ -41,6 +41,18 @@ keyring = { version = "3.6", default-features = false }
 # (distrusted emSign intermediates); `ureq` keeps its patched webpki-roots
 # 1.0.10 for its own connections (license-clean, allowed by deny.toml).
 tungstenite = { version = "0.26", features = ["rustls-tls-native-roots"] }
+# TLS stream for the Kick Pusher WebSocket when its endpoint is `wss://`:
+# tungstenite 0.26 no longer ships a `client_tls` helper, so the rustls stream
+# is built here. `ring` is the provider the rest of the workspace enables (ureq
+# already selects it), and the native certificate store is the same trust
+# source tungstenite's `rustls-tls-native-roots` feature uses.
+rustls = { version = "0.23", default-features = false, features = [
+    "logging",
+    "std",
+    "tls12",
+    "ring",
+] }
+rustls-native-certs = "0.8"
 
 
 gstreamer = "0.25"

@@ -25,6 +25,35 @@ vision rather than merely copying OBS.
 | Scene-item copy/paste API | Determinism and embeddability: scriptable scene composition, OBS 32.2 frontend-API parity | M7 | Engine-level duplicate/paste of scene items within and across scenes (deterministic offset placement, source reuse, undo integration), exposed through a scriptable API and covered by deterministic unit tests; no GUI-only coupling |
 | Source delete hotkey | Automation and cross-platform parity: OBS 32.2 added delete-as-hotkey on macOS; the action should exist on every platform | M5 | **Done** — `delete_source` action in the existing hotkey registry, rebindable in Settings → Hotkeys, default `Delete`; in-app-only by design (destructive action, never OS-registered, text-input-guarded, locked sources kept), platform matrix updated honestly, deterministic action-dispatch and lock-guard tests (`docs/hotkeys.md`, tests in `rivulet-gui/src/app.rs`) |
 
+## OBS switcher gaps (not yet scheduled)
+
+The OBS import (`docs/scene-management.md`, `rivulet-core::obs_import`) and the
+first-start welcome step take over a collection, and the sources list has
+OBS-style right-click actions and drag ordering. These OBS workflows still have
+no Rivulet counterpart. The table is a backlog, not a
+commitment: a row moves into *Approved roadmap candidates* above only after it
+has a named milestone, a testable definition of done, and an issue.
+
+| Gap | What an OBS user does today | Rivulet today | Tracking |
+| --- | --- | --- | --- |
+| Dockable and floating panels, custom browser docks | drags a dock to any side or out as a window, saves layouts, adds browser docks | fixed workspaces; only the scene dock collapses; a web page must be a scene source | [#484](https://github.com/thoser666/Rivulet/issues/484) |
+| Transitions beyond Cut and Fade | stingers, luma wipes, slides, a transition per scene, per-source show/hide transitions | `TransitionKind` has `Cut` and `Fade`; folders can override; import reports the collection transition as not carried | [#485](https://github.com/thoser666/Rivulet/issues/485) |
+| Advanced Audio Properties | sync offset, monitoring, pan, and an ordered per-source filter chain | volume, mute, meters and track assignment; no offset, monitoring or pan, and no filter list in the mixer | [#486](https://github.com/thoser666/Rivulet/issues/486) |
+| Statistics dock | dropped frames, render and encode time, bandwidth | **delivered** — a floating dock formats the engine's recording and stream metrics (`docs/statistics.md`) | done |
+| Video filter chain on sources | colour correction, crop/pad, sharpen, LUT, chained and reorderable | chroma key only, configured in the composition panel | engine [#361](https://github.com/thoser666/Rivulet/issues/361), import [#462](https://github.com/thoser666/Rivulet/issues/462) |
+| Source groups in the sources list | groups sources in place and collapses them | OBS groups become folders that hold scenes; the sources list has no nesting | none yet |
+| Scene collection and profile manager | creates, switches, duplicates and deletes collections and profiles | name fields exist; no create/switch/duplicate/delete UI | none yet |
+| OBS-style menu bar | File, Edit, Docks, Profile, Scene Collection, Tools and Help with hotkey hints | a top bar of workspaces plus a Settings view | none yet |
+
+Delivered in the OBS switcher batch: the first-start welcome step, the import
+checklist (the differences as fix hints), the close guard while an output runs
+(`docs/session-safety.md`), autosave with restore after a crash, and the
+statistics dock.
+
+Already covered and deliberately not listed as gaps: multiview and projector
+windows (view toggles), studio mode, undo/redo, global hotkeys, the
+obs-websocket control surface and the OBS collection import itself.
+
 ## Decision rules
 
 - The table is a roadmap commitment, not an implementation claim.

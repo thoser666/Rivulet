@@ -20,6 +20,24 @@
 //! | Source type | [`crate::SourceKind`] for the types in [`source_kind`] |
 //! | `device_id` / `window` / `monitor` | [`crate::Source::device_id`] |
 //!
+//! OBS stores the base canvas a collection was authored on: OBS 31+ writes it as
+//! the top-level `resolution`, the canvas every saved `pos` and `bounds` is in
+//! (checked against real 31+ collections: an item at `pos: 0,0` carries
+//! `pos_rel: -1.7778,-1.0`, the normalized position on 1920x1080). A collection
+//! migrated to relative coordinates also records the canvas it was migrated
+//! from as `migration_resolution`; older files leave both out. Rivulet composes
+//! on the fixed [`crate::LIVE_CANVAS_WIDTH`] x [`crate::LIVE_CANVAS_HEIGHT`]
+//! program canvas, so a collection from a different base is rescaled: every
+//! position and size is multiplied by the canvas ratio instead of landing at
+//! the wrong place, and the report says so
+//! ([`ObsImportNote::CanvasRescaled`]). `migration_resolution` is the fallback
+//! when `resolution` is missing. The `canvases` array is deliberately not read:
+//! OBS stores only `{"info": {"name", "uuid", "private", "flags"}}` per
+//! canvas, so it names extra canvases without carrying a resolution. A
+//! collection that names no canvas is taken to be 1920x1080 - the OBS default -
+//! and nothing is scaled. Crop and rotation keep their values: a crop counts
+//! source pixels and an angle is canvas-independent.
+//!
 //! Deliberately **not** carried, each reported as an [`ObsImportNote`]:
 //!
 //! - the payload of a source (`url`, `file`, `text`, ...): [`crate::Source`]
@@ -38,7 +56,7 @@
 //! the collection file, so the mapper is testable in milliseconds.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -73,6 +91,14 @@ pub enum ObsImportNote {
         source: String,
         /// The settings key that held the payload (`url`, `file`, `text`, ...).
         field: String,
+    },
+    /// The collection was authored on a different base canvas than Rivulet's
+    /// 1920x1080 program canvas, so every position and size was scaled.
+    CanvasRescaled {
+        /// Base canvas width the collection was authored on, in pixels.
+        from_width: u32,
+        /// Base canvas height the collection was authored on, in pixels.
+        from_height: u32,
     },
     /// An item whose OBS `scale` could not be converted because the collection
     /// does not contain the source's native size and the item has no `bounds`.
@@ -118,6 +144,28 @@ pub enum ObsImportNote {
 }
 
 impl ObsImportNote {
+    /// i18n key of the action that fixes this note, for the GUI checklist.
+    ///
+    /// The key names the fix, not the problem: [`Self::describe`] already says
+    /// what was skipped or approximated, and the checklist tells the user what
+    /// to do about it. Several variants share one action, so the checklist
+    /// stays short and readable.
+    pub fn checklist_hint(&self) -> &'static str {
+        match self {
+            Self::UnsupportedSource { .. } | Self::DanglingItem { .. } => {
+                "obs_check_hint_add_source"
+            }
+            Self::PayloadNotCarried { .. } => "obs_check_hint_recreate_effect",
+            Self::CanvasRescaled { .. } | Self::ScaleNotConverted { .. } => {
+                "obs_check_hint_check_layout"
+            }
+            Self::SceneOrderDerived => "obs_check_hint_check_order",
+            Self::ActiveSceneUnknown { .. } => "obs_check_hint_pick_scene",
+            Self::DanglingGroup { .. } | Self::GroupCycle { .. } => "obs_check_hint_check_groups",
+            Self::TransitionNotCarried { .. } => "obs_check_hint_set_transition",
+        }
+    }
+
     /// One human-readable line for the CLI report and the GUI list.
     pub fn describe(&self) -> String {
         match self {
@@ -126,6 +174,13 @@ impl ObsImportNote {
             }
             Self::PayloadNotCarried { source, field } => format!(
                 "{source:?}: OBS setting {field:?} has no counterpart in a Rivulet source (not carried)"
+            ),
+            Self::CanvasRescaled {
+                from_width,
+                from_height,
+            } => format!(
+                "the collection was authored on a {from_width}x{from_height} canvas; positions and sizes \
+                 were scaled to the 1920x1080 program canvas (crop and rotation keep their values)"
             ),
             Self::ScaleNotConverted { scene, source } => format!(
                 "{scene:?}/{source:?}: OBS scale is relative to the source size, which the collection \
@@ -187,6 +242,15 @@ impl ObsImportReport {
         !self.notes.is_empty()
     }
 
+    /// The differences as checklist rows: the fix hint plus the detail line,
+    /// in report order. Empty when the import mapped everything.
+    pub fn checklist(&self) -> Vec<(&'static str, String)> {
+        self.notes
+            .iter()
+            .map(|note| (note.checklist_hint(), note.describe()))
+            .collect()
+    }
+
     /// The human-readable report the CLI prints and the GUI shows before
     /// applying an import.
     pub fn describe(&self) -> String {
@@ -208,6 +272,154 @@ impl ObsImportReport {
             }
         }
         out
+    }
+}
+
+/// What a merge would add to the live collection, and which names had to
+/// change to stay unique.
+///
+/// Replace hands the imported managers over as they are. Merge keeps the live
+/// ones, so two decisions need a rule: a scene name that already exists gets a
+/// number (`Game` -> `Game (2)`), and the imported ids stay as they are because
+/// [`ObsImport`] mints fresh ones, so an imported source never shares a payload
+/// with a live source. The preview is exactly the plan [`ObsImport::merge_into`]
+/// applies, so the modal can show what will be added before anything changes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ObsMergePreview {
+    /// Scenes and folders added. A merge never removes anything.
+    pub scenes_added: usize,
+    /// Sources added next to the live ones.
+    pub sources_added: usize,
+    /// Scene items bound inside the added scenes.
+    pub bindings_added: usize,
+    /// `(incoming name, name it got)` for every scene renamed to stay unique.
+    pub renames: Vec<(String, String)>,
+}
+
+impl ObsMergePreview {
+    /// Whether the merge would change anything at all.
+    pub fn is_empty(&self) -> bool {
+        self.scenes_added == 0 && self.sources_added == 0 && self.bindings_added == 0
+    }
+}
+
+impl ObsImport {
+    /// The plan a merge into `live` would apply, without touching anything.
+    ///
+    /// Names are compared exactly, the same way the rename rule and the model
+    /// compare them: `Game` and `game` stay distinct scenes, so a merge never
+    /// renames a scene whose name merely looks similar.
+    pub fn merge_preview(
+        &self,
+        live: &SceneManager,
+        live_sources: &SourceManager,
+    ) -> ObsMergePreview {
+        let mut taken: HashSet<String> = live
+            .scenes()
+            .iter()
+            .map(|scene| scene.name.clone())
+            .collect();
+        let mut preview = ObsMergePreview::default();
+        for scene in self.scenes.scenes() {
+            let name = unique_scene_name(&scene.name, &taken);
+            if name != scene.name {
+                preview.renames.push((scene.name.clone(), name.clone()));
+            }
+            taken.insert(name);
+            preview.scenes_added += 1;
+        }
+        let (sources, bindings) = self.sources.current_collection();
+        let live_source_ids: HashSet<Uuid> = live_sources
+            .sources()
+            .iter()
+            .map(|source| source.id)
+            .collect();
+        preview.sources_added = sources
+            .iter()
+            .filter(|source| !live_source_ids.contains(&source.id))
+            .count();
+        // A pair counts once: OBS files can list the same group item twice
+        // (`groups[].items` and the group's own item list), and a merge must
+        // not turn that into two bindings.
+        let mut pairs: HashSet<(Uuid, Uuid)> = live_sources
+            .current_collection()
+            .1
+            .iter()
+            .map(|binding| (binding.source_id, binding.scene_id))
+            .collect();
+        let added = bindings
+            .iter()
+            .filter(|binding| pairs.insert((binding.source_id, binding.scene_id)))
+            .count();
+        preview.bindings_added = added;
+        preview
+    }
+
+    /// Add this collection to the live one instead of replacing it.
+    ///
+    /// The live scenes, sources and their bindings stay untouched; the imported
+    /// ones are appended, scene names that already exist get a number, and the
+    /// imported ids are kept, so every imported binding still names its own
+    /// source. A collection with no scene does not exist ([`import_collection`]
+    /// refuses it), so a merge always adds at least one scene. The caller owns
+    /// the undo step: the GUI suspends both managers' histories and records one
+    /// compound step, so `Ctrl+Z` removes the whole merge.
+    pub fn merge_into(
+        &self,
+        live: &mut SceneManager,
+        live_sources: &mut SourceManager,
+    ) -> ObsMergePreview {
+        let preview = self.merge_preview(live, live_sources);
+        if preview.is_empty() {
+            return preview;
+        }
+        let mut taken: HashSet<String> = live
+            .scenes()
+            .iter()
+            .map(|scene| scene.name.clone())
+            .collect();
+        for scene in self.scenes.scenes() {
+            let mut scene = scene.clone();
+            scene.name = unique_scene_name(&scene.name, &taken);
+            taken.insert(scene.name.clone());
+            live.add(scene);
+        }
+        let (sources, bindings) = self.sources.current_collection();
+        let mut pairs: HashSet<(Uuid, Uuid)> = live_sources
+            .current_collection()
+            .1
+            .iter()
+            .map(|binding| (binding.source_id, binding.scene_id))
+            .collect();
+        let bindings = bindings
+            .into_iter()
+            .filter(|binding| pairs.insert((binding.source_id, binding.scene_id)))
+            .collect();
+        live_sources.merge_collection(sources, bindings);
+        preview
+    }
+}
+
+/// `Name`, or `Name (2)`, `Name (3)`, ... — the first form not in `taken`.
+///
+/// An empty name (a collection entry OBS itself would not write) becomes
+/// `Scene (2)` rather than a bare `(2)`.
+fn unique_scene_name(base: &str, taken: &HashSet<String>) -> String {
+    let base = if base.trim().is_empty() {
+        "Scene"
+    } else {
+        base
+    };
+    if !taken.contains(base) {
+        return base.to_owned();
+    }
+    let mut index = 2;
+    loop {
+        let candidate = format!("{base} ({index})");
+        if !taken.contains(&candidate) {
+            return candidate;
+        }
+        index += 1;
     }
 }
 
@@ -259,6 +471,91 @@ pub fn import_file(path: &Path) -> Result<ObsImport, ObsImportError> {
     import_collection(&raw)
 }
 
+/// The folders OBS writes scene collections to, in search order.
+///
+/// OBS uses `%APPDATA%\obs-studio\basic\scenes` on Windows,
+/// `$XDG_CONFIG_HOME/obs-studio/basic/scenes` (usually `~/.config/...`) and
+/// `~/Library/Application Support/obs-studio/basic/scenes` on macOS. A portable
+/// install keeps its collection next to the OBS binary, which only the user
+/// knows; the welcome step lists what these standard folders hold.
+pub fn default_collection_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        roots.push(
+            PathBuf::from(appdata)
+                .join("obs-studio")
+                .join("basic")
+                .join("scenes"),
+        );
+    }
+    if let Some(config) = std::env::var_os("XDG_CONFIG_HOME") {
+        roots.push(
+            PathBuf::from(config)
+                .join("obs-studio")
+                .join("basic")
+                .join("scenes"),
+        );
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = PathBuf::from(home);
+        roots.push(
+            home.join(".config")
+                .join("obs-studio")
+                .join("basic")
+                .join("scenes"),
+        );
+        roots.push(
+            home.join("Library")
+                .join("Application Support")
+                .join("obs-studio")
+                .join("basic")
+                .join("scenes"),
+        );
+    }
+    roots
+}
+
+/// The scene collections (`.json` files) in one OBS scenes folder, by name.
+///
+/// A missing folder is not an error: a computer without OBS simply has none.
+pub fn find_collections(root: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut found: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_file()
+                && path
+                    .extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("json"))
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+/// Every collection in the standard OBS folders, most recently written first,
+/// so the collection the user last worked on is the one the welcome step
+/// preselects. Copies in two roots are reported once.
+pub fn find_default_collections() -> Vec<PathBuf> {
+    let mut found: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for root in default_collection_roots() {
+        for path in find_collections(&root) {
+            if found.iter().any(|(_, seen)| *seen == path) {
+                continue;
+            }
+            let modified = std::fs::metadata(&path)
+                .and_then(|meta| meta.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            found.push((modified, path));
+        }
+    }
+    found.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
+    found.into_iter().map(|(_, path)| path).collect()
+}
+
 /// Map an OBS collection document.
 ///
 /// The document is the JSON OBS writes to
@@ -294,6 +591,16 @@ struct RawCollection {
     sources: Vec<RawSource>,
     #[serde(default)]
     groups: Vec<RawGroup>,
+    /// Base canvas the collection was authored on. OBS 31+ writes it with the
+    /// collection so relative coordinates stay interpretable after a canvas
+    /// change; older collections omit it.
+    #[serde(default)]
+    resolution: Option<RawResolution>,
+    /// Canvas a version-2 collection was migrated from when it switched to
+    /// relative coordinates. The fallback for a file the frontend saved without
+    /// `resolution`.
+    #[serde(default)]
+    migration_resolution: Option<RawResolution>,
     #[serde(default)]
     transition: Option<String>,
     #[serde(default)]
@@ -395,6 +702,69 @@ struct RawPos {
     /// the centre.
     #[serde(default)]
     alignment: u32,
+}
+
+/// The collection's base canvas, as OBS writes it (`"resolution": {"x": .., "y": ..}`).
+#[derive(Debug, Default, Deserialize)]
+struct RawResolution {
+    #[serde(default)]
+    x: f32,
+    #[serde(default)]
+    y: f32,
+}
+
+impl RawCollection {
+    /// The canvas the collection's absolute `pos` and `bounds` are in.
+    ///
+    /// `resolution` is what OBS writes on every save; `migration_resolution`
+    /// is the second canvas a version-2 file names, used when the frontend had
+    /// no last-used resolution to store. A zero or negative edge is not a
+    /// canvas, so it is skipped instead of dividing by zero.
+    fn base_resolution(&self) -> Option<&RawResolution> {
+        [self.resolution.as_ref(), self.migration_resolution.as_ref()]
+            .into_iter()
+            .flatten()
+            .find(|resolution| resolution.x > 0.0 && resolution.y > 0.0)
+    }
+}
+
+/// How a collection's canvas pixels map onto Rivulet's program canvas.
+///
+/// Each axis scales on its own, the way OBS rescales a collection when its
+/// canvas changes: a layer keeps its relative place and size. A collection with
+/// a different aspect ratio is therefore stretched onto the 16:9 program canvas
+/// instead of leaving part of it unused, which is what the report's note says.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct CanvasScale {
+    x: f32,
+    y: f32,
+}
+
+impl CanvasScale {
+    /// No scaling: the collection already is on the program canvas.
+    const IDENTITY: Self = Self { x: 1.0, y: 1.0 };
+
+    /// Scale from a collection authored on `width` x `height` pixels.
+    fn new(width: f32, height: f32) -> Self {
+        Self {
+            x: crate::live_compositor::LIVE_CANVAS_WIDTH as f32 / width,
+            y: crate::live_compositor::LIVE_CANVAS_HEIGHT as f32 / height,
+        }
+    }
+
+    fn is_identity(self) -> bool {
+        (self.x - 1.0).abs() < f32::EPSILON && (self.y - 1.0).abs() < f32::EPSILON
+    }
+
+    /// Scale a position or offset.
+    fn point(self, x: f32, y: f32) -> (f32, f32) {
+        (x * self.x, y * self.y)
+    }
+
+    /// Scale a size.
+    fn size(self, width: f32, height: f32) -> (f32, f32) {
+        (width * self.x, height * self.y)
+    }
 }
 
 fn default_true() -> bool {
@@ -521,6 +891,20 @@ fn build(raw: RawCollection) -> ObsImport {
         skipped: 0,
         notes: Vec::new(),
     };
+
+    // The canvas the collection was authored on. A different base means every
+    // `pos`/`bounds` in the file refers to that canvas, not to Rivulet's
+    // 1920x1080 program canvas.
+    let base_canvas = raw.base_resolution();
+    let scale = base_canvas
+        .map(|base| CanvasScale::new(base.x, base.y))
+        .unwrap_or(CanvasScale::IDENTITY);
+    if let Some(base) = base_canvas.filter(|_| !scale.is_identity()) {
+        report.notes.push(ObsImportNote::CanvasRescaled {
+            from_width: base.x.round() as u32,
+            from_height: base.y.round() as u32,
+        });
+    }
 
     // Containers (scenes + groups) and their membership, as OBS names them.
     let scene_names: Vec<String> = raw
@@ -666,7 +1050,7 @@ fn build(raw: RawCollection) -> ObsImport {
                 });
                 continue;
             };
-            let (transform, scale_known) = transform_for(item);
+            let (transform, scale_known) = transform_for(item, scale);
             if !scale_known {
                 report.notes.push(ObsImportNote::ScaleNotConverted {
                     scene: raw_source.name.clone(),
@@ -772,20 +1156,26 @@ fn device_id(settings: &RawSettings) -> Option<String> {
 /// collection does not contain. `bounds` (when `bounds_type` is set) is absolute
 /// pixels, so it is the one size we can carry; otherwise the item keeps
 /// Rivulet's default frame size and `false` tells the caller to report it.
-fn transform_for(item: &RawItem) -> (Transform, bool) {
+///
+/// Position and size are converted through `scale` into program-canvas pixels;
+/// the rotation angle and the crop (source pixels) are canvas-independent and
+/// stay as they are.
+fn transform_for(item: &RawItem, scale: CanvasScale) -> (Transform, bool) {
     let mut transform = Transform::default();
     let bounds_usable = item.bounds_type != 0 && item.bounds.x > 0.0 && item.bounds.y > 0.0;
     if bounds_usable {
-        transform.width = item.bounds.x;
-        transform.height = item.bounds.y;
+        let (width, height) = scale.size(item.bounds.x, item.bounds.y);
+        transform.width = width;
+        transform.height = height;
     }
     transform.rotation = item.rot;
     // OBS positions an item by its alignment anchor; Rivulet's transform is
     // the top-left corner, so the anchor offset is subtracted. An anchor of 0
     // (top-left) leaves the position untouched.
     let (fx, fy) = alignment_factors(item.pos.alignment);
-    transform.x = item.pos.x - fx * transform.width;
-    transform.y = item.pos.y - fy * transform.height;
+    let (x, y) = scale.point(item.pos.x, item.pos.y);
+    transform.x = x - fx * transform.width;
+    transform.y = y - fy * transform.height;
     (transform, bounds_usable)
 }
 
@@ -809,4 +1199,353 @@ fn crop_for(item: &RawItem) -> Crop {
         item.crop_right.max(0) as u32,
         item.crop_bottom.max(0) as u32,
     )
+}
+
+#[cfg(test)]
+mod welcome_tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("rivulet-obs-welcome-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch directory");
+        dir
+    }
+
+    #[test]
+    fn find_collections_lists_json_files_by_name_only() {
+        let dir = scratch("find");
+        std::fs::write(dir.join("b.json"), "{}").expect("b");
+        std::fs::write(dir.join("a.JSON"), "{}").expect("a");
+        std::fs::write(dir.join("notes.txt"), "x").expect("txt");
+        std::fs::create_dir_all(dir.join("folder.json")).expect("dir");
+        let found = find_collections(&dir);
+        let names: Vec<String> = found
+            .iter()
+            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["a.JSON".to_string(), "b.json".to_string()]);
+        assert!(find_collections(&dir.join("missing")).is_empty());
+    }
+
+    #[test]
+    fn merge_collection_keeps_ids_and_skips_a_second_import() {
+        let mut manager = SourceManager::new();
+        let scene = Uuid::new_v4();
+        let source = Source::new("Facecam".to_string(), SourceKind::Webcam);
+        let source_id = source.id;
+        let binding = crate::SceneSource::new(source_id, scene);
+        assert_eq!(
+            manager.merge_collection(vec![source.clone()], vec![binding.clone()]),
+            1
+        );
+        assert_eq!(manager.scene_sources(scene).len(), 1);
+        assert_eq!(
+            manager.get_source(source_id).map(|s| s.name.as_str()),
+            Some("Facecam")
+        );
+        // The same collection again adds nothing, and the binding count says so.
+        assert_eq!(manager.merge_collection(vec![source], vec![binding]), 0);
+        assert_eq!(manager.scene_sources(scene).len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod obs_checklist_tests {
+    use super::*;
+
+    fn every_note() -> Vec<ObsImportNote> {
+        vec![
+            ObsImportNote::UnsupportedSource {
+                name: "Denoise".to_string(),
+                obs_id: "obs_nvidia_denoiser".to_string(),
+            },
+            ObsImportNote::PayloadNotCarried {
+                source: "Overlay".to_string(),
+                field: "url".to_string(),
+            },
+            ObsImportNote::CanvasRescaled {
+                from_width: 2560,
+                from_height: 1440,
+            },
+            ObsImportNote::ScaleNotConverted {
+                scene: "Game".to_string(),
+                source: "Facecam".to_string(),
+            },
+            ObsImportNote::SceneOrderDerived,
+            ObsImportNote::ActiveSceneUnknown {
+                name: "Intro".to_string(),
+            },
+            ObsImportNote::DanglingItem {
+                scene: "Game".to_string(),
+                source: "Gone".to_string(),
+            },
+            ObsImportNote::DanglingGroup {
+                name: "Overlays".to_string(),
+            },
+            ObsImportNote::GroupCycle {
+                name: "Nested".to_string(),
+            },
+            ObsImportNote::TransitionNotCarried {
+                name: "Stinger".to_string(),
+                duration_ms: Some(500),
+            },
+        ]
+    }
+
+    #[test]
+    fn every_note_names_a_fix_that_exists_in_both_languages() {
+        for note in every_note() {
+            let key = note.checklist_hint();
+            assert!(key.starts_with("obs_check_hint_"), "{key}");
+            let english = crate::Locale::En.tr(key);
+            let german = crate::Locale::De.tr(key);
+            assert_ne!(english, key, "{key} needs an English hint");
+            assert_ne!(german, key, "{key} needs a German hint");
+            assert_ne!(english, german, "{key} must be translated, not copied");
+        }
+    }
+
+    #[test]
+    fn the_checklist_keeps_report_order_and_pairs_each_note_with_its_hint() {
+        let report = ObsImportReport {
+            collection: "Legacy".to_string(),
+            scenes: 1,
+            folders: 0,
+            sources: 1,
+            bindings: 1,
+            skipped: 1,
+            notes: every_note(),
+        };
+        let rows = report.checklist();
+        assert_eq!(rows.len(), report.notes.len());
+        for (index, note) in report.notes.iter().enumerate() {
+            assert_eq!(rows[index].0, note.checklist_hint());
+            assert_eq!(rows[index].1, note.describe());
+        }
+    }
+
+    #[test]
+    fn a_clean_import_has_an_empty_checklist() {
+        let report = ObsImportReport {
+            collection: "Legacy".to_string(),
+            scenes: 1,
+            folders: 0,
+            sources: 1,
+            bindings: 1,
+            skipped: 0,
+            notes: Vec::new(),
+        };
+        assert!(report.checklist().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod obs_merge_tests {
+    use super::*;
+
+    /// One scene and one group, each holding the same image: enough to exercise
+    /// names, ids and bindings without depending on the full mapping. The group
+    /// lists the member twice (`groups[].items` and its own item list), the way
+    /// some OBS files do, so the merge has to bind it once.
+    const MERGE_COLLECTION: &str = r#"{
+        "name": "OBS",
+        "current_scene": "Game",
+        "scene_order": [{"name": "Game"}, {"name": "Overlays"}],
+        "groups": [{"name": "Overlays", "items": [{"name": "Logo"}]}],
+        "sources": [
+            {"id": "scene", "name": "Game", "settings": {"items": [{"name": "Logo"}]}},
+            {"id": "group", "name": "Overlays", "settings": {"items": [{"name": "Logo"}]}},
+            {"id": "image_source", "name": "Logo", "settings": {"file": "logo.png"}}
+        ]
+    }"#;
+
+    fn imported() -> ObsImport {
+        import_collection(MERGE_COLLECTION).expect("the fixture imports")
+    }
+
+    fn names(scenes: &SceneManager) -> Vec<&str> {
+        scenes
+            .scenes()
+            .iter()
+            .map(|scene| scene.name.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn merging_into_an_empty_collection_adds_everything() {
+        let import = imported();
+        let mut scenes = SceneManager::new();
+        let mut sources = SourceManager::new();
+
+        let preview = import.merge_into(&mut scenes, &mut sources);
+
+        assert_eq!(preview.scenes_added, import.scenes.scenes().len());
+        assert_eq!(preview.scenes_added, 2, "the scene and the folder");
+        assert_eq!(preview.sources_added, 1);
+        assert_eq!(
+            preview.bindings_added, 2,
+            "the scene and the group each hold the image"
+        );
+        assert!(preview.renames.is_empty(), "nothing to rename yet");
+        assert_eq!(scenes.scenes().len(), preview.scenes_added);
+        assert_eq!(sources.sources().len(), preview.sources_added);
+        assert_eq!(
+            sources.current_collection().1.len(),
+            preview.bindings_added,
+            "every added binding lands in its own scene"
+        );
+        assert!(scenes.active().is_some(), "the first scene becomes active");
+    }
+
+    #[test]
+    fn a_same_named_scene_gets_a_number_instead_of_duplicating() {
+        let live = Scene::new("Game".to_string());
+        let live_id = live.id;
+        let mut scenes = SceneManager::new();
+        scenes.add(live);
+        let mut sources = SourceManager::new();
+        let import = imported();
+
+        let preview = import.merge_preview(&scenes, &sources);
+        assert_eq!(
+            preview.renames,
+            vec![("Game".to_string(), "Game (2)".to_string())],
+            "the preview names the rename before anything changes"
+        );
+
+        let done = import.merge_into(&mut scenes, &mut sources);
+
+        assert_eq!(done, preview, "the merge applies exactly the plan");
+        assert!(scenes.get(live_id).is_some(), "the live scene stays");
+        assert_eq!(
+            names(&scenes),
+            vec!["Game", "Game (2)", "Overlays"],
+            "order and names are deterministic"
+        );
+        let renamed = scenes
+            .scenes()
+            .iter()
+            .find(|scene| scene.name == "Game (2)")
+            .expect("the imported scene");
+        assert_eq!(
+            sources.source_count_in_scene(renamed.id),
+            1,
+            "the renamed scene keeps its own item"
+        );
+        assert_eq!(
+            sources.source_count_in_scene(live_id),
+            0,
+            "the live scene does not gain the imported item"
+        );
+    }
+
+    #[test]
+    fn a_same_named_folder_gets_a_number_too() {
+        let mut scenes = SceneManager::new();
+        scenes.add(Scene::new("Overlays".to_string()));
+        let mut sources = SourceManager::new();
+        let import = imported();
+
+        let preview = import.merge_into(&mut scenes, &mut sources);
+
+        assert_eq!(
+            preview.renames,
+            vec![("Overlays".to_string(), "Overlays (2)".to_string())],
+            "a folder name collision renames the incoming folder"
+        );
+        assert_eq!(names(&scenes), vec!["Overlays", "Game", "Overlays (2)"]);
+        let folder = scenes
+            .scenes()
+            .iter()
+            .find(|scene| scene.name == "Overlays (2)")
+            .expect("the imported folder");
+        assert_eq!(
+            sources.source_count_in_scene(folder.id),
+            1,
+            "the renamed group keeps its own member"
+        );
+        assert!(
+            folder.parent.is_none(),
+            "the imported group is still a root of the merged tree"
+        );
+    }
+
+    #[test]
+    fn a_same_named_source_stays_a_separate_instance() {
+        let mut scenes = SceneManager::new();
+        let live_scene = scenes.add(Scene::new("Main".to_string()));
+        let mut sources = SourceManager::new();
+        let live_source = sources.add_source(Source::new("Logo".to_string(), SourceKind::Image));
+        sources.bind_source(live_source, live_scene, None);
+        let import = imported();
+
+        let imported_source_id = import
+            .sources
+            .sources()
+            .iter()
+            .find(|source| source.name == "Logo")
+            .map(|source| source.id)
+            .expect("the imported Logo");
+        let preview = import.merge_into(&mut scenes, &mut sources);
+
+        assert!(
+            preview.renames.is_empty(),
+            "the live collection has a Main scene, so no imported name collides"
+        );
+        assert!(
+            sources.get_source(live_source).is_some(),
+            "the live source stays"
+        );
+        assert_ne!(imported_source_id, live_source, "no shared payload");
+        assert!(
+            sources.get_source(imported_source_id).is_some(),
+            "the imported source joins as its own instance"
+        );
+        assert_eq!(
+            sources
+                .sources()
+                .iter()
+                .filter(|source| source.name == "Logo")
+                .count(),
+            2,
+            "both Logos exist side by side"
+        );
+        assert_eq!(
+            sources.source_count_in_scene(live_scene),
+            1,
+            "the live binding is untouched"
+        );
+    }
+
+    #[test]
+    fn a_merge_reports_only_what_it_adds() {
+        let import = imported();
+        let mut scenes = SceneManager::new();
+        let mut sources = SourceManager::new();
+
+        let preview = import.merge_preview(&scenes, &sources);
+        assert_eq!(preview.bindings_added, 2);
+        assert_eq!(preview.sources_added, 1);
+        assert_eq!(preview.scenes_added, 2);
+
+        import.merge_into(&mut scenes, &mut sources);
+        let second = import.merge_preview(&scenes, &sources);
+        assert_eq!(
+            second.scenes_added, 2,
+            "a second merge adds the scenes again, under numbered names"
+        );
+        assert_eq!(
+            second.renames,
+            vec![
+                ("Game".to_string(), "Game (2)".to_string()),
+                ("Overlays".to_string(), "Overlays (2)".to_string()),
+            ]
+        );
+        assert_eq!(
+            second.sources_added, 0,
+            "the same staged import carries the same source ids, so the source is already there"
+        );
+    }
 }

@@ -52,6 +52,13 @@ verified by tests) and leaves transmission as an explicitly documented
 follow-up. This mirrors how other staged contracts ship (e.g. the NDI
 "config contract done, runtime evidence remaining" pattern).
 
+The deferred crash-report upload uses the same split ([`logging.md`](logging.md),
+"Deferred crash-report upload"): the envelope, the queue, the per-report
+consent dialog and the retry policy ship and are unit-tested, while the
+reviewed HTTPS sender stays a separate, documented follow-up — and a build
+without the compiled-in endpoint installs no transport, so no dialog is
+offered there either.
+
 ## Wiring
 
 - **Core:** `rivulet-core/src/telemetry.rs` — `TelemetryEvent`,

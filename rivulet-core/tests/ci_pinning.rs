@@ -10,7 +10,39 @@ fn repo_file(rel: &str) -> PathBuf {
 }
 
 fn read(rel: &str) -> String {
+    // The GUI's drawing code is split per view; a pin on the GUI surface has to
+    // see all of it, not just the file that keeps the state.
+    if rel == "rivulet-gui/src/app.rs" {
+        return gui_source();
+    }
     fs::read_to_string(repo_file(rel)).unwrap_or_else(|e| panic!("failed to read {rel}: {e}"))
+}
+
+/// The GUI sources as one text: the per-view modules first (sorted by name),
+/// then `src/app.rs`. Ordering pins therefore still see the view code before
+/// the shared helpers.
+fn gui_source() -> String {
+    let views_dir = repo_file("rivulet-gui/src/app/views");
+    let mut sources = Vec::new();
+    let mut views: Vec<PathBuf> = fs::read_dir(&views_dir)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", views_dir.display()))
+        .map(|entry| entry.expect("directory entry").path())
+        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("rs"))
+        .collect();
+    views.sort();
+    for path in views {
+        sources.push(
+            fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display())),
+        );
+    }
+    sources.push(app_rs_source());
+    sources.join("\n")
+}
+
+fn app_rs_source() -> String {
+    let path = repo_file("rivulet-gui/src/app.rs");
+    fs::read_to_string(&path).unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()))
 }
 
 const WORKFLOWS: &[&str] = &[
@@ -85,20 +117,20 @@ const PINNED_ACTIONS: &[(&str, &str)] = &[
         "v3.0.5",
     ),
     (
-        "github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934",
-        "v4.39.5",
+        "github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3",
+        "v4.39.6",
     ),
     (
-        "github/codeql-action/autobuild@915412ff23e8b7659517e607487dbeae018f2934",
-        "v4.39.5",
+        "github/codeql-action/autobuild@819595899d1cfe1cc8699600736abce75d59edb3",
+        "v4.39.6",
     ),
     (
-        "github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934",
-        "v4.39.5",
+        "github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3",
+        "v4.39.6",
     ),
     (
-        "github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934",
-        "v4.39.5",
+        "github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3",
+        "v4.39.6",
     ),
     (
         "actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec",
@@ -9232,6 +9264,7 @@ fn obs_import_surface_is_pinned() {
     for variant in [
         "UnsupportedSource",
         "PayloadNotCarried",
+        "CanvasRescaled",
         "ScaleNotConverted",
         "SceneOrderDerived",
         "ActiveSceneUnknown",
@@ -10951,6 +10984,7 @@ fn the_previous_crash_upload_is_a_seam_that_ships_empty() {
         "pub trait CrashReportSink",
         "pub fn install_panic_hook",
         "pub fn read_latest",
+        "pub fn read_all",
         "pub fn write_record",
         "pub fn clear(",
         "pub fn fingerprint",
@@ -11024,7 +11058,7 @@ fn the_previous_crash_upload_is_a_seam_that_ships_empty() {
         "the crash hook must be installed before the app can panic"
     );
     for marker in [
-        "rivulet_core::crash_record::read_latest(&app.crash_record_dir)",
+        "rivulet_core::crash_record::read_all(&app.crash_record_dir)",
         "rivulet_core::crash_record::clear(&self.crash_record_dir)",
         "ui.add_enabled(crashed, upload)",
         "self.tr(\"help_menu\")",
@@ -11983,6 +12017,30 @@ fn live_scene_composition_reaches_the_output() {
 
     let app = read("rivulet-gui/src/app.rs");
     assert!(app.contains("fn compose_output_frame("));
+    // The Live picture must keep using the compositor's own geometry instead of
+    // a second layout implementation, or a crop/rotation would silently read
+    // differently on screen than in the encoded frame.
+    let snapshot = read("rivulet-core/src/scene_snapshot.rs");
+    for marker in [
+        "pub fn layer_bounds(",
+        "pub fn crop_region(",
+        "pub fn layer_tile_color(",
+    ] {
+        assert!(
+            snapshot.contains(marker),
+            "scene_snapshot.rs must share {marker} with the Live picture"
+        );
+    }
+    for marker in [
+        "rivulet_core::layer_bounds(",
+        "rivulet_core::crop_region(",
+        "rivulet_core::layer_tile_color(",
+    ] {
+        assert!(
+            app.contains(marker),
+            "the Live picture must paint through {marker}"
+        );
+    }
     assert!(app.contains("scene_composition_default"));
     assert!(app.contains("compose_scene: scene_composition_default()"));
     assert!(app.contains("#[serde(default = \"scene_composition_default\")]"));

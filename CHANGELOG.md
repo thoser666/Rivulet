@@ -1,5 +1,10 @@
 ## [Unreleased]
 
+- ci(deps): **`github/codeql-action` moves to v4.39.6.** Upstream published
+  v4.39.6 while the branch was in review, and the blocking
+  `Stale Action Pins (gate)` fails a PR on any same-major release it has not
+  taken. The init/autobuild/analyze/upload-sarif pins move together,
+  `docs/ci-action-pins.md` is regenerated and `PINNED_ACTIONS` matches.
 - fix(deps): **wasmtime 51.0.1 and serde_json 1.0.157 clear the December
   RustSec advisories.** Fourteen advisories covered `wasmtime` 49.0.7 (memory
   corruption when a component instantiates a non-exported module, Cranelift
@@ -14,13 +19,446 @@
   none of which changed shape. The `cache` feature stays off because the
   sandbox never uses it. A yanked `pin-project-lite` 0.2.16/0.2.17 also moves to
   0.2.19 in both lockfiles, because the yanked check fails on it.
+- feat(gui): **an OBS import can merge instead of replace.** The report modal
+  now offers *Replace* and *Merge*, shows what the chosen action adds, and names
+  every scene it must rename to stay unique (`Game` -> `Game (2)`) before Apply.
+  Merge keeps the live scenes, sources and bindings, adds the imported ones as
+  their own instances and lands as one undo step. The first-start welcome step
+  uses the same rule. New `ObsImport::merge_preview` / `merge_into` and
+  `ObsMergePreview` in `rivulet-core` (`docs/scene-management.md`).
+- feat(gui): **the OBS import shows a checklist of what to fix.** The report
+  modal and the first-start welcome step now list every difference with the fix
+  next to it (add a missing source, check the layout, set the transition, and so
+  on), so a skipped source type cannot hide in a paragraph. New
+  `ObsImportNote::checklist_hint` and `ObsImportReport::checklist`, EN/DE hints.
+- feat(gui): **autosave with restore after a crash.** A snapshot of the scenes
+  and sources is written on the first frame, once a minute and on exit, next to
+  a session marker; a marker left behind means the previous run crashed, and the
+  snapshot is offered for restore instead of being overwritten. Restore is one
+  undo step, Discard deletes the snapshot, and the write is atomic. New
+  `rivulet-gui/src/autosave.rs` (see `docs/session-safety.md`).
+- feat(gui): **statistics dock.** A floating window shows the engine's
+  recording and stream numbers — frame rate, encoder load, frames, file size,
+  uptime, bitrate, dropped frames and queue fill — or an honest idle line when
+  nothing runs (`docs/statistics.md`).
+- feat(gui): **closing while streaming or recording asks first.** A close
+  request from the window button or the window manager is cancelled while an
+  output runs, and a short question names what runs: a stream, a recording, or
+  both. "Keep running" returns to the session; "Close anyway" remembers the
+  decision and closes at once. If the output ends while the question is open,
+  closing works again without it. EN/DE keys, tests for the
+  body selection and an `egui_kittest` test for the dialog.
+- docs: the OBS roadmap lists the open OBS switcher gaps (docks, transitions,
+  advanced audio, statistics, filter chain, source groups, collection manager,
+  menu bar) and links the three most important ones to their issues (#484,
+  #485, #486). No code changes.
+- feat(gui): **the first start offers to take over an OBS collection.** The
+  welcome step looks in the standard `obs-studio/basic/scenes` folders (new
+  core helpers `default_collection_roots`, `find_collections` and
+  `find_default_collections`), preselects the most recently written collection,
+  imports it through the existing `obs_import` mapper and merges the scenes and
+  sources into the current profile (`SourceManager::merge_collection` keeps the
+  ids and skips a second import of the same file). It names the differences
+  before the user relies on the result: OBS groups become folders, a non-1080p
+  canvas is scaled, transitions move from the collection to folders, filters and
+  unknown source types do not carry over, and the core report lists every skipped
+  or approximated item. The step shows once (`obs_welcome_seen`, persisted),
+  and its text exists in English and German.
+- feat(gui): **the source list has an OBS-style right-click menu and drag
+  order.** A layer row now opens Filters, Properties, Transform (reset
+  position/size, reset crop), Order (front, raise, lower, back) and Copy;
+  Raise/Lower renumber the paint order through the same helper as the drop, so
+  two layers can no longer share a `z_order` and a step cannot become a no-op.
+  Dragging a row onto another moves it in front of that row, a locked layer
+  keeps its place and says why, and a drop reports "Layer order changed."
+  Filters open the existing chroma-key control in a window instead of a second
+  filter UI. EN/DE keys, core `move_source_before` tests, GUI menu/drag tests
+  and a `ui_smoke` source contract cover the new path.
+- feat(gui): **a failed update check says what failed.** The check now tells a
+  used-up GitHub request limit (with the time the quota frees again), an
+  unreachable network and a server error apart, each with its own sentence,
+  instead of showing the raw client text. A `403` that is not a used-up quota
+  stays a server error, so a blocked request is not mistaken for a wait.
+- fix(gui): **a recording cannot start while an update installs.** The app
+  closes as soon as the installer runs, so a take started in that window would
+  be cut off. The Record buttons, the hotkey, MIDI and the OBS WebSocket
+  `StartRecord` request all refuse, the record buttons now say why, and the
+  WebSocket answer names the install instead of a missing source.
+- fix(gui): **installing an update waits while a recording or a stream runs.**
+  The installer replaces the running files and the app quits right after it
+  starts, so a live take would be cut off. Settings now disables
+  "Install & Restart" and says why, and a click that arrives anyway is dropped
+  instead of queued, so the install cannot start by itself when the session
+  ends.
+- fix(updater): **a stalled update request gives up instead of hanging.** The
+  check stops after 30 seconds (10 to connect) and a package download after
+  five minutes; a timed-out attempt shows the usual error and can be retried.
+  Before, one stalled request left `Checking` on screen and kept Download and
+  Install disabled for the rest of the session.
+- feat(gui): **a waiting crash report can be retried from Settings.** The row
+  in Settings → Crash report now offers "Try now", which starts one attempt
+  even after the launch's three attempts are spent; without it the only way
+  was a restart. The attempt still runs alone: the button is disabled while
+  another attempt is in flight.
+- feat(gui): **a release can be skipped for good.** Settings → Updates offers
+  "Skip this version"; the choice is kept across restarts and the top-bar hint
+  stays quiet for that release until a newer one appears. "Show it again"
+  clears it, and the download button stays available either way.
+- feat(updater): **the update check sends the release list's ETag.** An
+  unchanged list answers `304 Not Modified`, which costs no GitHub rate-limit
+  request; the last offered release stays in a cache, so the hint does not
+  disappear when the list is unchanged.
+- feat(gui): **the startup update check is throttled.** The time of the last
+  check is kept across restarts, and a launch less than six hours after it
+  skips the automatic check: the request needs no token, so it shares GitHub's
+  per-IP rate limit, and a restart loop must not spend one request per launch.
+  The Settings button still checks immediately.
+- feat(gui): **a newer release is visible from the first frame.** The update
+  check now runs once at startup instead of waiting for Settings to be
+  opened, and a quiet top-bar hint opens Settings → Updates; nothing is
+  downloaded or installed without a click.
+- fix(crash-upload): **a waiting report that expires unsent no longer
+  disappears without a word.** Settings → Crash report now says how many
+  waiting reports expired unsent, and the queue file keeps their ids apart
+  from a deliberate decline; the crash record stays for the manual path.
+- fix(crash-upload): **expiry cannot strand a running attempt, an open
+  dialog, or a clock that jumped.** A queued report past its month now
+  expires only between attempts, so a delivery still reaches the ledger and
+  its crash record is removed; a consent dialog closes with its report
+  instead of offering buttons that cannot act; and a crash record whose
+  timestamp lies more than a day in the future expires instead of keeping
+  its body until that timestamp plus a month.
+
+- feat(gui): **Settings can file a feature request on the same local-only
+  path as a crash report.** The crash-report section gained a title and a
+  description field: the text is redacted for stream URLs and home paths
+  (with the counts disclosed in the issue), and the button opens a prefilled
+  GitHub issue labeled `enhancement` instead of the crash body. Nothing is
+  transmitted by Rivulet — the text is percent-encoded into the issue
+  composer, and a browser that cannot be opened leaves the URL on the
+  clipboard instead.
+
+- fix(crash-upload): **a queued report expires after 30 days and carries the
+  crash's own time.** The queue kept every queued body on disk until it was
+  delivered or declined, and stamped `created_unix` with the launch that
+  offered it, so a report found a week after the crash looked a week younger
+  and a body nobody ever sent stayed forever. A queued report now expires 30
+  days after the crash: the queued text and its slot go, the id is remembered
+  so the crash record cannot queue it again, and the record itself stays for
+  the manual path. The envelope's `created_unix` is the record's
+  `timestamp_unix`, not the offering launch's clock, and loading a queue file
+  rewrites it without the expired bodies.
+
+- feat(crash-upload): **a build can carry a crash-report sender.** The queue,
+  the consent dialog and the retry policy existed without anything on the
+  wire. `rivulet-core/src/crash_upload_http.rs` now sends one
+  `PUT {endpoint}/reports/{id}` with the JSON envelope (one 30 s budget, no
+  redirects followed), maps `2xx` to a delivered link — the
+  `Location` header when it is an absolute `https://` URL, the request URL
+  otherwise — `408`/`425`/`429`/`5xx` to a retry with `Retry-After` in
+  seconds, and a redirect or any other status to a permanent refusal that
+  names only the status. It is installed only when the build compiled
+  `RIVULET_CRASH_UPLOAD_URL` in (`RivuletApp::new`), and only `https://` is
+  accepted, so a shipped build still has no way to send anything.
+
+- fix(gui): **a waiting report says why no attempt starts, and a sender
+  that never returns is a retry.** A due report whose launch had spent
+  its three attempts, or whose attempt was stuck in a sender that never
+  came back, showed a next-attempt time that had already passed and then
+  nothing happened. The row now says that an attempt is running, that the
+  launch's attempts are spent (the next start tries again), or that the
+  attempt starts in the next frame, and an attempt without an answer
+  after 60 s is recorded as a retry, so the backoff grows and the late
+  answer is dropped instead of applied twice.
+
+- feat(gui): **the crash-report section shows what is still waiting.** The
+  section listed only the delivered links, so a report that kept failing
+  was invisible — the first real failure looked like nothing happened.
+  Above the links it now lists the waiting reports with their title and
+  either the next attempt in UTC with the attempt count or the missing
+  consent decision, and below the links the last refusal of the service
+  with its reason (kept in memory only, never written to disk). The
+  one-shot status line no longer duplicates the refusal.
+
+- fix(gui): **a crash report is built from the log of its own day.** The
+  report text — and with it the report id — was built from *today's* log, so
+  the same crash record rebuilt a different id on a later launch: `Keep
+  local` asked about the same crash again, and the ledger of delivered
+  reports no longer recognised the one it had already delivered. The report
+  now reads the daily log of the day each pending crash happened, still
+  appends the record's own `RIVULET CRASH` block, and contributes nothing
+  for a day whose log retention already deleted it — the record alone still
+  carries the crash. Without a pending record the button keeps reporting
+  today's log. Pinned by
+  `a_report_is_built_from_the_log_of_the_day_the_crash_happened`; the
+  manual procedure in `docs/logging.md` says which log it reads.
+
+- feat(chat): **the chat overlay is adjustable from the dock.** Font size, line
+  count and panel opacity were baked into `ChatOverlayStyle::default()`, so
+  tuning the panel to a stream meant editing code. The chat dock now has a
+  folded **Chat overlay (scene layer)** section with three sliders (font size
+  1–6, lines 1–20, panel opacity 0–100 %); the values live in the persisted
+  `ChatOverlaySettings`, are clamped before they reach the renderer and are
+  part of the frame cache key, so moving a slider rebuilds the panel on the
+  next frame. A translucent panel is blended over the scene by the compositor,
+  so the Live picture and the recording agree on it. The documented limits —
+  no emotes or badges, uppercase-only bitmap font, non-ASCII characters as `?`
+  — sit next to the controls and in `docs/twitch-chat.md`.
+
+- feat(core): **crash records carry a backtrace, and reports print it.** A
+  record held only the panic message and its `file:line`, so a report said
+  where a panic happened but not how the code got there — and with
+  `panic = "abort"` there is no later process to reconstruct it. The hook now
+  captures `std::backtrace::Backtrace::force_capture()` (independent of
+  `RUST_BACKTRACE`), redacts home paths and stream URLs before the record
+  reaches the disk, bounds the trace to 40 frames / 8 kB (a cut trace says
+  `... N more frame(s) omitted`) and writes it as an indented `backtrace:`
+  section. The report prints each block's trace in its own fenced block, and a
+  record written before the section existed still parses and simply shows
+  none.
+
+- feat(chat): **chat can be put on the scene as a layer.** The dock was the
+  only place chat existed, so a streamer could not show it on the program. A
+  new `SourceKind::Chat` layer renders the dock's bounded newest messages into
+  an RGBA frame (`rivulet-core::chat_overlay`) and the compositor attaches it
+  like a capture or browser frame, so the Live picture and the encoded file
+  show the same pixels. The frame uses a built-in 5x7 bitmap font (uppercase,
+  no emotes yet), wraps long lines, keeps the newest eight by default, renders
+  an empty panel for an empty dock and falls back to its coral layout tile
+  before the first frame exists. `rivulet-core/tests/chat_scene_layer.rs`
+  composes a chat layer and finds its text in the composed canvas.
+
+- feat(gui): **the Live picture shows the preset's output scaling.** A
+  `720p30` recording is 1280x720, but the Live picture kept painting the
+  1920x1080 scene canvas, so the preview carried detail (and, for the 4:3
+  `480p30` preset, framing) that the file never has. The picture box now
+  reserves and paints the preset's output size; a preset whose aspect differs
+  from the canvas gets the black letterbox `videoscale` adds instead of a
+  stretched program. The tests push the rendered picture and the composed frame
+  through one model of that scaling, so a preview drift cannot hide behind the
+  scaler.
+
+- fix(chat): **Kick chat connects over `wss://` as well as `ws://`.** The Kick
+  worker refused a TLS Pusher endpoint with "Kick wss:// is not supported
+  yet", so an installation behind a TLS requirement could not join Kick chat at
+  all. The socket is now wrapped in a rustls client stream (trusting the OS
+  certificate store) when the endpoint starts with `wss://`; the TLS and
+  WebSocket handshakes run under their own 10 s budget before the loop's 500 ms
+  read timeout applies, and a certificate failure is reported as a TLS error
+  instead of a handshake that never finishes.
+  `wss_endpoint_completes_a_tls_handshake_and_reads_chat` drives the client
+  against a local TLS listener with a self-signed `localhost` certificate and
+  reads a Pusher chat event through the encrypted stream.
+
+- fix(core): **the encoder pins BT.709, so a recording keeps the preview's
+  colours.** The encoder input caps named only the pixel format (I420/NV12), so
+  `videoconvert` chose a matrix from the geometry — BT.601 for SD — and the
+  encoder wrote that into the bitstream; a player assuming BT.709 for the file
+  then showed it paler than the Live picture. Every backend and codec now asks
+  for `colorimetry=bt709` with `range=limited`: the matrix is what lands in the
+  VUI, and the range field keeps the conversion deterministic instead of
+  relying on `videoconvert`'s default. `rivulet-core/tests/encoder_colorimetry.rs`
+  encodes a composed frame with six flat patches (near-black, mid grey,
+  near-white and the three primaries), decodes it again, compares every patch
+  with the composed colour within eight levels and asserts the file declares
+  BT.709 — without the pin an SD file carries BT.601, which is exactly what a
+  BT.709 player renders wrong.
+
+- fix(gui): **the Live picture paints the capture, not the composed frame, and
+  its box is the 1920x1080 canvas.** While a recording ran, the compositor's
+  output frame doubled as the capture thumbnail and the picture used that
+  thumbnail as a capture layer's pixels: the program appeared inside itself,
+  squeezed into the layer box, while the encoder wrote the raw capture there.
+  The output frame and the raw capture now travel in separate previews
+  (`recording_preview` follows what the encoder receives, `capture_preview`
+  holds the frame the picture paints), and the picture box is reserved from the
+  scene canvas instead of the last frame, so a 4:3 monitor preview no longer
+  squashes the 16:9 program or shifts the box when the first composed frame
+  arrives. Tests:
+  `the_program_picture_paints_the_capture_not_the_composed_frame` feeds a scene
+  with a placed capture through `compose_output_frame` like a recording tick and
+  compares the headless picture with the composed frame,
+  `the_preflight_preview_paints_the_raw_capture` does the same for the preflight
+  state through `compose_scene`, and
+  `the_live_picture_box_is_the_scene_canvas_not_the_last_frame` draws the Live
+  picture against a 4:3 capture preview and measures the reserved box. Both
+  comparisons also assert the raw quadrant pixels inside the capture box and the
+  canvas background around it, so a picture painting the composed canvas into
+  the layer cannot pass.
+
+- fix(core): **a scaled layer is filtered bilinearly in the recording and the
+  stream, like the Live picture.** `SceneSnapshot::render_rgba` sampled scaled
+  layers at the nearest texel while the Live picture's textures use `LINEAR`,
+  so every scaled layer was jaggier on air than in the preview — a whole-texel
+  jump at every seam. The compositor now interpolates bilinearly with the
+  mapping the texture filter uses (canvas pixel centre to texel space, indices
+  clamped to the frame), still copies pixels that map onto a single texel
+  unchanged (a 1:1 full-canvas capture stays byte-identical), and blends the
+  interpolated colour premultiplied. The contract is documented in
+  `docs/ui-design.md` ("Picture sampling"); the tolerance test
+  `a_scaled_layer_looks_the_same_in_the_preview_and_the_encoded_frame` doubles a
+  capture layer's footprint and allows two levels of difference, and
+  `a_scaled_layer_samples_bilinearly_between_texels` pins the blended seam.
+
 - ci(deps): **`softprops/action-gh-release` moves to v3.0.5.** Upstream
   published v3.0.5 after the v3.0.4 pin, and the blocking
-  `Stale Action Pins (gate)` check fails a PR on any same-major release it has
-  not taken, so every open PR went red for a reason its change had no part in.
-  The pin moves `8a0cd65` -> `88b7839` in `ci.yml` and `release.yml`;
-  `docs/ci-action-pins.md` is regenerated and the `PINNED_ACTIONS` table in
-  `rivulet-core/tests/ci_pinning.rs` matches.
+  `Stale Action Pins (gate)` check fails an open PR on any same-major release
+  it has not taken, so the gate would redden this PR for a reason its change
+  has no part in. The pin moves `8a0cd65` -> `88b7839` in `ci.yml` and
+  `release.yml`; `docs/ci-action-pins.md` is regenerated and the
+  `PINNED_ACTIONS` table in `rivulet-core/tests/ci_pinning.rs` matches.
+
+- feat(gui): **the Live picture has a headless renderer, so the preview can be
+  compared with the encoded frame automatically.** `app/program_picture.rs`
+  runs `draw_program_scene` on an offscreen `egui::Context`, tessellates the
+  result and rasterizes the triangles with a small software rasterizer: no
+  window, GPU or display, so the same picture is produced on a CI runner.
+  `ProgramPicture::to_png_bytes` writes it as a PNG. The picture is drawn
+  without editor chrome (layer outlines and names), which is not program
+  content, and the tile fallback no longer rounds its corners, a shape the
+  encoded frame never had. Tests:
+  `the_headless_program_picture_matches_the_encoded_frame` compares every pixel
+  of a composed scene (1:1 capture, cropped capture, colour tile) with
+  `SceneSnapshot::render_rgba`,
+  `the_headless_program_picture_is_written_as_a_png` round-trips the PNG, and
+  `a_scene_without_a_picture_renders_nothing` pins the "no program" answer.
+
+- feat(core): **a `rivulet render` layer can carry a crop.** A cropped reference
+  frame required the GUI, because `RenderLayerConfig` had a transform but no
+  crop, so a headless render of a cropped scene drew the whole source. The new
+  `crop` field is written onto the scene binding the config builds, which is
+  the same field the compositor reads, so the rendered frame crops exactly like
+  the editor's layer: the region is scaled into the transform rect and the
+  layer does not move. Omitting the key keeps the whole source, so existing
+  configs render unchanged. Tests:
+  `a_configured_crop_reaches_the_composed_layer` and
+  `a_layer_without_a_crop_keeps_the_whole_source`.
+
+- fix(gui): **a browser layer in the Live picture shows its webview frame, not
+  a colour tile.** The compositor already had the browser frames, so the
+  recording and the stream carried the page while the program picture showed
+  the browser's layout tile - the two looked different for the one layer kind
+  whose content is a live page. The Live picture now uploads the newest
+  `BrowserFrame` to a texture (a frame whose renderer sequence is already on
+  the GPU is skipped) and paints it through the same crop, rotation and
+  placement the encoder uses. The browser backend also ticks while the composed
+  scene has a browser layer, so the picture keeps up on the Live tab and not
+  only while the Scenes browser panel is open. Test:
+  `a_browser_layer_previews_the_frame_the_encoder_composes` compares the pixel
+  the preview samples with the pixel the composed frame carries, for a cropped
+  and an uncropped layer.
+
+- fix(core): **a rotated layer is composed inside its rotated bounding box, not
+  cut to the unrotated rect.** Settings aside its crop, a layer turned 90°
+  showed a band only as tall as the unrotated rect in the recording and the
+  stream: the rasterizer clipped its rotated picture to the transform rect, so
+  the corners a rotation reaches outside it were lost, while the Live picture
+  drew them. `rivulet_core::layer_bounds` now returns the bounding box of the
+  rotated rect (the rect itself when unrotated), which is what the rasterizer
+  iterates, and a rotated fallback tile is painted as the rotated quad instead
+  of its box, so the corners stay background. Tests:
+  `layer_bounds_of_a_rotated_layer_is_the_rotated_bounding_box`,
+  `a_rotated_layer_paints_its_rotated_bounding_box` and
+  `a_rotated_tile_paints_the_rotated_rect_not_its_box` (core),
+  `program_scene_rect_is_the_rotated_bounding_box` (GUI).
+
+- feat(core): **an OBS collection without `resolution` falls back to
+  `migration_resolution`.** Checked against real OBS 31+ collections: the base
+  canvas is the top-level `resolution` (an item at `pos: 0,0` carries
+  `pos_rel: -1.7778,-1.0`, the position normalized on 1920x1080), while
+  `migration_resolution` records the canvas a version-2 collection was migrated
+  from. A file that names only the latter is now scaled from it instead of
+  being taken as 1920x1080. The `canvases` array is not read: OBS stores only
+  `{"info": {"name", "uuid", "private", "flags"}}` per canvas, so it names
+  canvases without carrying a resolution. Tests:
+  `a_collection_without_a_resolution_uses_its_migration_resolution`,
+  `the_saved_resolution_wins_over_the_migration_resolution` and
+  `canvases_name_a_canvas_without_carrying_its_resolution`.
+
+- fix(gui): **the Live picture shows crop and rotation of the encoded picture.**
+  The program picture ignored a layer's crop and drew a rotated layer
+  unrotated, so a scene could look different on screen than in the recording
+  and the stream - exactly the drift a "what is on air" view must not have. The
+  picture is now built from the same `SceneSnapshot` the compositor builds and
+  paints through the compositor's own helpers: `rivulet_core::layer_bounds` for
+  the placement (transform rect clipped to the canvas, the rect a rotated layer
+  is written into), `rivulet_core::crop_region` for the source pixels a layer
+  shows (drawn as the texture's UV rectangle, so a crop no longer moves the
+  layer), a rotated texture-mapped quad clipped to that same rect, and
+  `rivulet_core::layer_tile_color` as the single tile-colour table. A crop that
+  consumes the frame falls back to the tile, like the compositor. Tests:
+  `program_scene_rects_are_the_encoded_layer_rects`,
+  `program_layer_uv_follows_the_layer_crop` and
+  `program_layer_quad_rotates_about_the_rect_center` (GUI) pin the mapping;
+  `layer_bounds_are_the_rendered_pixel_bounds` and
+  `crop_region_is_the_sampled_source_not_the_layer_rect` (core) pin that the
+  helpers are what the rasterizer actually paints.
+
+- fix(core): **an audio layer paints no placeholder box in the composed
+  program.** A scene with an audio source (an imported OBS collection, for
+  example) had the audio layer's transform filled with a grey tile, so the
+  recording and the stream carried a box where the sound actually is. Audio
+  layers stay in the snapshot (the scene owns them) but paint nothing, and the
+  Live picture skips them the same way. Test: `an_audio_layer_paints_no_tile`.
+
+- feat(core): **an OBS collection authored on another canvas is scaled onto the
+  1920×1080 program canvas.** OBS 31+ stores the base resolution a collection
+  was authored on; a 1280×720 collection was previously imported verbatim, so
+  every layer landed in the top-left corner of Rivulet's canvas. Positions and
+  sizes are now multiplied by the canvas ratio (each axis on its own, the way
+  OBS rescales a collection), while crop (source pixels) and rotation (an
+  angle) stay untouched, and the report names the origin resolution in a new
+  `CanvasRescaled` note. A collection already on 1920×1080 is imported
+  unchanged and carries no note; a collection without a stored resolution (OBS
+  30 and older) keeps OBS's 1920×1080 default. Tests:
+  `a_collection_on_another_canvas_is_scaled_to_the_program_canvas` and
+  `a_collection_on_the_program_canvas_is_not_rescaled`.
+
+- feat(gui): **the Live workspace shows the program scene, not just the capture.**
+  After an OBS import the tab listed the imported scenes in the dock and showed
+  nothing else, because the picture was the raw capture preview from the Record
+  view: the scene only reached the picture once recording or streaming composed
+  it. The picture now renders the active scene (Studio Mode: the preview scene)
+  over the scene canvas, which is also what the encoder gets. Screen, game and
+  webcam layers carry the live capture pixels while a capture preview runs;
+  every other layer, and every capture layer without pixels, keeps its
+  kind-coloured tile with the source name - the same fallback the snapshot
+  export and the compositor already use. Composition off, no active scene or a
+  scene without a picture layer keeps the previous capture preview and hint, so
+  nothing can blank out. The Record view keeps its raw capture thumbnail
+  unchanged.
+
+- fix(gui): **the empty recording preview's hint leads to the source picker.**
+  The Live workspace draws the same preview as the Record view but owns no
+  source picker, so "Select a source to preview it." sat in the picture area as
+  dead text that did nothing when clicked. Outside the Record view the hint is
+  now a link that switches to the Record view, where the monitor or window that
+  feeds the preview is chosen (hovering it names the target view); the Record
+  view keeps the plain instruction right above its own picker.
+
+- feat(gui): **the Settings view has a filter.** Fourteen sections in four
+  groups beat one flat column, but "where is that setting?" still meant opening
+  every group. A field above the groups now matches section titles in both UI
+  languages: groups with a hit open and the matching section gets an accent
+  frame, groups without a hit are hidden, and a query that only names a group
+  ("advanced", "erweitert") keeps that whole group reachable. The filter is
+  transient (never persisted), the clear button resets it, and both the empty
+  result and the match count are localized.
+
+- feat(gui): **the Settings view is split into four collapsible groups.** The
+  fourteen sections used to be one flat column; they now sit under Recording
+  (NDI output, hotkeys), Streaming (obs-websocket, remote companion), Signals
+  (alerts, webhook receiver, EventSub) and Advanced (plugins, MIDI, updates,
+  theme/motion, Discord presence, telemetry, crash reports), in that order.
+  Each group is a `CollapsingHeader` whose open state is stored in the app
+  state (`settings_groups`), so a folded group stays folded across view
+  switches and restarts; Advanced starts folded, the other three start open.
+  Update handling and the plugin permission dialog were hoisted out of the
+  sections, so a folded group can neither stall an update nor hide the dialog.
+  The four headers are translated in EN+DE (`settings_group_recording`,
+  `settings_group_streaming`, `settings_group_signals`,
+  `settings_group_advanced`).
+
 - feat(gui): **the sidebar views have `Ctrl/Cmd+1..8` shortcuts.** The eight
   `AppView`s in `AppView::all()` order (Live, Record, Mixer, Scenes, Stream,
   Assistant, Settings, Help) switch on the platform command modifier plus their

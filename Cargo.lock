@@ -5270,6 +5270,8 @@ dependencies = [
  "once_cell",
  "parking_lot",
  "pipewire",
+ "rustls",
+ "rustls-native-certs",
  "serde",
  "serde_json",
  "sha2",
