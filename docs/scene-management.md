@@ -225,6 +225,12 @@ from the scene itself — the selected capture layer first, then paint order, an
 never a hidden one. A monitor is picked the same way. The running game windows
 are refreshed while the app idles, so the list is there in the Scenes view too.
 
+A recording films the same window. The scene's capture source decides, and the
+Record view's pick is the fallback for a scene that names no window, so the file
+and the Live picture cannot show two different windows. A window the scene names
+is captured with Windows Graphics Capture on that window; the Vulkan layer stays
+for the Record view's fullscreen game-capture mode.
+
 ### Multi-select and bulk actions
 
 Issue [#366](https://github.com/thoser666/Rivulet/issues/366) adds a selection on

@@ -3656,7 +3656,13 @@ impl RivuletApp {
             return;
         };
 
-        // Determine the capture source (window or monitor) and start accordingly
+        // The scene's capture source decides what the file films, so the
+        // recording and the Live picture show the same window. The Record
+        // view's picks stay the fallback for a scene that names no window.
+        if let Some(game_window) = self.scene_capture_window() {
+            self.start_game_window_recording(path, game_window, false);
+            return;
+        }
         if let Some(idx) = self.selected_window_idx {
             let Some(window) = self.windows.get(idx).cloned() else {
                 self.last_error = Some(self.tr("invalid_source").to_string());
@@ -3781,102 +3787,11 @@ impl RivuletApp {
                 tracing::info!("Capture thread stopped");
             });
         } else if self.use_game_capture {
-            // Game capture mode (G3): prefer the zero-overhead Vulkan layer;
-            // fall back to Windows Graphics Capture on the game window when
-            // the layer's shared-memory channel is not available yet.
-            let Some(idx) = self.selected_game_window_idx else {
+            let Some(game_window) = self.recording_game_window() else {
                 self.last_error = Some(self.tr("no_source_selected").to_string());
                 return;
             };
-            let Some(game_window) = self.game_windows.get(idx).cloned() else {
-                self.last_error = Some(self.tr("invalid_source").to_string());
-                return;
-            };
-
-            self.engine.set_video_codec(self.selected_codec);
-            self.engine.set_recording_container(self.selected_container);
-            self.engine.set_auto_remux(self.auto_remux);
-            self.apply_recording_file_settings();
-            self.engine.set_preset(self.selected_preset);
-            self.apply_rate_control();
-            self.apply_rate_control();
-            self.engine.set_overlay_enabled(self.show_overlay);
-            self.engine.set_video_effects(self.video_effects);
-            self.engine.set_video_effects(self.video_effects);
-            self.apply_replay_setting();
-            self.apply_ndi_output();
-            self.engine.start_local_recording(path.clone());
-
-            self.is_aux_recording = true;
-            self.last_error = None;
-            self.record_started = Instant::now();
-            self.last_frame_at = None;
-
-            let fps = self.selected_preset.effective_fps(30);
-
-            if let Some((rx, handle)) = rivulet_core::game_capture::start_vulkan_layer_capture(fps)
-            {
-                // Preferred backend: frames arrive through the layer's shared
-                // memory and are drained into the engine via `game_capture_rx`
-                // in the aux-recording drain below.
-                self.capture_backend = Some(vulkan_layer_backend_status(true));
-                self.game_capture_rx = Some(rx);
-                self.game_capture_handle = Some(handle);
-                tracing::info!("Vulkan layer capture started (preferred fullscreen backend)");
-            } else {
-                // Fallback: capture the game window with Windows Graphics
-                // Capture. WGC raw frames are forwarded into `game_capture_rx`
-                // so the shared aux-recording drain handles them.
-                self.capture_backend = Some(vulkan_layer_backend_status(false));
-                let (raw_tx, raw_rx) = mpsc::channel::<RawFrame>();
-                let (frame_tx, frame_rx) = mpsc::channel::<rivulet_core::GameCaptureFrame>();
-                self.game_capture_rx = Some(frame_rx);
-
-                let (error_sender, error_receiver) = mpsc::channel::<String>();
-                self.error_receiver = Some(error_receiver);
-
-                let stop_signal = Arc::new(AtomicBool::new(false));
-                self.stop_signal = Some(stop_signal.clone());
-
-                // Adapter thread: re-wrap the WGC RawFrame into a
-                // GameCaptureFrame for the aux-recording drain.
-                thread::spawn(move || {
-                    while let Ok(raw) = raw_rx.recv() {
-                        let frame = rivulet_core::GameCaptureFrame {
-                            data: raw.data,
-                            width: raw.width,
-                            height: raw.height,
-                        };
-                        if frame_tx.send(frame).is_err() {
-                            break;
-                        }
-                    }
-                });
-
-                thread::spawn(move || {
-                    let settings = Settings::new(
-                        Window::from_raw_hwnd(game_window.id as *mut _),
-                        CursorCaptureSettings::Default,
-                        DrawBorderSettings::Default,
-                        SecondaryWindowSettings::Default,
-                        MinimumUpdateIntervalSettings::Default,
-                        DirtyRegionSettings::Default,
-                        ColorFormat::Rgba8,
-                        (raw_tx, stop_signal),
-                    );
-                    tracing::info!("Starting game capture thread (WGC fallback)");
-                    if let Err(e) = CaptureHandler::start(settings) {
-                        if !e.to_string().contains("user stopped")
-                            && !e.to_string().contains("GUI channel closed")
-                        {
-                            let message = format!("Game capture error: {}", e);
-                            tracing::error!("{message}");
-                            let _ = error_sender.send(message);
-                        }
-                    }
-                    tracing::info!("Game capture thread stopped");
-                });
-            }
+            self.start_game_window_recording(path, game_window, true);
         } else if let Some(idx) = self.selected_camera_idx {
             // Camera capture mode
             let Some(device) = self.camera_devices.get(idx).cloned() else {
@@ -3908,6 +3823,110 @@ impl RivuletApp {
             self.last_frame_at = None;
         } else {
             self.last_error = Some(self.tr("no_source_selected").to_string());
+        }
+    }
+
+    /// Start a game-window recording.
+    ///
+    /// `allow_vulkan_layer` keeps the zero-overhead fullscreen path for the
+    /// Record view's game-capture mode. A window the scene names is captured
+    /// with Windows Graphics Capture on that window, so the file shows the
+    /// same window as the Live picture.
+    #[cfg(target_os = "windows")]
+    fn start_game_window_recording(
+        &mut self,
+        path: std::path::PathBuf,
+        game_window: rivulet_core::GameWindow,
+        allow_vulkan_layer: bool,
+    ) {
+        self.engine.set_video_codec(self.selected_codec);
+        self.engine.set_recording_container(self.selected_container);
+        self.engine.set_auto_remux(self.auto_remux);
+        self.apply_recording_file_settings();
+        self.engine.set_preset(self.selected_preset);
+        self.apply_rate_control();
+        self.apply_rate_control();
+        self.engine.set_overlay_enabled(self.show_overlay);
+        self.engine.set_video_effects(self.video_effects);
+        self.engine.set_video_effects(self.video_effects);
+        self.apply_replay_setting();
+        self.apply_ndi_output();
+        self.engine.start_local_recording(path.clone());
+
+        self.is_aux_recording = true;
+        self.last_error = None;
+        self.record_started = Instant::now();
+        self.last_frame_at = None;
+
+        let fps = self.selected_preset.effective_fps(30);
+
+        // A window the scene names is captured on that window, so the file
+        // and the Live picture agree; the layer stays for the Record view's
+        // fullscreen game-capture mode.
+        let layer = allow_vulkan_layer
+            .then(|| rivulet_core::game_capture::start_vulkan_layer_capture(fps))
+            .flatten();
+        if let Some((rx, handle)) = layer {
+            // Preferred backend: frames arrive through the layer's shared
+            // memory and are drained into the engine via `game_capture_rx`
+            // in the aux-recording drain below.
+            self.capture_backend = Some(vulkan_layer_backend_status(true));
+            self.game_capture_rx = Some(rx);
+            self.game_capture_handle = Some(handle);
+            tracing::info!("Vulkan layer capture started (preferred fullscreen backend)");
+        } else {
+            // Fallback: capture the game window with Windows Graphics
+            // Capture. WGC raw frames are forwarded into `game_capture_rx`
+            // so the shared aux-recording drain handles them.
+            self.capture_backend = Some(vulkan_layer_backend_status(false));
+            let (raw_tx, raw_rx) = mpsc::channel::<RawFrame>();
+            let (frame_tx, frame_rx) = mpsc::channel::<rivulet_core::GameCaptureFrame>();
+            self.game_capture_rx = Some(frame_rx);
+
+            let (error_sender, error_receiver) = mpsc::channel::<String>();
+            self.error_receiver = Some(error_receiver);
+
+            let stop_signal = Arc::new(AtomicBool::new(false));
+            self.stop_signal = Some(stop_signal.clone());
+
+            // Adapter thread: re-wrap the WGC RawFrame into a
+            // GameCaptureFrame for the aux-recording drain.
+            thread::spawn(move || {
+                while let Ok(raw) = raw_rx.recv() {
+                    let frame = rivulet_core::GameCaptureFrame {
+                        data: raw.data,
+                        width: raw.width,
+                        height: raw.height,
+                    };
+                    if frame_tx.send(frame).is_err() {
+                        break;
+                    }
+                }
+            });
+
+            thread::spawn(move || {
+                let settings = Settings::new(
+                    Window::from_raw_hwnd(game_window.id as *mut _),
+                    CursorCaptureSettings::Default,
+                    DrawBorderSettings::Default,
+                    SecondaryWindowSettings::Default,
+                    MinimumUpdateIntervalSettings::Default,
+                    DirtyRegionSettings::Default,
+                    ColorFormat::Rgba8,
+                    (raw_tx, stop_signal),
+                );
+                tracing::info!("Starting game capture thread (WGC fallback)");
+                if let Err(e) = CaptureHandler::start(settings) {
+                    if !e.to_string().contains("user stopped")
+                        && !e.to_string().contains("GUI channel closed")
+                    {
+                        let message = format!("Game capture error: {}", e);
+                        tracing::error!("{message}");
+                        let _ = error_sender.send(message);
+                    }
+                }
+                tracing::info!("Game capture thread stopped");
+            });
         }
     }
 
@@ -4216,17 +4235,17 @@ impl RivuletApp {
             Window(xcap::Window),
         }
 
-        let source = if self.use_game_capture {
-            // Resolve the selected game window (xdotool id) to its xcap
-            // window so the existing capture loop below handles it.
-            let Some(idx) = self.selected_game_window_idx else {
-                self.record_status = Some(self.tr("no_source_selected").to_string());
-                return;
-            };
-            let Some(game_window) = self.game_windows.get(idx) else {
-                self.record_status = Some(self.tr("invalid_window").to_string());
-                return;
-            };
+        // The scene's capture source decides what the file films, so the
+        // recording and the Live picture show the same window; the Record
+        // view's game pick stays the fallback for a scene that names none.
+        let game_window = self.scene_capture_window().or_else(|| {
+            self.use_game_capture
+                .then(|| self.recording_game_window())
+                .flatten()
+        });
+        let source = if let Some(game_window) = game_window {
+            // Resolve the game window (xdotool id) to its xcap window so the
+            // existing capture loop below handles it.
             match xcap::Window::all().ok().and_then(|windows| {
                 windows
                     .into_iter()
@@ -7832,11 +7851,34 @@ impl RivuletApp {
     /// layer never starts a capture.
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     fn scene_preview_target(&self) -> Option<SourcePreviewTarget> {
-        let scene_id = if self.studio_mode.enabled() {
+        for source_id in self.scene_capture_candidates() {
+            let Some(source) = self.source_manager.get_source(source_id) else {
+                continue;
+            };
+            if let Some(target) = self.preview_target_for_source(&source.kind, &source.device_id) {
+                return Some(target);
+            }
+        }
+        None
+    }
+
+    /// The scene the Live picture shows: the studio preview while composing,
+    /// the active scene otherwise.
+    fn scene_on_air(&self) -> Option<uuid::Uuid> {
+        if self.studio_mode.enabled() {
             self.studio_mode.preview()
         } else {
             self.scenes.active()
-        }?;
+        }
+    }
+
+    /// The capture layers of the scene on air, the selected one first, then
+    /// paint order. A hidden layer is left out.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn scene_capture_candidates(&self) -> Vec<uuid::Uuid> {
+        let Some(scene_id) = self.scene_on_air() else {
+            return Vec::new();
+        };
         let bindings = self.source_manager.scene_sources(scene_id);
         let mut ordered: Vec<uuid::Uuid> = Vec::new();
         if let Some(selected) = self.selected_composition_source {
@@ -7850,18 +7892,54 @@ impl RivuletApp {
                 .filter(|binding| binding.visible)
                 .map(|binding| binding.source_id),
         );
-        for source_id in ordered {
+        ordered.retain(|source_id| {
+            self.source_manager
+                .get_source(*source_id)
+                .is_some_and(|source| source.visible)
+        });
+        ordered
+    }
+
+    /// The game window the scene on air names, when its capture source names
+    /// one Rivulet can see.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn scene_capture_window(&self) -> Option<rivulet_core::GameWindow> {
+        for source_id in self.scene_capture_candidates() {
             let Some(source) = self.source_manager.get_source(source_id) else {
                 continue;
             };
-            if !source.visible {
+            if source.kind != rivulet_core::SourceKind::GameCapture {
                 continue;
             }
-            if let Some(target) = self.preview_target_for_source(&source.kind, &source.device_id) {
-                return Some(target);
+            let Some(window_id) = source.device_id.strip_prefix("game:") else {
+                continue;
+            };
+            if window_id.contains(':') {
+                continue;
+            }
+            if let Some(window) = self
+                .game_windows
+                .iter()
+                .find(|window| window.id.to_string() == window_id)
+            {
+                return Some(window.clone());
             }
         }
         None
+    }
+
+    /// The window a recording films: the one the scene on air names, else the
+    /// Record view's pick.
+    ///
+    /// The Live picture captures the scene's window, so a recording that took
+    /// the Record view's pick could film a different window than the preview
+    /// showed. One rule for both keeps them the same.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn recording_game_window(&self) -> Option<rivulet_core::GameWindow> {
+        self.scene_capture_window().or_else(|| {
+            self.selected_game_window_idx
+                .and_then(|idx| self.game_windows.get(idx).cloned())
+        })
     }
 
     /// The preview target a capture device names, when the pixel preview can
@@ -23013,6 +23091,38 @@ mod scene_surface_tests {
             None,
             "a hidden layer does not start a capture"
         );
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn a_recording_films_the_window_the_scene_names() {
+        let (mut app, game, ..) = app_with_scenes();
+        app.game_windows = vec![game_window(7, "RDR2"), game_window(9, "Record pick")];
+        app.selected_game_window_idx = Some(1);
+        let source =
+            rivulet_core::Source::new("RDR2".to_owned(), rivulet_core::SourceKind::GameCapture)
+                .with_device_id("game:7");
+        let source_id = app.source_manager.add_source(source);
+        app.source_manager.bind_source(source_id, game, None);
+        app.scenes.switch_to(game);
+
+        let window = app
+            .recording_game_window()
+            .expect("the scene names a window");
+        assert_eq!(window.id, 7, "the scene's window wins over the Record pick");
+        assert_eq!(
+            app.scene_preview_target(),
+            Some(SourcePreviewTarget::Window("RDR2".to_owned())),
+            "the preview and the recording name the same window"
+        );
+
+        // A source without a device leaves the Record view's pick in charge.
+        app.source_manager.set_device_id(source_id, "");
+        let window = app
+            .recording_game_window()
+            .expect("the Record pick is the fallback");
+        assert_eq!(window.id, 9);
+        assert_eq!(app.scene_preview_target(), None);
     }
 
     #[test]

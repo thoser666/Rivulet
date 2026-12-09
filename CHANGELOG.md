@@ -1,5 +1,12 @@
 ## [Unreleased]
 
+- fix(gui): **a recording films the window the scene names.** The Live picture
+  already captured the scene's game window, but a recording still took the
+  Record view's pick, so the file could show a different window than the
+  preview. Both now follow one rule: the scene's capture source first, the
+  Record view's pick as the fallback. A window the scene names is captured with
+  Windows Graphics Capture on that window; the Vulkan layer stays for the
+  Record view's fullscreen game-capture mode (`docs/scene-management.md`).
 - fix(gui): **a game capture source can be bound to its window and shows the
   game.** An imported OBS game capture carries no window, so the Live picture
   painted its layout tile and stopped there. The source properties now offer
