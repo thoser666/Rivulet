@@ -3395,6 +3395,9 @@ impl RivuletApp {}
 impl RivuletApp {
     #[cfg(target_os = "windows")]
     fn start_windows_recording(&mut self) {
+        if self.recording_start_refused() {
+            return;
+        }
         // A new session starts with clean feedback: drop any completion handle
         // still pending from a previous stop and clear its status text.
         self.stop_finalizing = None;
@@ -3948,6 +3951,9 @@ impl RivuletApp {
 
     #[cfg(target_os = "linux")]
     fn start_linux_recording(&mut self) {
+        if self.recording_start_refused() {
+            return;
+        }
         if self.is_recording {
             return;
         }
@@ -6930,6 +6936,29 @@ impl RivuletApp {
         self.is_recording_active() || self.engine.is_streaming()
     }
 
+    /// Whether a recording may start right now.
+    ///
+    /// While an update installs, the app closes as soon as the installer
+    /// runs, so a recording started in that window would be cut off with its
+    /// take. The platform start functions refuse, which also covers the
+    /// hotkey, MIDI and OBS WebSocket paths that do not use the Record button.
+    pub(crate) fn recording_start_blocked(&self) -> bool {
+        matches!(self.update_ui_snapshot(), UpdateUi::Installing(_))
+    }
+
+    /// Refuse a recording start while an update installs, and say why.
+    ///
+    /// Returns `true` when the caller must skip the start. The status line is
+    /// the only feedback a silent refusal would leave out: the Record button
+    /// stays enabled and a hotkey press would otherwise do nothing.
+    fn recording_start_refused(&mut self) -> bool {
+        if !self.recording_start_blocked() {
+            return false;
+        }
+        self.record_status = Some(self.tr("recording_blocked_installing").to_string());
+        true
+    }
+
     fn is_recording_active(&self) -> bool {
         #[cfg(target_os = "linux")]
         if self.is_recording {
@@ -8544,6 +8573,14 @@ impl RivuletApp {
                     rivulet_obs_websocket::ObsCommandResult::Failure {
                         status_code: rivulet_obs_websocket::protocol::status::OUTPUT_RUNNING,
                         comment: "Recording already active".into(),
+                    }
+                } else if self.recording_start_blocked() {
+                    rivulet_obs_websocket::ObsCommandResult::Failure {
+                        status_code:
+                            rivulet_obs_websocket::protocol::status::REQUEST_PROCESSING_FAILED,
+                        comment: "An update is installing; recording is unavailable until the \
+                                  app restarts"
+                            .into(),
                     }
                 } else {
                     self.start_active_recording();
@@ -20123,6 +20160,52 @@ type = {{ kind = "ui_panel", entry_point = "plugin.wasm" }}
             has(CheckError::Server { status: None }, "could not read"),
             "an unreadable answer must not look like a status"
         );
+    }
+
+    /// An install closes the app when the installer runs, so a recording that
+    /// starts in that window would be cut off with its take.
+    #[test]
+    fn a_recording_cannot_start_while_an_update_installs() {
+        let mut installing = app_with_update(UpdateUi::Installing("0.66.0".to_owned()));
+        assert!(installing.recording_start_blocked());
+        assert!(
+            installing.recording_start_refused(),
+            "the start must be refused while the installer runs"
+        );
+        assert!(
+            installing
+                .record_status
+                .as_deref()
+                .is_some_and(|status| status.to_lowercase().contains("update")),
+            "the refusal must say why: {:?}",
+            installing.record_status
+        );
+        installing.start_active_recording();
+        assert!(
+            !installing.any_recording_active(),
+            "a recording must not start while the installer runs"
+        );
+
+        // The WebSocket path names the install instead of reporting a missing
+        // source, and it does not start a recording either.
+        let result =
+            installing.execute_obs_command(rivulet_obs_websocket::ObsCommand::StartRecording);
+        if let rivulet_obs_websocket::ObsCommandResult::Failure { comment, .. } = result {
+            assert!(
+                comment.to_lowercase().contains("update"),
+                "the refusal must name the install: {comment}"
+            );
+        } else {
+            panic!("an install in progress must refuse StartRecord");
+        }
+        assert!(!installing.any_recording_active());
+
+        // A downloaded update does not block a recording.
+        let idle = app_with_update(UpdateUi::Downloaded {
+            path: std::path::PathBuf::from("C:/nonexistent/rivulet.msi"),
+            version: "0.66.0".to_owned(),
+        });
+        assert!(!idle.recording_start_blocked());
     }
 
     #[test]

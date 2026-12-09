@@ -311,6 +311,9 @@ impl RivuletApp {
     /// cpal) is started alongside and pushed into the same engine recording
     /// pipeline as on Linux/Windows.
     pub(crate) fn start_macos_recording(&mut self) {
+        if self.recording_start_refused() {
+            return;
+        }
         if self.is_recording {
             return;
         }

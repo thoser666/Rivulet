@@ -5,6 +5,11 @@
   unreachable network and a server error apart, each with its own sentence,
   instead of showing the raw client text. A `403` that is not a used-up quota
   stays a server error, so a blocked request is not mistaken for a wait.
+- fix(gui): **a recording cannot start while an update installs.** The app
+  closes as soon as the installer runs, so a take started in that window would
+  be cut off. The Record buttons, the hotkey, MIDI and the OBS WebSocket
+  `StartRecord` request all refuse, the record buttons now say why, and the
+  WebSocket answer names the install instead of a missing source.
 - fix(gui): **installing an update waits while a recording or a stream runs.**
   The installer replaces the running files and the app quits right after it
   starts, so a live take would be cut off. Settings now disables

@@ -384,6 +384,10 @@ impl Locale {
                     "update_install_blocked",
                     "Stop the recording or the stream before you install.",
                 ),
+                (
+                    "recording_blocked_installing",
+                    "An update is installing. Recording starts again after the restart.",
+                ),
                 ("update_installing", "Installing update..."),
                 (
                     "update_installed_restart",
@@ -1374,6 +1378,10 @@ Discord Rich Presence. Never includes stream keys, URLs, paths or window titles.
                 (
                     "update_install_blocked",
                     "Beende zuerst die Aufnahme oder den Stream, bevor du installierst.",
+                ),
+                (
+                    "recording_blocked_installing",
+                    "Ein Update wird installiert. Nach dem Neustart kannst du wieder aufnehmen.",
                 ),
                 ("update_installing", "Installiere Update..."),
                 (
