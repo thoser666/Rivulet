@@ -457,6 +457,18 @@ pub fn glass_frame(ui: &egui::Ui) -> egui::Frame {
 /// panel fills, above the 3:1 that WCAG 1.4.11 asks of a control boundary.
 const CONTROL_RING: egui::Color32 = egui::Color32::from_gray(120);
 
+/// A bold label that stays legible on a panel.
+///
+/// `RichText::strong()` asks egui for `Visuals::strong_text_color`, which is the
+/// `widgets.active` text colour. This theme pins that colour to the light text
+/// of a pressed accent button (ui-006), so a plain `.strong()` label comes out
+/// near-white on a light panel and cannot be read. Naming the body colour keeps
+/// the weight without inheriting the button colour.
+pub fn strong_label(ui: &mut egui::Ui, text: impl Into<String>) -> egui::Response {
+    let color = ui.visuals().text_color();
+    ui.label(egui::RichText::new(text.into()).strong().color(color))
+}
+
 /// A radio button whose indicator stays visible on every surface of this
 /// theme: the ring carries [`CONTROL_RING`] in the inactive, hovered and
 /// active state, everything else is `egui::Ui::radio_value`.

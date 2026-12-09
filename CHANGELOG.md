@@ -1,5 +1,35 @@
 ## [Unreleased]
 
+- feat(gui): **the scene dock and a new multi-view show what a scene looks
+  like.** Every dock row now carries a small layout picture, and the Scenes
+  view checkbox *Show multi-view scene grid* opens a window with every
+  switchable scene as a 16:9 tile. Both draw `rivulet_core::SceneTile`, the
+  visible non-audio layers normalized to the program canvas in the same tile
+  colours as the composed fallback, so there is no cache and no stale picture.
+  A click previews in Studio Mode and a double click takes; without Studio Mode
+  a click switches the scene (`docs/scene-management.md`).
+- feat(gui): **a switch to a scene that is not ready asks first.** A scene with
+  no source, with every source hidden, or with a capture source that has no
+  device chosen is marked with a warning badge in the dock and *Not ready* on
+  its multi-view tile. The hover text names each problem, and a switch in
+  normal mode opens a short question with *Switch anyway* and *Cancel* instead
+  of showing black by accident. New `SceneTile`, `SceneProblem`, `TileLayer`
+  and `TileRect` in `rivulet-core`.
+- feat(gui): **the OBS collection file can be read again after the import.**
+  Rivulet keeps the path, the names and the report of the last import, and
+  *Check the OBS file* in the scenes view reads that file again and lists what
+  changed in OBS: scenes and sources added or gone, a renamed collection, and
+  differences the import did not report or no longer reports. A rename shows up
+  as one removed and one added name, never as a guess. Nothing is applied -
+  *Import again* hands the file to the usual Replace/Merge dialog. New
+  `ObsImport::record` and `ObsImportRecord::diff` in `rivulet-core`
+  (`docs/scene-management.md`).
+- fix(gui): **the headings in the OBS dialogs are readable.** A bold label
+  takes egui's `widgets.active` text colour, which this theme pins to the light
+  text of a pressed accent button (ui-006), so the headings of the import
+  report, the first-start step and the new re-read report came out near-white
+  on a light panel. New `theme::strong_label` names the body colour and keeps
+  the weight; the three OBS dialogs use it.
 - fix(gui): **the Replace/Merge choice in the OBS import is visible.** The
   palette fills an inactive radio with the panel color and egui draws no
   inactive border, so the option that was not selected looked like plain text

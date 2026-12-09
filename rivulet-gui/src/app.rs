@@ -1014,6 +1014,27 @@ struct ObsImportPending {
     import: rivulet_core::ObsImport,
 }
 
+/// A switch to a scene that is not ready, waiting for the user to confirm it.
+#[derive(Debug, Clone)]
+struct SceneSwitchWarning {
+    id: uuid::Uuid,
+    name: String,
+    problems: Vec<rivulet_core::SceneProblem>,
+}
+
+/// A fresh read of the OBS collection file an import came from (issue #367),
+/// with the changes since that import.
+///
+/// The record and the import are both kept: the record names what OBS had when
+/// the collection was imported, the import is what the file holds now, and the
+/// diff is already computed so the modal never reads the disk while drawing.
+#[derive(Debug, Clone)]
+struct ObsRecheckPending {
+    record: rivulet_core::ObsImportRecord,
+    import: rivulet_core::ObsImport,
+    diff: rivulet_core::ObsImportDiff,
+}
+
 #[cfg(target_os = "linux")]
 enum BackendMessage {
     Stream(Stream, Fd),
@@ -2277,6 +2298,23 @@ pub struct RivuletApp {
     /// numbers keeps them after a restart.
     #[serde(default)]
     stats_open: bool,
+    /// The multi-view window is open. Persisted, the same way the statistics
+    /// dock is.
+    #[serde(default)]
+    multi_view_enabled: bool,
+    /// A switch to a scene that has a problem waits for confirmation. Runtime
+    /// only: the question belongs to the click that asked it.
+    #[serde(skip)]
+    pending_scene_warning: Option<SceneSwitchWarning>,
+    /// The OBS collection file the current collection was imported from, with
+    /// the names the import delivered. Persisted, so the file can be read
+    /// again after a restart and compared with what the import produced.
+    #[serde(default)]
+    last_obs_import: Option<rivulet_core::ObsImportRecord>,
+    /// A re-read of that file and the changes it found. Not persisted: the
+    /// report belongs to the moment it was asked for.
+    #[serde(skip)]
+    obs_recheck: Option<ObsRecheckPending>,
     /// Directory for the autosave snapshot and session marker. A field, not
     /// a constant, so tests can point it at a scratch directory.
     #[serde(skip)]
@@ -2341,8 +2379,6 @@ pub struct RivuletApp {
     scene_overlay_text: String,
     #[serde(skip)]
     scene_overlay_enabled: bool,
-    #[serde(skip)]
-    multi_view_enabled: bool,
     #[serde(skip)]
     projector_open: bool,
 
@@ -2630,6 +2666,43 @@ fn close_guard_body(streaming: bool, recording: bool) -> Option<&'static str> {
         (false, true) => Some("close_guard_body_recording"),
         (false, false) => None,
     }
+}
+
+/// Paint a scene's layout picture into `rect`.
+///
+/// This is the model's layout, not a frame: only the scene on air has frames,
+/// so a scene in the dock or the multi-view has none. The colours are the tile
+/// colours of `scene_snapshot::layer_tile_color`, the same ones the composed
+/// fallback and the exported snapshot use, so a scene looks the same in the
+/// dock, in the multi-view and in a recording.
+fn paint_scene_tile(ui: &egui::Ui, tile: &rivulet_core::SceneTile, rect: egui::Rect) {
+    if rect.width() < 4.0 || rect.height() < 4.0 {
+        return;
+    }
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 2.0, ui.visuals().extreme_bg_color);
+    for layer in &tile.layers {
+        let min = rect.min + egui::vec2(layer.rect.x * rect.width(), layer.rect.y * rect.height());
+        let size = egui::vec2(
+            layer.rect.width * rect.width(),
+            layer.rect.height * rect.height(),
+        );
+        if size.x < 1.0 || size.y < 1.0 {
+            continue;
+        }
+        let [r, g, b] = rivulet_core::layer_tile_color(&layer.kind);
+        painter.rect_filled(
+            egui::Rect::from_min_size(min, size),
+            1.0,
+            egui::Color32::from_rgb(r, g, b),
+        );
+    }
+    painter.rect_stroke(
+        rect,
+        2.0,
+        egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color),
+        egui::StrokeKind::Inside,
+    );
 }
 
 impl Default for RivuletApp {
@@ -2959,6 +3032,10 @@ impl Default for RivuletApp {
             composition_drop_hover: None,
             composition_filters_for: None,
             stats_open: false,
+            multi_view_enabled: false,
+            pending_scene_warning: None,
+            last_obs_import: None,
+            obs_recheck: None,
             autosave_dir: crate::autosave::default_dir(),
             autosave_snapshot: None,
             autosave_prompt: false,
@@ -2974,7 +3051,6 @@ impl Default for RivuletApp {
             selected_scene_device_idx: None,
             scene_overlay_text: String::new(),
             scene_overlay_enabled: false,
-            multi_view_enabled: false,
             projector_open: false,
 
             setup_wizard_open: false,
@@ -5198,6 +5274,19 @@ impl RivuletApp {
                             scene.color,
                             &format!("{}: {color_name}", self.tr("scenes_color_label")),
                         );
+                        // Layout picture in the same tile colours the composed
+                        // fallback uses, so a scene is recognised before its
+                        // name is read. Painted, not cached: it is the model's
+                        // layout, which is always current and cheap.
+                        let scene_tile =
+                            rivulet_core::SceneTile::of_scene(scene, &self.source_manager);
+                        let (picture_rect, _) =
+                            ui.allocate_exact_size(egui::vec2(32.0, 18.0), egui::Sense::hover());
+                        paint_scene_tile(ui, &scene_tile, picture_rect);
+                        if !scene_tile.is_ready() {
+                            ui.label(egui::RichText::new("⚠").color(colors.warning))
+                                .on_hover_text(scene_tile.summary());
+                        }
                         let mut text = egui::RichText::new(&scene.name);
                         if is_selected {
                             text = text.strong();
@@ -5524,19 +5613,7 @@ impl RivuletApp {
             }
         }
         if let Some(id) = switch_target {
-            let name = self
-                .scenes
-                .get(id)
-                .map(|scene| scene.name.clone())
-                .unwrap_or_default();
-            if self.studio_mode.enabled() {
-                self.studio_mode.set_preview(Some(id));
-                self.scene_status = Some(self.tr_fmt("studio_preview_selected", &[name]));
-            } else if self.switch_active_scene(id) {
-                let now = Instant::now();
-                self.scene_transition = self.scene_transition_for_switch(active, Some(id), now);
-                self.scene_status = Some(self.tr_fmt("scenes_switched", &[name]));
-            }
+            self.request_scene_switch(id);
         }
     }
 
@@ -5678,6 +5755,9 @@ impl RivuletApp {
     /// and its sources back (and redo re-applies the import) instead of
     /// leaving the user with no way out of a wrong file.
     fn apply_obs_import(&mut self, import: rivulet_core::ObsImport, path: std::path::PathBuf) {
+        // Remember the file and what it delivered, so the user can read the
+        // file again later and see what changed in OBS (`check_obs_import_file`).
+        self.last_obs_import = Some(import.record(&path));
         // The replacement swaps both managers, so the pre-edit state of both
         // travels as one compound step: a single undo restores the collection
         // and its sources together, the same way a scene duplicate does.
@@ -5735,6 +5815,9 @@ impl RivuletApp {
         let preview = scenes.without_undo(|scenes| {
             sources.without_undo(|sources| import.merge_into(scenes, sources))
         });
+        // The merge adds to the live collection, so the file is the source of
+        // the imported part only; a re-read reports what OBS changed in it.
+        self.last_obs_import = Some(import.record(&path));
         let path_text = path.display().to_string();
         self.scene_status = Some(if preview.renames.is_empty() {
             self.tr_fmt(
@@ -6576,7 +6659,7 @@ impl RivuletApp {
                     }
                 }
                 ui.add_space(8.0);
-                ui.label(egui::RichText::new(self.tr("obs_welcome_differences")).strong());
+                theme::strong_label(ui, self.tr("obs_welcome_differences"));
                 for key in [
                     "obs_welcome_diff_folder",
                     "obs_welcome_diff_canvas",
@@ -6587,12 +6670,12 @@ impl RivuletApp {
                 }
                 ui.add_space(8.0);
                 if let Some((summary, notes)) = &self.obs_welcome_result {
-                    ui.label(egui::RichText::new(summary.clone()).strong());
+                    theme::strong_label(ui, summary.clone());
                     if notes.is_empty() {
                         ui.label(self.tr("obs_welcome_no_differences"));
                     } else {
                         ui.add_space(6.0);
-                        ui.label(egui::RichText::new(self.tr("obs_check_title")).strong());
+                        theme::strong_label(ui, self.tr("obs_check_title"));
                     }
                     for (hint, note) in notes {
                         ui.label(format!("• {hint}"));
@@ -9821,6 +9904,220 @@ impl RivuletApp {
     /// down. The snapshot is then offered for restore and nothing is written
     /// until the user accepts or discards it, so the older scenes cannot be
     /// overwritten by the empty fresh profile.
+    /// The multi-view: every switchable scene as a tile with its layout
+    /// picture.
+    ///
+    /// A click selects the preview in Studio Mode and takes it on a double
+    /// click; without Studio Mode a click switches the scene, with the same
+    /// not-ready guard the dock uses. The picture is the model's layout, not a
+    /// frame: only the scene on air has frames.
+    fn draw_multiview_window(&mut self, ctx: &egui::Context) {
+        if !self.multi_view_enabled {
+            return;
+        }
+        let title = self.tr("multiview_title").to_owned();
+        let empty = self.tr("scenes_no_scenes").to_owned();
+        let program_badge = self.tr("scenes_live_badge").to_owned();
+        let preview_badge = self.tr("multiview_preview_badge").to_owned();
+        let not_ready = self.tr("multiview_not_ready").to_owned();
+        let studio = self.studio_mode.enabled();
+        let program = if studio {
+            self.studio_mode.program()
+        } else {
+            self.scenes.active()
+        };
+        let preview = self.studio_mode.preview();
+        let scenes: Vec<(uuid::Uuid, String, rivulet_core::SceneTile)> = self
+            .scenes
+            .scenes()
+            .iter()
+            .filter(|scene| !scene.is_component())
+            .map(|scene| {
+                (
+                    scene.id,
+                    scene.name.clone(),
+                    rivulet_core::SceneTile::of_scene(scene, &self.source_manager),
+                )
+            })
+            .collect();
+        let work_area = ctx.content_rect();
+        let mut open = true;
+        let mut action: Option<(uuid::Uuid, bool)> = None;
+        egui::Window::new(title)
+            .open(&mut open)
+            .resizable(true)
+            .default_size(egui::vec2(660.0, 420.0))
+            .max_width(760.0)
+            .default_pos(work_area.left_top() + egui::vec2(24.0, 12.0))
+            .show(ctx, |ui| {
+                if scenes.is_empty() {
+                    ui.label(empty.as_str());
+                    return;
+                }
+                let colors = theme::StatusColors::for_ui(ui);
+                let width = ui.available_width().max(200.0);
+                let columns = ((width / 210.0).floor() as usize).clamp(1, 3);
+                let tile_w = ((width - 8.0 * (columns as f32 - 1.0)) / columns as f32).max(96.0);
+                let picture_h = tile_w * 9.0 / 16.0;
+                egui::Grid::new("rivulet_multiview_grid")
+                    .num_columns(columns)
+                    .spacing(egui::vec2(8.0, 8.0))
+                    .show(ui, |ui| {
+                        for (index, (id, name, tile)) in scenes.iter().enumerate() {
+                            // One vertical group per grid cell, so the name sits
+                            // under its own picture and not in the next column.
+                            let response = ui
+                                .vertical(|ui| {
+                                    ui.set_width(tile_w);
+                                    let (rect, response) = ui.allocate_exact_size(
+                                        egui::vec2(tile_w, picture_h),
+                                        egui::Sense::click(),
+                                    );
+                                    paint_scene_tile(ui, tile, rect);
+                                    let painter = ui.painter_at(rect);
+                                    let name_color = if tile.is_ready() {
+                                        ui.visuals().text_color()
+                                    } else {
+                                        colors.warning
+                                    };
+                                    let stroke = if program == Some(*id) {
+                                        egui::Stroke::new(2.0, colors.success)
+                                    } else if studio && preview == Some(*id) {
+                                        egui::Stroke::new(2.0, colors.warning)
+                                    } else {
+                                        egui::Stroke::new(
+                                            1.0,
+                                            ui.visuals().widgets.noninteractive.bg_stroke.color,
+                                        )
+                                    };
+                                    painter.rect_stroke(
+                                        rect,
+                                        3.0,
+                                        stroke,
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    let mut badge = String::new();
+                                    if program == Some(*id) {
+                                        badge.push_str(&program_badge);
+                                    } else if studio && preview == Some(*id) {
+                                        badge.push_str(&preview_badge);
+                                    }
+                                    if !tile.is_ready() {
+                                        if !badge.is_empty() {
+                                            badge.push_str(" · ");
+                                        }
+                                        badge.push_str(&not_ready);
+                                    }
+                                    if !badge.is_empty() {
+                                        painter.text(
+                                            egui::pos2(rect.right() - 4.0, rect.top() + 2.0),
+                                            egui::Align2::RIGHT_TOP,
+                                            badge,
+                                            egui::FontId::proportional(11.0),
+                                            if tile.is_ready() {
+                                                colors.success
+                                            } else {
+                                                colors.warning
+                                            },
+                                        );
+                                    }
+                                    // A real label, not painted text: the scene name is
+                                    // the accessible name of every tile, and a problem
+                                    // shows in it as well as in the badge.
+                                    let label_text = if tile.is_ready() {
+                                        name.clone()
+                                    } else {
+                                        format!("{name} ⚠")
+                                    };
+                                    ui.label(
+                                        egui::RichText::new(label_text)
+                                            .size(12.0)
+                                            .color(name_color),
+                                    );
+                                    response
+                                })
+                                .inner;
+                            let hover = if tile.is_ready() {
+                                name.clone()
+                            } else {
+                                format!("{name}\n{}", tile.summary())
+                            };
+                            let response = response.on_hover_text(hover);
+                            if response.double_clicked() {
+                                action = Some((*id, true));
+                            } else if response.clicked() {
+                                action = Some((*id, false));
+                            }
+                            if index % columns == columns - 1 {
+                                ui.end_row();
+                            }
+                        }
+                    });
+            });
+        if !open {
+            self.multi_view_enabled = false;
+        }
+        if let Some((id, double)) = action {
+            self.activate_from_multiview(id, double);
+        }
+    }
+
+    /// The question before a switch to a scene that is not ready.
+    ///
+    /// A switch in normal mode goes on air at once, so an empty scene or a
+    /// capture source without a device asks first instead of showing black.
+    /// Cancelling leaves the current scene on air.
+    fn draw_scene_warning_modal(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.pending_scene_warning.clone() else {
+            return;
+        };
+        let title = self.tr("scene_warning_title").to_owned();
+        let body = self.tr_fmt("scene_warning_body", std::slice::from_ref(&pending.name));
+        let confirm_label = self.tr("scene_warning_switch").to_owned();
+        let cancel_label = self.tr("confirm_dialog_cancel").to_owned();
+        let problems: Vec<String> = pending
+            .problems
+            .iter()
+            .map(|problem| match problem.subject() {
+                Some(subject) => self.tr_fmt(problem.i18n_key(), &[subject.to_string()]),
+                None => self.tr(problem.i18n_key()).to_owned(),
+            })
+            .collect();
+        let mut choice = ConfirmationChoice::Pending;
+        let response = egui::Modal::new(egui::Id::new("rivulet_scene_warning")).show(ctx, |ui| {
+            ui.set_min_width(360.0);
+            ui.set_max_width(460.0);
+            ui.heading(title.as_str());
+            ui.add_space(6.0);
+            ui.label(body.clone());
+            for problem in &problems {
+                ui.label(format!("• {problem}"));
+            }
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                if ui.button(cancel_label.as_str()).clicked() {
+                    choice = ConfirmationChoice::Cancel;
+                }
+                if theme::accent_button(ui, confirm_label.as_str()).clicked() {
+                    choice = ConfirmationChoice::Confirm;
+                }
+            });
+        });
+        match choice {
+            ConfirmationChoice::Confirm => {
+                let name = pending.name.clone();
+                self.pending_scene_warning = None;
+                self.apply_scene_switch(pending.id, &name);
+            }
+            ConfirmationChoice::Cancel => self.pending_scene_warning = None,
+            ConfirmationChoice::Pending => {
+                if response.should_close() || response.backdrop_response.clicked() {
+                    self.pending_scene_warning = None;
+                }
+            }
+        }
+    }
+
     fn autosave_tick(&mut self) {
         if !self.autosave_started {
             self.autosave_started = true;
@@ -10068,6 +10365,112 @@ impl RivuletApp {
         }
     }
 
+    /// Read the OBS collection file the current collection was imported from
+    /// again and show what changed in OBS since then.
+    ///
+    /// The read goes through the same mapper as an import, so the report and
+    /// the file can never disagree about what is in the collection. Nothing is
+    /// applied here: "Import again" hands the file to the ordinary staging
+    /// path, which keeps the Replace/Merge choice.
+    fn check_obs_import_file(&mut self) {
+        let Some(record) = self.last_obs_import.clone() else {
+            self.scene_status = Some(self.tr("obs_recheck_none").to_owned());
+            return;
+        };
+        match rivulet_core::import_file(&record.path) {
+            Ok(import) => {
+                let diff = record.diff(&import);
+                self.obs_recheck = Some(ObsRecheckPending {
+                    record,
+                    import,
+                    diff,
+                });
+            }
+            Err(error) => {
+                self.scene_status = Some(self.tr_fmt("obs_recheck_failed", &[error.to_string()]));
+            }
+        }
+    }
+
+    /// The re-read report: what the OBS file added, renamed, dropped, or which
+    /// differences it no longer has.
+    fn draw_obs_recheck_modal(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.obs_recheck.clone() else {
+            return;
+        };
+        let title = self.tr("obs_recheck_title").to_owned();
+        let unchanged = self.tr("obs_recheck_unchanged").to_owned();
+        let path_line = self.tr_fmt(
+            "obs_recheck_path",
+            &[pending.record.path.display().to_string()],
+        );
+        let import_label = self.tr("obs_recheck_import").to_owned();
+        let close_label = self.tr("confirm_dialog_cancel").to_owned();
+        let diff = &pending.diff;
+        let mut choice = ConfirmationChoice::Pending;
+        let response = egui::Modal::new(egui::Id::new("rivulet_obs_recheck")).show(ctx, |ui| {
+            ui.set_min_width(480.0);
+            ui.set_max_width(640.0);
+            ui.heading(title.as_str());
+            ui.small(path_line.as_str());
+            ui.add_space(8.0);
+            if diff.is_empty() {
+                ui.label(unchanged.as_str());
+            } else {
+                if let Some((then, now)) = &diff.collection {
+                    ui.label(self.tr_fmt("obs_recheck_collection", &[then.clone(), now.clone()]));
+                }
+                for (label_key, names) in [
+                    ("obs_recheck_scenes_added", &diff.scenes_added),
+                    ("obs_recheck_scenes_removed", &diff.scenes_removed),
+                    ("obs_recheck_sources_added", &diff.sources_added),
+                    ("obs_recheck_sources_removed", &diff.sources_removed),
+                ] {
+                    if names.is_empty() {
+                        continue;
+                    }
+                    theme::strong_label(ui, self.tr(label_key));
+                    for name in names {
+                        ui.label(format!("• {name}"));
+                    }
+                }
+                if diff.notes_added > 0 {
+                    ui.label(
+                        self.tr_fmt("obs_recheck_notes_added", &[diff.notes_added.to_string()]),
+                    );
+                }
+                if diff.notes_resolved > 0 {
+                    ui.label(self.tr_fmt(
+                        "obs_recheck_notes_resolved",
+                        &[diff.notes_resolved.to_string()],
+                    ));
+                }
+            }
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                if ui.button(close_label.as_str()).clicked() {
+                    choice = ConfirmationChoice::Cancel;
+                }
+                if theme::accent_button(ui, import_label.as_str()).clicked() {
+                    choice = ConfirmationChoice::Confirm;
+                }
+            });
+        });
+        let path = pending.record.path.clone();
+        match choice {
+            ConfirmationChoice::Confirm => {
+                self.obs_recheck = None;
+                self.stage_obs_import(&path);
+            }
+            ConfirmationChoice::Cancel => self.obs_recheck = None,
+            ConfirmationChoice::Pending => {
+                if response.should_close() || response.backdrop_response.clicked() {
+                    self.obs_recheck = None;
+                }
+            }
+        }
+    }
+
     /// The OBS import report modal (#367): the user reads what the import maps,
     /// skips and approximates before anything is applied.
     fn draw_obs_import_modal(&mut self, ctx: &egui::Context) {
@@ -10138,7 +10541,7 @@ impl RivuletApp {
                 ui.add_space(10.0);
                 ui.label(adds);
                 if !preview.renames.is_empty() {
-                    ui.label(egui::RichText::new(renames_label).strong());
+                    theme::strong_label(ui, renames_label.clone());
                     for (from, to) in &preview.renames {
                         ui.label(format!("• {from} → {to}"));
                     }
@@ -10146,7 +10549,7 @@ impl RivuletApp {
             }
             if !checklist.is_empty() {
                 ui.add_space(10.0);
-                ui.label(egui::RichText::new(check_title).strong());
+                theme::strong_label(ui, check_title.clone());
                 for (hint, detail) in &checklist {
                     ui.label(format!("• {hint}"));
                     ui.small(detail);
@@ -10305,6 +10708,61 @@ impl RivuletApp {
             true
         } else {
             false
+        }
+    }
+
+    /// Act on a switch request from the dock or the multi-view.
+    ///
+    /// Studio Mode preview is not on air, so a preview needs no guard; a switch
+    /// in normal mode goes live, so a scene with a problem asks first. Both
+    /// switcher surfaces go through here, so a click means the same thing in
+    /// each of them.
+    fn request_scene_switch(&mut self, id: uuid::Uuid) {
+        let Some(scene) = self.scenes.get(id) else {
+            return;
+        };
+        let name = scene.name.clone();
+        if self.studio_mode.enabled() {
+            self.studio_mode.set_preview(Some(id));
+            self.scene_status = Some(self.tr_fmt("studio_preview_selected", &[name]));
+            return;
+        }
+        let tile = rivulet_core::SceneTile::of_scene(scene, &self.source_manager);
+        if tile.is_ready() {
+            self.apply_scene_switch(id, &name);
+        } else {
+            self.pending_scene_warning = Some(SceneSwitchWarning {
+                id,
+                name,
+                problems: tile.problems,
+            });
+        }
+    }
+
+    /// Put the scene on air through the resolved transition, and say so.
+    fn apply_scene_switch(&mut self, id: uuid::Uuid, name: &str) {
+        let active = self.scenes.active();
+        if self.switch_active_scene(id) {
+            let now = Instant::now();
+            self.scene_transition = self.scene_transition_for_switch(active, Some(id), now);
+            self.scene_status = Some(self.tr_fmt("scenes_switched", &[name.to_string()]));
+        }
+    }
+
+    /// A click on a multi-view tile: preview in Studio Mode, on air otherwise.
+    fn activate_from_multiview(&mut self, id: uuid::Uuid, double: bool) {
+        if !self.studio_mode.enabled() {
+            self.request_scene_switch(id);
+            return;
+        }
+        let Some(scene) = self.scenes.get(id) else {
+            return;
+        };
+        let name = scene.name.clone();
+        self.studio_mode.set_preview(Some(id));
+        self.scene_status = Some(self.tr_fmt("studio_preview_selected", &[name]));
+        if double {
+            self.take_studio_preview();
         }
     }
 
@@ -11374,13 +11832,22 @@ impl eframe::App for RivuletApp {
         // Statistics dock: small, floating, fed by the engine's own monitors.
         self.draw_stats_window(ui.ctx());
 
+        // Multi-view: the scene tiles a switcher watches.
+        self.draw_multiview_window(ui.ctx());
+
         // Destructive confirmation modal: rendered last so it always sits on
         // top of every dock and drawer.
         self.draw_confirmation_modal(ui.ctx());
 
+        // The question before a switch to a scene that is not ready.
+        self.draw_scene_warning_modal(ui.ctx());
+
         // OBS import report modal (#367): after the confirmation modal, since
         // only one action is staged at a time.
         self.draw_obs_import_modal(ui.ctx());
+
+        // Re-read of the imported OBS file, with the changes it found.
+        self.draw_obs_recheck_modal(ui.ctx());
 
         // Close guard: drawn after every other modal so the question about a
         // running stream always sits on top.
@@ -22164,6 +22631,161 @@ mod autosave_tests {
 }
 
 #[cfg(test)]
+#[cfg(test)]
+mod scene_surface_tests {
+    use super::*;
+    use egui_kittest::kittest::Queryable;
+
+    /// Two healthy scenes, one scene with no source, and one component scene.
+    fn app_with_scenes() -> (RivuletApp, uuid::Uuid, uuid::Uuid, uuid::Uuid) {
+        let mut app = RivuletApp::default();
+        let game = app.scenes.add(rivulet_core::Scene::new("Game".to_owned()));
+        let logo = app.source_manager.add_source(rivulet_core::Source::new(
+            "Logo".to_owned(),
+            rivulet_core::SourceKind::Image,
+        ));
+        app.source_manager.bind_source(logo, game, None);
+        app.scenes.switch_to(game);
+        let ready = app.scenes.add(rivulet_core::Scene::new("Ready".to_owned()));
+        let cam = app.source_manager.add_source(rivulet_core::Source::new(
+            "Cam".to_owned(),
+            rivulet_core::SourceKind::Image,
+        ));
+        app.source_manager.bind_source(cam, ready, None);
+        let empty = app.scenes.add(rivulet_core::Scene::new("Break".to_owned()));
+        let mut component = rivulet_core::Scene::new("Lower third".to_owned());
+        component.kind = rivulet_core::SceneKind::Component;
+        app.scenes.add(component);
+        (app, game, ready, empty)
+    }
+
+    #[test]
+    fn the_multiview_shows_every_switching_scene_and_marks_the_unready_one() {
+        let (mut app, _, _, _) = app_with_scenes();
+        app.multi_view_enabled = true;
+        let mut harness = egui_kittest::Harness::new_ui_state(
+            |ui, app: &mut RivuletApp| app.draw_multiview_window(ui.ctx()),
+            app,
+        );
+        harness.set_size(egui::vec2(900.0, 600.0));
+        harness.run();
+
+        assert!(harness.query_by_label("Game").is_some());
+        assert!(harness.query_by_label("Ready").is_some());
+        assert!(
+            harness.query_by_label_contains("Break ⚠").is_some(),
+            "a scene with no source is marked in its own label"
+        );
+        assert!(
+            harness.query_by_label_contains("Lower third").is_none(),
+            "a component scene is not a switch target"
+        );
+    }
+
+    #[test]
+    fn a_request_to_switch_a_ready_scene_goes_live_at_once() {
+        let (mut app, game, ready, _) = app_with_scenes();
+
+        app.request_scene_switch(ready);
+
+        assert_eq!(app.scenes.active(), Some(ready));
+        assert!(app.pending_scene_warning.is_none());
+        assert_eq!(app.scenes.active(), Some(ready));
+        assert_ne!(app.scenes.active(), Some(game));
+    }
+
+    #[test]
+    fn a_switch_to_a_scene_with_no_source_asks_first() {
+        let (mut app, game, _, empty) = app_with_scenes();
+
+        app.request_scene_switch(empty);
+
+        assert_eq!(app.scenes.active(), Some(game), "nothing went on air yet");
+        let pending = app.pending_scene_warning.as_ref().expect("the question");
+        assert_eq!(pending.id, empty);
+        assert_eq!(pending.name, "Break");
+        assert_eq!(
+            pending.problems,
+            vec![rivulet_core::SceneProblem::NoSources]
+        );
+    }
+
+    #[test]
+    fn switching_anyway_puts_the_scene_on_air() {
+        let (mut app, game, _, empty) = app_with_scenes();
+        app.request_scene_switch(empty);
+        let mut harness = egui_kittest::Harness::new_ui_state(
+            |ui, app: &mut RivuletApp| app.draw_scene_warning_modal(ui.ctx()),
+            app,
+        );
+        harness.set_size(egui::vec2(800.0, 400.0));
+        harness.run();
+
+        assert!(
+            harness.query_by_label_contains("not ready").is_some(),
+            "the modal names the problem"
+        );
+        harness.get_by_label("Switch anyway").click();
+        harness.run();
+
+        assert_eq!(harness.state().scenes.active(), Some(empty));
+        assert!(harness.state().pending_scene_warning.is_none());
+        assert_ne!(harness.state().scenes.active(), Some(game));
+    }
+
+    #[test]
+    fn cancelling_the_question_leaves_the_scene_on_air() {
+        let (mut app, game, _, empty) = app_with_scenes();
+        app.request_scene_switch(empty);
+        let mut harness = egui_kittest::Harness::new_ui_state(
+            |ui, app: &mut RivuletApp| app.draw_scene_warning_modal(ui.ctx()),
+            app,
+        );
+        harness.set_size(egui::vec2(800.0, 400.0));
+        harness.run();
+
+        harness.get_by_label("Cancel").click();
+        harness.run();
+
+        assert_eq!(harness.state().scenes.active(), Some(game));
+        assert!(harness.state().pending_scene_warning.is_none());
+    }
+
+    #[test]
+    fn a_tile_click_in_studio_mode_only_previews() {
+        let (mut app, game, ready, _) = app_with_scenes();
+        app.studio_mode.set_enabled(true, Some(game));
+
+        app.activate_from_multiview(ready, false);
+
+        assert_eq!(app.studio_mode.preview(), Some(ready));
+        assert_eq!(app.scenes.active(), Some(game));
+    }
+
+    #[test]
+    fn a_tile_double_click_in_studio_mode_takes_the_preview() {
+        let (mut app, game, ready, _) = app_with_scenes();
+        app.studio_mode.set_enabled(true, Some(game));
+
+        app.activate_from_multiview(ready, true);
+
+        assert_eq!(app.scenes.active(), Some(ready));
+        assert_eq!(app.studio_mode.program(), Some(ready));
+    }
+
+    #[test]
+    fn the_picture_of_an_empty_scene_has_no_layer() {
+        let (app, _, _, empty) = app_with_scenes();
+        let scene = app.scenes.get(empty).expect("the scene exists");
+
+        let tile = rivulet_core::SceneTile::of_scene(scene, &app.source_manager);
+
+        assert!(tile.layers.is_empty());
+        assert!(!tile.is_ready());
+    }
+}
+
+#[cfg(test)]
 mod stats_tests {
     use super::*;
     use rivulet_core::{RecordingMetrics, StreamStats};
@@ -22435,5 +23057,173 @@ mod obs_merge_gui_tests {
             "apply merged, got {names:?}"
         );
         assert_eq!(harness.state().scenes.collection(), "Default");
+    }
+
+    // ── Re-reading the imported file (#367) ─────────────────────────────
+
+    /// The collection at import time.
+    const IMPORTED: &str = r#"{
+        "name": "OBS",
+        "current_scene": "Main",
+        "scene_order": [{"name": "Main"}],
+        "sources": [
+            {"id": "scene", "name": "Main", "settings": {"items": [{"name": "Logo"}]}},
+            {"id": "image_source", "name": "Logo", "settings": {}}
+        ]
+    }"#;
+
+    /// The same file after a session in OBS: a new scene and a renamed image.
+    const CHANGED: &str = r#"{
+        "name": "OBS main",
+        "current_scene": "Main",
+        "scene_order": [{"name": "Main"}, {"name": "Intro"}],
+        "sources": [
+            {"id": "scene", "name": "Main", "settings": {"items": [{"name": "Logo Big"}]}},
+            {"id": "scene", "name": "Intro", "settings": {"items": [{"name": "Logo Big"}]}},
+            {"id": "image_source", "name": "Logo Big", "settings": {}}
+        ]
+    }"#;
+
+    fn write_recheck_fixture(name: &str, json: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "rivulet_obs_recheck_{}_{name}.json",
+            std::process::id()
+        ));
+        std::fs::write(&path, json).expect("write the OBS fixture");
+        path
+    }
+
+    /// Import a fixture through the ordinary path, the way the modal does.
+    fn app_with_import(name: &str, json: &str) -> (RivuletApp, std::path::PathBuf) {
+        let mut app = RivuletApp::default();
+        let path = write_recheck_fixture(name, json);
+        app.stage_obs_import(&path);
+        let pending = app.pending_obs_import.clone().expect("staged import");
+        app.apply_obs_import(pending.import, pending.path);
+        (app, path)
+    }
+
+    #[test]
+    fn an_applied_import_remembers_the_file_and_what_it_delivered() {
+        let (app, path) = app_with_import("record", IMPORTED);
+
+        let record = app.last_obs_import.as_ref().expect("the record is kept");
+        assert_eq!(record.path, path);
+        assert_eq!(record.collection, "OBS");
+        assert_eq!(record.scenes, vec!["Main"]);
+        assert_eq!(record.sources, vec!["Logo"]);
+    }
+
+    #[test]
+    fn a_merge_also_remembers_the_file() {
+        let (mut app, _, _) = app_with_live_collection();
+        let path = write_recheck_fixture("merge_record", IMPORTED);
+        app.stage_obs_import(&path);
+        let pending = app.pending_obs_import.clone().expect("staged import");
+        app.merge_obs_import(pending.import, pending.path);
+
+        assert!(
+            app.last_obs_import.is_some(),
+            "a merge imports the same file, so the re-read must work for it too"
+        );
+    }
+
+    #[test]
+    fn the_recheck_names_what_changed_in_the_file() {
+        use egui_kittest::kittest::Queryable;
+
+        let (mut app, path) = app_with_import("changed", IMPORTED);
+        std::fs::write(&path, CHANGED).expect("edit the collection file");
+        app.check_obs_import_file();
+
+        let pending = app
+            .obs_recheck
+            .clone()
+            .expect("the re-read opens the report");
+        assert_eq!(pending.diff.scenes_added, vec!["Intro"]);
+        assert_eq!(pending.diff.sources_added, vec!["Logo Big"]);
+        assert_eq!(pending.diff.sources_removed, vec!["Logo"]);
+
+        let scenes_added = app.tr("obs_recheck_scenes_added").to_owned();
+        let mut harness = egui_kittest::Harness::new_ui_state(
+            |ui: &mut egui::Ui, app: &mut RivuletApp| {
+                let ctx = ui.ctx().clone();
+                app.draw_obs_recheck_modal(&ctx);
+            },
+            app,
+        );
+        harness.set_size(egui::vec2(900.0, 700.0));
+        harness.run();
+
+        assert!(
+            harness.root().query_by_label(&scenes_added).is_some(),
+            "the modal groups the added scene under its heading"
+        );
+        assert!(
+            harness.root().query_by_label_contains("Intro").is_some(),
+            "the added scene is named"
+        );
+    }
+
+    #[test]
+    fn an_unchanged_file_says_so() {
+        let (mut app, _) = app_with_import("same", IMPORTED);
+
+        app.check_obs_import_file();
+
+        let pending = app
+            .obs_recheck
+            .clone()
+            .expect("the re-read opens the report");
+        assert!(
+            pending.diff.is_empty(),
+            "re-reading the same bytes must report no change"
+        );
+    }
+
+    #[test]
+    fn import_again_stages_the_file_in_the_ordinary_modal() {
+        use egui_kittest::kittest::Queryable;
+
+        let (mut app, path) = app_with_import("again", IMPORTED);
+        std::fs::write(&path, CHANGED).expect("edit the collection file");
+        app.check_obs_import_file();
+        let import_label = app.tr("obs_recheck_import").to_owned();
+
+        let mut harness = egui_kittest::Harness::new_ui_state(
+            |ui: &mut egui::Ui, app: &mut RivuletApp| {
+                let ctx = ui.ctx().clone();
+                app.draw_obs_recheck_modal(&ctx);
+            },
+            app,
+        );
+        harness.set_size(egui::vec2(900.0, 700.0));
+        harness.run();
+        harness.root().get_by_label(&import_label).click();
+        harness.run();
+
+        let state = harness.state();
+        assert!(state.obs_recheck.is_none(), "the report closes");
+        let pending = state
+            .pending_obs_import
+            .as_ref()
+            .expect("the file is staged for the usual Replace/Merge choice");
+        assert_eq!(pending.path, path);
+        assert!(!state.obs_import_merge, "staging starts in replace mode");
+    }
+
+    #[test]
+    fn a_deleted_file_reports_through_the_status_line() {
+        let (mut app, path) = app_with_import("deleted", IMPORTED);
+        std::fs::remove_file(&path).expect("remove the collection file");
+
+        app.check_obs_import_file();
+
+        assert!(app.obs_recheck.is_none(), "there is nothing to report");
+        let status = app.scene_status.clone().expect("the failure is named");
+        assert!(
+            status.contains(&path.display().to_string()),
+            "the status must name the file that could not be read: {status}"
+        );
     }
 }

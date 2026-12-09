@@ -311,6 +311,12 @@ pub mod chat_overlay;
 
 /// Scene rasterization into RGBA frames and layers for preview and export.
 pub mod scene_snapshot;
+
+/// Scene tiles: the layout picture and the health problems of one scene, as a
+/// switcher needs them before a switch.
+pub mod scene_tile;
+pub use scene_tile::{SceneProblem, SceneTile, TileLayer, TileRect};
+
 pub use scene_snapshot::{
     crop_region, layer_bounds, layer_tile_color, CropRegion, LayerBounds, SceneSnapshot,
     SnapshotFrame, SnapshotLayer,
@@ -345,8 +351,8 @@ pub use source::{
 pub mod obs_import;
 pub use obs_import::{
     default_collection_roots, find_collections, find_default_collections, import_collection,
-    import_file, source_kind, ObsImport, ObsImportError, ObsImportNote, ObsImportReport,
-    ObsMergePreview,
+    import_file, source_kind, ObsImport, ObsImportDiff, ObsImportError, ObsImportNote,
+    ObsImportRecord, ObsImportReport, ObsMergePreview,
 };
 
 /// Image sources: supported formats and file detection.

@@ -187,6 +187,35 @@ forwards actions to the model API.
 | Drag & drop | `apply_drop` validates with `can_drop` before the manager snapshots, then calls `set_parent`. A refused move — self-parent, unknown target, or a parent inside the dropped scene's own subtree — is highlighted as invalid while dragging and explained in the status line on release, and changes nothing. |
 | Components | `set_kind` toggles a scene between primary and component. Components and everything below them are rendered in a separate, dimmed group but stay switchable. |
 
+### Scene tiles and the multi-view
+
+Every dock row shows a small layout picture in front of the name, and the
+multi-view window (*Show multi-view scene grid*, persisted) shows every
+switchable scene as a 16:9 tile. Both come from
+`rivulet_core::SceneTile::of_scene`, so the dock, the multi-view and the tests
+agree.
+
+The picture is the **model's layout, not a frame**. Only the scene on air has
+frames, and most source kinds draw a kind tile until their own renderer
+produces pixels, so a scene in the dock has no picture to capture. The tile
+holds the visible, non-audio layers of the scene, normalized to the program
+canvas (`0..1` on both axes, clamped to it), and paints them with
+`scene_snapshot::layer_tile_color` — the same colours the composed fallback and
+the exported snapshot use. Nothing is cached: the layout is always current and
+cheap to rebuild.
+
+A tile is **not ready** when the scene has no source, when every source is
+hidden, or when a capture source (game, screen, webcam) has no device chosen
+yet. The dock marks such a row with a warning badge and the multi-view writes
+*Not ready* on the tile; the hover text names each problem. A switch in normal
+mode then asks first: the modal lists the problems and offers *Switch anyway*
+or *Cancel*, and cancelling leaves the current scene on air. Studio Mode
+preview is not on air, so it needs no guard.
+
+Clicks mean the same thing in the dock and the multi-view. In Studio Mode a
+click sets the preview and a double click takes it; without Studio Mode a click
+switches the scene through the same guard.
+
 ### Multi-select and bulk actions
 
 Issue [#366](https://github.com/thoser666/Rivulet/issues/366) adds a selection on
@@ -357,6 +386,22 @@ an unreadable file all leave the live
 collection untouched; a broken file is reported through the status line and the
 global issue surface.
 
+**Reading the file again.** An OBS collection keeps changing after the import,
+so the GUI keeps a summary of the last import - the file path, the collection
+name, the scene and source names, and the report - and **Scenes -> Check the OBS
+file** (enabled once a collection was imported) reads that file again through
+the same mapper. The modal lists what the file now has and the import did not
+(scenes and sources added in OBS), what the import had and the file no longer
+has, a renamed collection, and differences that the import did not report or
+that are gone. A rename in OBS shows up as one removed and one added name: the
+file carries no identity that survives an edit, so the report never guesses that
+`Logo` and `Logo Big` are the same source. Nothing is applied: **Import again**
+hands the file to the ordinary staging path, so the Replace/Merge choice and the
+checklist still apply. A file that cannot be read is named in the status line
+and leaves the collection untouched. `ObsImport::record` builds the summary and
+`ObsImportRecord::diff` compares it with a fresh read; the record is persisted
+with the app state, so the check also works after a restart.
+
 The CLI stays the report/export path. `--out` writes the scene tree only (the
 `SceneManager` JSON the GUI's "Import scene collection" button reads),
 atomically through a sibling `.tmp` file and a rename, so source bindings reach
@@ -402,6 +447,16 @@ delete, and unknown IDs being skipped.
 - export/import round-trip of folder, colour and kind,
 - loading a collection written before `kind` existed,
 - dangling parent and cyclic import staying visible, unique and terminating.
+
+`rivulet-core/src/scene_tile.rs` pins the tile rules: an empty scene reports
+`NoSources`, a scene whose sources are all hidden reports `AllHidden` and paints
+nothing, a capture source without a device is named while the picture still
+shows the other layers, audio layers stay out of the picture, a layer outside
+the canvas is clamped into it, and the paint order follows z-order. The GUI
+tests (`scene_surface_tests` in `rivulet-gui/src/app.rs`) pin the multi-view
+labels, a component scene staying out of it, a ready switch going live at once,
+an unready switch asking first, *Switch anyway* and *Cancel* each doing what
+they say, and Studio Mode previewing on a click and taking on a double click.
 
 `rivulet-core/tests/scene_dock.rs` covers the dock on top of that model:
 
