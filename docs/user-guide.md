@@ -143,6 +143,21 @@ Der vollständige Ablauf steht im Tutorial
 
 **Ctrl+Z** macht unterstützte Szenenänderungen rückgängig; **Ctrl+Y** stellt sie wieder her. Im Studio Mode bearbeitest du die Preview-Szene und überträgst sie mit **Take** in das Program-Bild.
 
+### Autosave und Wiederherstellung
+
+Rivulet sichert Szenen und Quellen automatisch: beim ersten Frame, jede Minute und
+beim Beenden. Die Datei liegt unter `<Datenordner>/Rivulet/autosave`, zusammen mit
+einer Markierung der laufenden Sitzung.
+
+Bleibt die Markierung nach einem Absturz zurück, bietet Rivulet den letzten Stand
+beim nächsten Start an. **Wiederherstellen** übernimmt ihn als einen Schritt
+(**Ctrl+Z** nimmt ihn zurück), **Verwerfen** löscht ihn. Solange die Frage offen
+ist, schreibt Rivulet nichts darüber. Ein sauberes Beenden schreibt einen letzten
+Stand und entfernt die Markierung, damit der nächste Start nicht fragt.
+
+Läuft eine Aufnahme oder ein Stream, fragt Rivulet beim Schließen nach. Die
+Hintergründe stehen in [Session safety](session-safety.md).
+
 ### Szenen-Komposition in Aufnahme und Stream
 
 Die aktive Szene wird in das Bild komponiert, das aufgenommen und gestreamt
