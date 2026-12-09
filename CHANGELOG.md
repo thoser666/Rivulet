@@ -14,6 +14,13 @@
   none of which changed shape. The `cache` feature stays off because the
   sandbox never uses it. A yanked `pin-project-lite` 0.2.16/0.2.17 also moves to
   0.2.19 in both lockfiles, because the yanked check fails on it.
+- ci(deps): **`softprops/action-gh-release` moves to v3.0.5.** Upstream
+  published v3.0.5 after the v3.0.4 pin, and the blocking
+  `Stale Action Pins (gate)` check fails a PR on any same-major release it has
+  not taken, so every open PR went red for a reason its change had no part in.
+  The pin moves `8a0cd65` -> `88b7839` in `ci.yml` and `release.yml`;
+  `docs/ci-action-pins.md` is regenerated and the `PINNED_ACTIONS` table in
+  `rivulet-core/tests/ci_pinning.rs` matches.
 - feat(gui): **the sidebar views have `Ctrl/Cmd+1..8` shortcuts.** The eight
   `AppView`s in `AppView::all()` order (Live, Record, Mixer, Scenes, Stream,
   Assistant, Settings, Help) switch on the platform command modifier plus their
