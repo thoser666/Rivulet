@@ -288,10 +288,14 @@ def compare(parsed):
 
 
 def self_test():
-    """Guard the extraction logic against silent regressions."""
+    """Guard the extraction logic against silent regressions.
 
-    def load(sample):
-        return yaml.safe_load(sample)
+    The extraction and comparison paths run on every host. The structured
+    parse path (sample YAML -> jobs/steps -> anchor lookup) needs PyYAML and
+    is skipped with a loud SKIP line when the module is missing, so the
+    pre-push fast-guard stage stays runnable on hosts without it; CI installs
+    PyYAML and covers the structured path.
+    """
 
     def find_run(data, step_name):
         return next(
@@ -321,17 +325,25 @@ jobs:
       - name: Next step
         run: echo done
 """
-    data = load(sample)
-    run = find_run(data, "Install Linux dependencies (if applicable)")
-    assert run is not None, "structured parse must find the anchor step"
-    assert find_run(data, "Not a real step") is None, \
-        "a missing anchor must yield no run block"
-    packages = extract_packages(run)
-    assert packages == {
+    # The apt block of the sample as the structured parser folds it. Kept as
+    # a literal so the extraction path is covered without PyYAML too.
+    sample_run = (
+        "sudo apt-get update -y\n"
+        "sudo apt-get install -y --no-install-recommends \\\n"
+        "  build-essential \\\n"
+        "  pkg-config \\\n"
+        "  libasound2-dev \\\n"
+        "  xdotool \\\n"
+        "  xvfb\n"
+    )
+    expected_sample = {
         "build-essential", "pkg-config", "libasound2-dev", "xdotool", "xvfb",
-    }, f"extraction drifted: {packages}"
-    assert extract_packages("sudo apt-get update -y\n") is None, \
+    }
+    packages = extract_packages(sample_run)
+    assert packages == expected_sample, f"extraction drifted: {packages}"
+    assert extract_packages("sudo apt-get update -y\n") is None, (
         "extract_packages must reject blocks without an install command"
+    )
 
     # Later commands in the same run block must not leak tokens (the
     # flatpak workflows install inline and then configure remotes).
@@ -358,20 +370,32 @@ jobs:
 
     # Structured collection end-to-end: the anchor must match by step name
     # (the structured `name:` field), not by text position.
-    parsed, err = collect_from_data(
-        load(sample),
-        {"build": {"step": "Install Linux dependencies (if applicable)", "message": "x"}},
-        CI_YML,
-    )
-    assert err is None and parsed == {
-        "build": {"build-essential", "pkg-config", "libasound2-dev", "xdotool", "xvfb"},
-    }, f"structured collection drifted: {parsed}, {err}"
-    missing, err = collect_from_data(
-        load(sample),
-        {"build": {"step": "No such step anywhere", "message": "x"}},
-        CI_YML,
-    )
-    assert missing is None and err == 2, "a missing anchor must fail loudly (exit 2)"
+    if yaml is None:
+        print("SKIP [structured workflow parsing] (PyYAML not installed)")
+    else:
+        data = yaml.safe_load(sample)
+        run = find_run(data, "Install Linux dependencies (if applicable)")
+        assert run is not None, "structured parse must find the anchor step"
+        assert find_run(data, "Not a real step") is None, (
+            "a missing anchor must yield no run block"
+        )
+        assert extract_packages(run) == expected_sample, (
+            "structured parse must fold the continuation backslashes"
+        )
+        parsed, err = collect_from_data(
+            data,
+            {"build": {"step": "Install Linux dependencies (if applicable)", "message": "x"}},
+            CI_YML,
+        )
+        assert err is None and parsed == {"build": expected_sample}, (
+            f"structured collection drifted: {parsed}, {err}"
+        )
+        missing, err = collect_from_data(
+            data,
+            {"build": {"step": "No such step anywhere", "message": "x"}},
+            CI_YML,
+        )
+        assert missing is None and err == 2, "a missing anchor must fail loudly (exit 2)"
 
     # Group comparison on the new parsed-dict model.
     def wf(lints, build, fuzz, tools):
