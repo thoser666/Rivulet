@@ -3937,6 +3937,12 @@ impl RivuletApp {
             signal.store(true, Ordering::SeqCst);
         }
         self.is_windows_recording = false;
+        // A game-capture session is an aux recording: its frames arrive on
+        // `game_capture_rx`, so the stop has to end that state too, or the UI
+        // keeps reporting a recording that no longer runs.
+        self.is_aux_recording = false;
+        self.game_capture_rx = None;
+        self.game_capture_handle = None;
         self.capture_backend = None;
         // Teardown runs on a background thread (never freezes the UI); the
         // "finalizing…" → "Recording saved." status is driven by
@@ -7795,8 +7801,11 @@ impl RivuletApp {
         let has_source_preview = self.source_preview_rx.is_some();
         #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         let has_source_preview = false;
-        if should_repaint_recording_preview(has_source_preview, has_pending_frame)
-            || self.live_scene_shows_browser()
+        if should_repaint_recording_preview(
+            has_source_preview,
+            has_pending_frame,
+            self.any_recording_active(),
+        ) || self.live_scene_shows_browser()
         {
             // Keep the live thumbnail moving even when the rest of the UI is idle.
             ctx.request_repaint_after(RECORDING_PREVIEW_INTERVAL);
@@ -12502,8 +12511,15 @@ fn is_valid_rgba_frame(data: &[u8], width: u32, height: u32) -> bool {
 /// are absent there is nothing to animate, so we stop requesting repaints and
 /// let egui fall back to its reactive idle mode (no CPU/GPU burn while the UI
 /// is static).
-fn should_repaint_recording_preview(has_source_preview: bool, has_pending_frame: bool) -> bool {
-    has_source_preview || has_pending_frame
+fn should_repaint_recording_preview(
+    has_source_preview: bool,
+    has_pending_frame: bool,
+    recording: bool,
+) -> bool {
+    // A running recording keeps the UI ticking even before its first frame
+    // arrives: the capture thread fills a channel that only this loop drains,
+    // so a sleeping UI would stop the recording at once.
+    recording || has_source_preview || has_pending_frame
 }
 
 /// Decide whether a new frame may be uploaded to the recording thumbnail.
@@ -17498,18 +17514,47 @@ mod tests {
 
     #[test]
     fn idle_preview_does_not_schedule_periodic_repaints() {
-        assert!(!should_repaint_recording_preview(false, false));
+        assert!(!should_repaint_recording_preview(false, false, false));
     }
 
     #[test]
     fn source_preview_keeps_periodic_repaints_alive() {
-        assert!(should_repaint_recording_preview(true, false));
-        assert!(should_repaint_recording_preview(true, true));
+        assert!(should_repaint_recording_preview(true, false, false));
+        assert!(should_repaint_recording_preview(true, true, false));
     }
 
     #[test]
     fn pending_frame_keeps_periodic_repaints_alive() {
-        assert!(should_repaint_recording_preview(false, true));
+        assert!(should_repaint_recording_preview(false, true, false));
+    }
+
+    #[test]
+    fn a_running_recording_keeps_periodic_repaints_alive() {
+        // The first frame of a recording may arrive after the click that
+        // started it, and the channel it lands in is drained by this loop; a
+        // sleeping UI would never deliver it.
+        assert!(should_repaint_recording_preview(false, false, true));
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn stopping_a_game_capture_recording_clears_the_aux_state() {
+        let mut app = RivuletApp {
+            is_aux_recording: true,
+            ..RivuletApp::default()
+        };
+        let (_sender, receiver) = std::sync::mpsc::channel();
+        app.game_capture_rx = Some(receiver);
+
+        app.stop_windows_recording();
+
+        assert!(
+            !app.is_aux_recording,
+            "the UI must not keep reporting a recording that stopped"
+        );
+        assert!(!app.is_windows_recording);
+        assert!(app.game_capture_rx.is_none(), "the frame feed is gone too");
+        assert!(!app.any_recording_active());
     }
 
     // ── Motion preference (ui-005, WCAG 2.3.3) ─────────────────

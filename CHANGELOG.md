@@ -1,5 +1,14 @@
 ## [Unreleased]
 
+- fix(gui): **stopping a game capture recording resets the app.** The stop
+  cleared the window-capture flag but left the game-capture flag, the frame
+  channel and the capture handle in place, so the UI kept reporting a recording
+  that no longer ran and the finished session was never cleaned up.
+- fix(gui): **a running recording keeps the UI ticking.** The first frame of a
+  recording can arrive after the click that started it, and the capture thread
+  fills a channel that only the UI loop drains. Without a repaint request the
+  UI slept and the recording stalled before its first frame; a running session
+  now asks for the next frame itself.
 - fix(gui): **a recording films the window the scene names.** The Live picture
   already captured the scene's game window, but a recording still took the
   Record view's pick, so the file could show a different window than the
