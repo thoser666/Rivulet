@@ -1,5 +1,94 @@
 ## [Unreleased]
 
+- perf(core): **a recording of a single full-frame game capture no longer pays
+  for scene composition.** Such a scene has nothing to compose: the picture is
+  the capture itself. `live_compositor` now detects it
+  (`is_full_frame_capture_scene`) and scales the capture straight onto the live
+  canvas with a separable bilinear pass, instead of walking the layer rasterizer
+  per pixel and copying the frame twice for the layout snapshot. A 1920x1080
+  capture is copied row for row, so it reaches the encoder unchanged. In a
+  release build on a desktop CPU the 2560x1440 -> 1920x1080 rasterizer alone
+  drops from ~72 ms to ~13 ms per frame; composition no longer holds the feed
+  below the capture rate.
+- fix(gui): **a game capture recording keeps running while the game covers the
+  window, and it finalizes.** The capture channel was drained inside the UI
+  loop: one tick composed and pushed a 2560x1440 frame, and when that took
+  longer than the frame interval the producer refilled the slot before the loop
+  saw it empty, so the loop never ended and the whole window stopped ticking.
+  The recording could not be stopped, the file came out without its index, and
+  the app could die on an allocation failure. A capture worker now owns the
+  frames: it composes with its own scene snapshot and pushes into the encoder
+  through the new `rivulet_core::VideoFramePump`, while the UI only picks up the
+  newest preview frame. The queue between capture and worker holds one frame
+  and drops a frame that does not fit.
+- fix(gui): **stopping a game capture recording resets the app.** The stop
+  cleared the window-capture flag but left the game-capture flag, the frame
+  channel and the capture handle in place, so the UI kept reporting a recording
+  that no longer ran and the finished session was never cleaned up.
+- fix(gui): **a running recording keeps the UI ticking.** The first frame of a
+  recording can arrive after the click that started it, and the capture thread
+  fills a channel that only the UI loop drains. Without a repaint request the
+  UI slept and the recording stalled before its first frame; a running session
+  now asks for the next frame itself.
+- fix(gui): **a recording films the window the scene names.** The Live picture
+  already captured the scene's game window, but a recording still took the
+  Record view's pick, so the file could show a different window than the
+  preview. Both now follow one rule: the scene's capture source first, the
+  Record view's pick as the fallback. A window the scene names is captured with
+  Windows Graphics Capture on that window; the Vulkan layer stays for the
+  Record view's fullscreen game-capture mode (`docs/scene-management.md`).
+- fix(gui): **a game capture source can be bound to its window and shows the
+  game.** An imported OBS game capture carries no window, so the Live picture
+  painted its layout tile and stopped there. The source properties now offer
+  the same device list as the add dialog (*Device*, empty = pick later) and
+  write it through the new `SourceManager::set_device_id`. The Live picture
+  starts a capture for the capture layer the scene names — the selected layer
+  first, then paint order, never a hidden one — instead of only for the Record
+  view's pick, and the running game windows are refreshed while the app idles
+  so the list is there in the Scenes view too. A launcher entry or a camera
+  path names no window and keeps the layout tile
+  (`docs/scene-management.md`).
+- feat(gui): **the scene dock and a new multi-view show what a scene looks
+  like.** Every dock row now carries a small layout picture, and the Scenes
+  view checkbox *Show multi-view scene grid* opens a window with every
+  switchable scene as a 16:9 tile. Both draw `rivulet_core::SceneTile`, the
+  visible non-audio layers normalized to the program canvas in the same tile
+  colours as the composed fallback, so there is no cache and no stale picture.
+  A click previews in Studio Mode and a double click takes; without Studio Mode
+  a click switches the scene (`docs/scene-management.md`).
+- feat(gui): **a switch to a scene that is not ready asks first.** A scene with
+  no source, with every source hidden, or with a capture source that has no
+  device chosen is marked with a warning badge in the dock and *Not ready* on
+  its multi-view tile. The hover text names each problem, and a switch in
+  normal mode opens a short question with *Switch anyway* and *Cancel* instead
+  of showing black by accident. New `SceneTile`, `SceneProblem`, `TileLayer`
+  and `TileRect` in `rivulet-core`.
+- feat(gui): **the OBS collection file can be read again after the import.**
+  Rivulet keeps the path, the names and the report of the last import, and
+  *Check the OBS file* in the scenes view reads that file again and lists what
+  changed in OBS: scenes and sources added or gone, a renamed collection, and
+  differences the import did not report or no longer reports. A rename shows up
+  as one removed and one added name, never as a guess. Nothing is applied -
+  *Import again* hands the file to the usual Replace/Merge dialog. New
+  `ObsImport::record` and `ObsImportRecord::diff` in `rivulet-core`
+  (`docs/scene-management.md`).
+- fix(gui): **the headings in the OBS dialogs are readable.** A bold label
+  takes egui's `widgets.active` text colour, which this theme pins to the light
+  text of a pressed accent button (ui-006), so the headings of the import
+  report, the first-start step and the new re-read report came out near-white
+  on a light panel. New `theme::strong_label` names the body colour and keeps
+  the weight; the three OBS dialogs use it.
+- fix(gui): **the Replace/Merge choice in the OBS import is visible.** The
+  palette fills an inactive radio with the panel color and egui draws no
+  inactive border, so the option that was not selected looked like plain text
+  next to the selected dot. `theme::radio_value` pins a visible ring stroke on
+  the indicator in the inactive, hovered and active state (~4:1 against both
+  panel fills, WCAG 1.4.11), the import modal uses it, and a kittest asserts
+  that both states draw the ring.
+- fix(gui): **the statistics dock no longer opens over the navigation rail.**
+  egui's cascade put the first open at the top left, on top of the view
+  entries. It now opens at the bottom right of the work area; a position the
+  user drags it to is remembered (`docs/statistics.md`).
 - ci(deps): **`github/codeql-action` moves to v4.39.6.** Upstream published
   v4.39.6 while the branch was in review, and the blocking
   `Stale Action Pins (gate)` fails a PR on any same-major release it has not

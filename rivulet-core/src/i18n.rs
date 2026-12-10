@@ -906,6 +906,42 @@ Discord Rich Presence. Never includes stream keys, URLs, paths or window titles.
                     "obs_import_applied_notes",
                     "OBS collection imported from {0} ({1} difference(s) noted).",
                 ),
+                ("scenes_obs_recheck", "Check the OBS file"),
+                (
+                    "scenes_obs_recheck_hint",
+                    "Read the collection file this import came from again and show what changed in OBS since then",
+                ),
+                ("obs_recheck_title", "OBS file changed"),
+                ("obs_recheck_path", "File: {0}"),
+                (
+                    "obs_recheck_unchanged",
+                    "Nothing changed in this file since the import.",
+                ),
+                (
+                    "obs_recheck_collection",
+                    "The collection is now called {1} (it was {0}).",
+                ),
+                ("obs_recheck_scenes_added", "Scenes added in OBS:"),
+                ("obs_recheck_scenes_removed", "Scenes no longer in the file:"),
+                ("obs_recheck_sources_added", "Sources added in OBS:"),
+                ("obs_recheck_sources_removed", "Sources no longer in the file:"),
+                (
+                    "obs_recheck_notes_added",
+                    "{0} difference(s) the import did not report.",
+                ),
+                (
+                    "obs_recheck_notes_resolved",
+                    "{0} difference(s) the import reported are gone.",
+                ),
+                ("obs_recheck_import", "Import again"),
+                (
+                    "obs_recheck_failed",
+                    "Could not read the OBS collection again: {0}",
+                ),
+                (
+                    "obs_recheck_none",
+                    "There is no imported OBS collection to check.",
+                ),
                 ("scenes_hotkey", "Scene hotkey"),
                 ("scene_overlay", "Scene overlay"),
                 ("scene_overlay_enabled", "Enable overlay"),
@@ -918,6 +954,18 @@ Discord Rich Presence. Never includes stream keys, URLs, paths or window titles.
                 ("chroma_key_similarity", "Similarity"),
                 ("chroma_key_smoothness", "Smoothness"),
                 ("multi_view_enabled", "Show multi-view scene grid"),
+                ("multiview_title", "Multi-view"),
+                ("multiview_preview_badge", "Preview"),
+                ("multiview_not_ready", "Not ready"),
+                ("scene_health_no_sources", "The scene has no source."),
+                ("scene_health_all_hidden", "Every source in the scene is hidden."),
+                (
+                    "scene_health_no_device",
+                    "{0} has no capture device chosen."
+                ),
+                ("scene_warning_title", "This scene is not ready"),
+                ("scene_warning_body", "Switch to {0} anyway?"),
+                ("scene_warning_switch", "Switch anyway"),
                 ("projector_open", "Open projector preview"),
                 ("projector_close", "Close projector preview"),
                 ("projector_fallback", "Projector preview is available in this window; a separate-display backend is pending."),
@@ -1969,6 +2017,48 @@ Discord Rich Presence. Enthält nie Stream-Keys, URLs, Pfade oder Fenstertitel."
                     "obs_import_applied_notes",
                     "OBS-Sammlung importiert aus {0} ({1} Abweichung(en) vermerkt).",
                 ),
+                ("scenes_obs_recheck", "OBS-Datei prüfen"),
+                (
+                    "scenes_obs_recheck_hint",
+                    "Die Szenensammlungsdatei, aus der importiert wurde, erneut lesen und zeigen, was sich in OBS geändert hat",
+                ),
+                ("obs_recheck_title", "OBS-Datei hat sich geändert"),
+                ("obs_recheck_path", "Datei: {0}"),
+                (
+                    "obs_recheck_unchanged",
+                    "In dieser Datei hat sich seit dem Import nichts geändert.",
+                ),
+                (
+                    "obs_recheck_collection",
+                    "Die Sammlung heißt jetzt {1} (vorher {0}).",
+                ),
+                ("obs_recheck_scenes_added", "In OBS hinzugefügte Szenen:"),
+                (
+                    "obs_recheck_scenes_removed",
+                    "Szenen nicht mehr in der Datei:",
+                ),
+                ("obs_recheck_sources_added", "In OBS hinzugefügte Quellen:"),
+                (
+                    "obs_recheck_sources_removed",
+                    "Quellen nicht mehr in der Datei:",
+                ),
+                (
+                    "obs_recheck_notes_added",
+                    "{0} Abweichung(en), die der Import nicht gemeldet hat.",
+                ),
+                (
+                    "obs_recheck_notes_resolved",
+                    "{0} gemeldete Abweichung(en) sind behoben.",
+                ),
+                ("obs_recheck_import", "Erneut importieren"),
+                (
+                    "obs_recheck_failed",
+                    "OBS-Sammlung konnte nicht erneut gelesen werden: {0}",
+                ),
+                (
+                    "obs_recheck_none",
+                    "Es wurde noch keine OBS-Sammlung importiert.",
+                ),
                 ("scenes_hotkey", "Szenen-Hotkey"),
                 ("scene_overlay", "Szenen-Overlay"),
                 ("scene_overlay_enabled", "Overlay aktivieren"),
@@ -1981,6 +2071,21 @@ Discord Rich Presence. Enthält nie Stream-Keys, URLs, Pfade oder Fenstertitel."
                 ("chroma_key_similarity", "Ähnlichkeit"),
                 ("chroma_key_smoothness", "Weichheit"),
                 ("multi_view_enabled", "Szenen-Multiview anzeigen"),
+                ("multiview_title", "Multiview"),
+                ("multiview_preview_badge", "Vorschau"),
+                ("multiview_not_ready", "Nicht bereit"),
+                ("scene_health_no_sources", "Die Szene hat keine Quelle."),
+                (
+                    "scene_health_all_hidden",
+                    "Alle Quellen der Szene sind ausgeblendet."
+                ),
+                (
+                    "scene_health_no_device",
+                    "Für {0} ist kein Aufnahmegerät gewählt."
+                ),
+                ("scene_warning_title", "Diese Szene ist nicht bereit"),
+                ("scene_warning_body", "Trotzdem zu {0} wechseln?"),
+                ("scene_warning_switch", "Trotzdem wechseln"),
                 ("projector_open", "Projektorvorschau öffnen"),
                 ("projector_close", "Projektorvorschau schließen"),
                 ("projector_fallback", "Die Projektorvorschau ist in diesem Fenster verfügbar; ein Backend für separate Displays folgt."),

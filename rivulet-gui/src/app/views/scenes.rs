@@ -181,6 +181,18 @@ impl RivuletApp {
             if obs_import.clicked() {
                 self.import_obs_collection();
             }
+            // Only meaningful once a collection was imported: it reads the
+            // same file again and reports what changed in OBS since then.
+            let obs_recheck = ui
+                .add_enabled(
+                    self.last_obs_import.is_some(),
+                    egui::Button::new(self.tr("scenes_obs_recheck")),
+                )
+                .on_hover_text(self.tr("scenes_obs_recheck_hint"));
+            theme::paint_interaction_stroke(ui, &obs_recheck);
+            if obs_recheck.clicked() {
+                self.check_obs_import_file();
+            }
         });
         ui.label(format!(
             "{} / {}",
