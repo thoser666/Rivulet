@@ -543,6 +543,62 @@ struct StoppedParts {
     replay: Option<Arc<Mutex<ReplayBuffer>>>,
 }
 
+/// A thread-safe handle that pushes raw video frames into the running
+/// session's encoder branch.
+///
+/// [`RivuletEngine::process_raw_frame`] runs on the caller's thread: the frame
+/// is copied and pushed into the `appsrc`, and that push can block while the
+/// encoder catches up. A capture worker owns this handle so a fullscreen feed
+/// keeps running while the UI thread is busy or its window is covered. The
+/// handle never stops the session; dropping it only releases its extra
+/// `appsrc` reference.
+pub struct VideoFramePump {
+    appsrc: gst_app::AppSrc,
+    recording_metrics: Option<Arc<Mutex<RecordingStatsMonitor>>>,
+    clock: clock::SharedClock,
+    session_clock_base_ns: Option<u64>,
+    /// Virtual-clock sessions stamp PTS explicitly (`do-timestamp` is off for
+    /// them); system-clock sessions leave stamping to the appsrc.
+    virtual_clock: bool,
+}
+
+impl VideoFramePump {
+    /// Push one packed RGBA frame (`width * height * 4` bytes).
+    ///
+    /// Returns an error message when the pipeline refuses the frame (flush,
+    /// shutdown, encoder failure), so the caller can report it and stop the
+    /// recording.
+    pub fn push(&self, frame_data: &[u8]) -> Result<(), String> {
+        let mut buffer = gst::Buffer::with_size(frame_data.len())
+            .map_err(|e| format!("Could not allocate a video buffer: {e}"))?;
+        {
+            let buffer_ref = buffer
+                .get_mut()
+                .ok_or_else(|| "Video buffer is not writable".to_string())?;
+            let mut map = buffer_ref
+                .map_writable()
+                .map_err(|e| format!("Could not map a video buffer: {e}"))?;
+            map.as_mut_slice().copy_from_slice(frame_data);
+        }
+        let stamp_pts = if self.virtual_clock {
+            video_pts_ns(&self.clock, self.session_clock_base_ns)
+        } else {
+            None
+        };
+        self.appsrc
+            .push_buffer(stamp_video_buffer(buffer, stamp_pts))
+            .map(|_flow| {
+                if let Some(metrics) = self.recording_metrics.as_ref() {
+                    metrics
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .record_frame(0.0);
+                }
+            })
+            .map_err(|err| format!("Could not push a frame into the recording pipeline: {err:?}"))
+    }
+}
+
 impl Default for RivuletEngine {
     fn default() -> Self {
         Lazy::force(&GSTREAMER_INIT);
@@ -3317,6 +3373,28 @@ impl RivuletEngine {
                 }
             }
         }
+    }
+
+    /// A handle that pushes video frames into the running pipeline from any
+    /// thread.
+    ///
+    /// The handle exists only once the first frame has built and started the
+    /// pipeline; before that there is nothing to push into and the caller must
+    /// feed the first frame through [`RivuletEngine::process_raw_frame`].
+    ///
+    /// A GUI capture worker uses this so the buffer copy and the `appsrc` push
+    /// of a fullscreen frame never run on the UI thread. The push may still
+    /// block while the encoder catches up — that is exactly why it belongs to
+    /// the worker.
+    pub fn video_frame_pump(&mut self) -> Option<VideoFramePump> {
+        let appsrc = self.appsrc.clone()?;
+        Some(VideoFramePump {
+            appsrc,
+            recording_metrics: self.recording_metrics.clone(),
+            clock: self.clock.clone(),
+            session_clock_base_ns: self.session_clock_base_ns,
+            virtual_clock: self.clock.mode() == clock::ClockMode::Virtual,
+        })
     }
 
     /// Current stream health statistics, if a streaming pipeline is active.

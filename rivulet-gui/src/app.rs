@@ -2583,6 +2583,11 @@ pub struct RivuletApp {
     game_windows_last_refresh: Option<std::time::Instant>,
     #[serde(skip)]
     game_capture_rx: Option<std::sync::mpsc::Receiver<rivulet_core::GameCaptureFrame>>,
+    /// The worker that feeds game-capture frames into the encoder off the UI
+    /// thread. Windows only. Not persisted.
+    #[cfg(target_os = "windows")]
+    #[serde(skip)]
+    game_feed: Option<GameCaptureFeed>,
     #[serde(skip)]
     game_capture_handle: Option<rivulet_core::game_capture::GameCaptureHandle>,
     #[serde(skip)]
@@ -3176,6 +3181,8 @@ impl Default for RivuletApp {
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             game_windows_last_refresh: None,
             game_capture_rx: None,
+            #[cfg(target_os = "windows")]
+            game_feed: None,
             game_capture_handle: None,
             use_game_capture: false,
             is_aux_recording: false,
@@ -3633,6 +3640,234 @@ impl RivuletApp {
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 impl RivuletApp {}
 
+// --- Game-capture frame feed (Windows) ---
+
+/// How often the UI hands the capture worker a fresh scene snapshot.
+///
+/// The worker composes on its own thread, so it cannot borrow the app state;
+/// a snapshot every quarter second keeps scene edits, overlays and the chat
+/// overlay current without copying the scene on every frame.
+#[cfg(target_os = "windows")]
+const GAME_FEED_INPUT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// The scene state the capture worker composes with.
+#[cfg(target_os = "windows")]
+#[derive(Clone)]
+struct GameFeedInputs {
+    compose: bool,
+    scenes: rivulet_core::SceneManager,
+    sources: rivulet_core::SourceManager,
+    browser: rivulet_core::BrowserSource,
+    chat: Option<rivulet_core::SnapshotFrame>,
+    /// Bumped on every publish so the worker knows when to take a copy.
+    generation: u64,
+}
+
+/// Hand one capture frame to the feed slot without ever blocking.
+///
+/// A full slot means the worker has not taken the previous frame yet; the next
+/// capture frame follows in about 25 ms, so this one is dropped instead of
+/// queued up (a queue of 2560x1440 frames grows without limit and ends in an
+/// allocation failure). Returns `false` when the slot is gone, i.e. the
+/// session ended.
+#[cfg(target_os = "windows")]
+fn forward_capture_frame(
+    tx: &std::sync::mpsc::SyncSender<rivulet_core::GameCaptureFrame>,
+    frame: rivulet_core::GameCaptureFrame,
+) -> bool {
+    match tx.try_send(frame) {
+        Ok(()) | Err(std::sync::mpsc::TrySendError::Full(_)) => true,
+        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => false,
+    }
+}
+
+/// The newest frame the capture worker handed to the UI: the composed frame
+/// and the raw capture it was built from.
+#[cfg(target_os = "windows")]
+type FeedPreview = (RawFrame, Option<RawFrame>);
+
+/// The game-capture frame feed, running off the UI thread.
+///
+/// The capture channel used to be drained inside `ui()`. One tick composes and
+/// pushes a 2560x1440 frame; when that takes longer than the ~25 ms between
+/// capture frames, the producer refilled the slot before the drain saw it
+/// empty, so the loop never ended and the UI stopped ticking: the recording
+/// could be neither shown, stopped nor finalized, and the file ended up without
+/// its index. The worker owns the frames, composes with its own scene snapshot
+/// and pushes into the encoder through a [`rivulet_core::VideoFramePump`]. The
+/// UI only picks up the newest preview frame, so a covered or busy window can
+/// no longer stop the recording.
+#[cfg(target_os = "windows")]
+struct GameCaptureFeed {
+    stop: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
+    pump_tx: std::sync::mpsc::Sender<rivulet_core::VideoFramePump>,
+    pump_installed: bool,
+    preview_rx: std::sync::mpsc::Receiver<FeedPreview>,
+    last_frame_at: Arc<Mutex<Option<Instant>>>,
+    error: Arc<Mutex<Option<String>>>,
+    inputs: Arc<Mutex<GameFeedInputs>>,
+    inputs_published_at: Option<Instant>,
+    join: Option<thread::JoinHandle<()>>,
+}
+
+#[cfg(target_os = "windows")]
+impl GameCaptureFeed {
+    /// Start the worker on a capture channel.
+    fn spawn(
+        frames: std::sync::mpsc::Receiver<rivulet_core::GameCaptureFrame>,
+        inputs: GameFeedInputs,
+        paused: bool,
+    ) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let paused_state = Arc::new(AtomicBool::new(paused));
+        let last_frame_at = Arc::new(Mutex::new(None));
+        let error = Arc::new(Mutex::new(None));
+        let inputs = Arc::new(Mutex::new(inputs));
+        // One frame in flight: the newest preview matters, an older one is
+        // dropped instead of held in memory.
+        let (preview_tx, preview_rx) = mpsc::sync_channel::<FeedPreview>(1);
+        // The pump can only be built once the first frame started the
+        // pipeline, so the UI hands it over on its first tick.
+        let (pump_tx, pump_rx) = mpsc::channel::<rivulet_core::VideoFramePump>();
+
+        let join = {
+            let stop = stop.clone();
+            let paused = paused_state.clone();
+            let last_frame_at = last_frame_at.clone();
+            let error = error.clone();
+            let inputs = inputs.clone();
+            thread::spawn(move || {
+                let mut pump: Option<rivulet_core::VideoFramePump> = None;
+                let mut local = inputs.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                while !stop.load(Ordering::Relaxed) {
+                    if pump.is_none() {
+                        if let Ok(handed_over) = pump_rx.try_recv() {
+                            pump = Some(handed_over);
+                        }
+                    }
+                    if let Ok(shared) = inputs.try_lock() {
+                        if shared.generation != local.generation {
+                            local = shared.clone();
+                        }
+                    }
+                    let frame = match frames.recv_timeout(std::time::Duration::from_millis(50)) {
+                        Ok(frame) => frame,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    };
+                    let composed = compose_output_frame(
+                        local.compose,
+                        &local.scenes,
+                        &local.sources,
+                        &local.browser,
+                        local.chat.as_ref(),
+                        RawFrame {
+                            data: frame.data,
+                            width: frame.width,
+                            height: frame.height,
+                        },
+                    );
+                    if let Ok(mut at) = last_frame_at.lock() {
+                        *at = Some(Instant::now());
+                    }
+                    // Only the newest preview matters: a full slot drops this
+                    // frame instead of queueing megabytes for the UI.
+                    let _ = preview_tx.try_send((composed.output.clone(), composed.capture));
+                    if let Some(pump) = &pump {
+                        if !paused.load(Ordering::Relaxed) {
+                            if let Err(err) = pump.push(&composed.output.data) {
+                                *error.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
+                                stop.store(true, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }
+            })
+        };
+
+        Self {
+            stop,
+            paused: paused_state,
+            pump_tx,
+            pump_installed: false,
+            preview_rx,
+            last_frame_at,
+            error,
+            inputs,
+            inputs_published_at: None,
+            join: Some(join),
+        }
+    }
+
+    /// Publish a scene snapshot for the worker, at most every
+    /// [`GAME_FEED_INPUT_INTERVAL`].
+    fn publish_inputs(
+        &mut self,
+        compose: bool,
+        scenes: &rivulet_core::SceneManager,
+        sources: &rivulet_core::SourceManager,
+        browser: &rivulet_core::BrowserSource,
+        chat: Option<&rivulet_core::SnapshotFrame>,
+    ) {
+        if self
+            .inputs_published_at
+            .is_some_and(|at| at.elapsed() < GAME_FEED_INPUT_INTERVAL)
+        {
+            return;
+        }
+        self.inputs_published_at = Some(Instant::now());
+        if let Ok(mut shared) = self.inputs.lock() {
+            shared.compose = compose;
+            shared.scenes = scenes.clone();
+            shared.sources = sources.clone();
+            shared.browser = browser.clone();
+            shared.chat = chat.cloned();
+            shared.generation = shared.generation.wrapping_add(1);
+        }
+    }
+
+    /// Tell the worker whether the recording is paused.
+    fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Relaxed);
+    }
+
+    /// The newest composed frame, the last frame time and the latest push
+    /// error, all without waiting for the worker.
+    fn take(&mut self) -> (Option<FeedPreview>, Option<Instant>, Option<String>) {
+        let mut latest = None;
+        while let Ok(frame) = self.preview_rx.try_recv() {
+            latest = Some(frame);
+        }
+        let at = *self.last_frame_at.lock().unwrap_or_else(|e| e.into_inner());
+        let error = self.error.lock().unwrap_or_else(|e| e.into_inner()).take();
+        (latest, at, error)
+    }
+
+    /// Whether the pipeline still needs its first frame from the UI thread.
+    fn needs_pump(&self) -> bool {
+        !self.pump_installed
+    }
+
+    /// Hand the encoder handle to the worker; it owns the feed from now on.
+    fn install_pump(&mut self, pump: rivulet_core::VideoFramePump) {
+        self.pump_installed = true;
+        let _ = self.pump_tx.send(pump);
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for GameCaptureFeed {
+    fn drop(&mut self) {
+        // The worker must stop before the session pushes EOS, and it holds its
+        // own pipeline handle until it exits.
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
 // --- Windows logic implementation ---
 #[cfg(target_os = "windows")]
 impl RivuletApp {
@@ -3866,22 +4101,23 @@ impl RivuletApp {
         let layer = allow_vulkan_layer
             .then(|| rivulet_core::game_capture::start_vulkan_layer_capture(fps))
             .flatten();
-        if let Some((rx, handle)) = layer {
+        let frames = if let Some((rx, handle)) = layer {
             // Preferred backend: frames arrive through the layer's shared
-            // memory and are drained into the engine via `game_capture_rx`
-            // in the aux-recording drain below.
+            // memory channel; the capture worker below feeds the encoder.
             self.capture_backend = Some(vulkan_layer_backend_status(true));
-            self.game_capture_rx = Some(rx);
             self.game_capture_handle = Some(handle);
             tracing::info!("Vulkan layer capture started (preferred fullscreen backend)");
+            rx
         } else {
             // Fallback: capture the game window with Windows Graphics
-            // Capture. WGC raw frames are forwarded into `game_capture_rx`
-            // so the shared aux-recording drain handles them.
+            // Capture. WGC raw frames are re-wrapped for the capture worker.
             self.capture_backend = Some(vulkan_layer_backend_status(false));
+            // One frame in flight per hop. A fullscreen game produces ~40
+            // frames a second at 2560x1440 (14 MB each); an unbounded queue
+            // grows without limit whenever the consumer is behind and ends in
+            // an allocation failure. A stalled sender drops instead.
             let (raw_tx, raw_rx) = mpsc::channel::<RawFrame>();
-            let (frame_tx, frame_rx) = mpsc::channel::<rivulet_core::GameCaptureFrame>();
-            self.game_capture_rx = Some(frame_rx);
+            let (frame_tx, frame_rx) = mpsc::sync_channel::<rivulet_core::GameCaptureFrame>(1);
 
             let (error_sender, error_receiver) = mpsc::channel::<String>();
             self.error_receiver = Some(error_receiver);
@@ -3898,7 +4134,11 @@ impl RivuletApp {
                         width: raw.width,
                         height: raw.height,
                     };
-                    if frame_tx.send(frame).is_err() {
+                    // A full slot means the worker has not taken the previous
+                    // frame yet; the next capture frame follows in ~25 ms, so
+                    // drop this one instead of queueing memory up. A closed
+                    // slot means the session ended.
+                    if !forward_capture_frame(&frame_tx, frame) {
                         break;
                     }
                 }
@@ -3927,7 +4167,24 @@ impl RivuletApp {
                 }
                 tracing::info!("Game capture thread stopped");
             });
-        }
+            frame_rx
+        };
+
+        // The feed runs on its own thread from here on: the UI never drains a
+        // capture queue again, so a covered window or a slow repaint cannot
+        // stall the recording or its finalization.
+        self.game_feed = Some(GameCaptureFeed::spawn(
+            frames,
+            GameFeedInputs {
+                compose: self.compose_scene,
+                scenes: self.scenes.clone(),
+                sources: self.source_manager.clone(),
+                browser: self.browser_source.clone(),
+                chat: self.chat_overlay_frame.clone(),
+                generation: 0,
+            },
+            self.is_paused,
+        ));
     }
 
     #[cfg(target_os = "windows")]
@@ -3937,8 +4194,12 @@ impl RivuletApp {
             signal.store(true, Ordering::SeqCst);
         }
         self.is_windows_recording = false;
-        // A game-capture session is an aux recording: its frames arrive on
-        // `game_capture_rx`, so the stop has to end that state too, or the UI
+        // The capture worker must be gone before the teardown pushes EOS: it
+        // holds its own pipeline handle and would otherwise keep pushing into
+        // a session that is finalizing.
+        self.game_feed = None;
+        // A game-capture session is an aux recording: its frames arrive from
+        // the capture worker, so the stop has to end that state too, or the UI
         // keeps reporting a recording that no longer runs.
         self.is_aux_recording = false;
         self.game_capture_rx = None;
@@ -11891,30 +12152,48 @@ impl eframe::App for RivuletApp {
                     self.last_frame_at = Some(Instant::now());
                 }
             }
-            // Drain game capture frames
-            if let Some(rx) = &self.game_capture_rx {
-                while let Ok(frame) = rx.try_recv() {
-                    let composed = compose_output_frame(
+            // Game capture runs on its own thread: pick up the newest preview
+            // frame and hand over the encoder handle once the pipeline is up.
+            let (latest, feed_at, feed_error, needs_pump) = match self.game_feed.as_mut() {
+                Some(feed) => {
+                    feed.set_paused(paused);
+                    feed.publish_inputs(
                         self.compose_scene,
                         &self.scenes,
                         &self.source_manager,
                         &self.browser_source,
                         self.chat_overlay_frame.as_ref(),
-                        RawFrame {
-                            data: frame.data.clone(),
-                            width: frame.width,
-                            height: frame.height,
-                        },
                     );
-                    self.pending_capture_frame = composed.capture;
-                    let frame = composed.output;
-                    if !paused {
-                        self.engine
-                            .process_raw_frame(&frame.data, frame.width, frame.height);
-                    }
-                    self.pending_preview_frame = Some(frame);
-                    self.last_frame_at = Some(Instant::now());
+                    let (latest, at, error) = feed.take();
+                    (latest, at, error, feed.needs_pump())
                 }
+                None => (None, None, None, false),
+            };
+            if let Some(at) = feed_at {
+                self.last_frame_at = Some(at);
+            }
+            let mut preview = latest;
+            if needs_pump {
+                // The first frame still starts the pipeline on this thread;
+                // from then on the worker owns every push.
+                if let Some((output, capture)) = preview.take() {
+                    self.engine
+                        .process_raw_frame(&output.data, output.width, output.height);
+                    if let Some(pump) = self.engine.video_frame_pump() {
+                        if let Some(feed) = &mut self.game_feed {
+                            feed.install_pump(pump);
+                        }
+                    }
+                    self.pending_capture_frame = capture;
+                    self.pending_preview_frame = Some(output);
+                }
+            } else if let Some((output, capture)) = preview {
+                self.pending_capture_frame = capture;
+                self.pending_preview_frame = Some(output);
+            }
+            if let Some(err) = feed_error {
+                self.last_error = Some(err);
+                self.stop_windows_recording();
             }
             // Update overlay
             if self.show_overlay && !paused {
@@ -17554,7 +17833,38 @@ mod tests {
         );
         assert!(!app.is_windows_recording);
         assert!(app.game_capture_rx.is_none(), "the frame feed is gone too");
+        assert!(app.game_feed.is_none(), "the capture worker is gone too");
         assert!(!app.any_recording_active());
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn a_full_capture_slot_drops_the_frame_and_keeps_the_feed_alive() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let frame = |width| rivulet_core::GameCaptureFrame {
+            data: vec![0u8; 64],
+            width,
+            height: 1,
+        };
+
+        assert!(forward_capture_frame(&tx, frame(1)));
+        // The worker has not taken the first frame yet. The next one is
+        // dropped instead of queueing memory up; the feed stays alive.
+        assert!(forward_capture_frame(&tx, frame(2)));
+        assert_eq!(
+            rx.try_recv().expect("the first frame is in flight").width,
+            1
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "a full slot must not queue a second frame"
+        );
+
+        drop(rx);
+        assert!(
+            !forward_capture_frame(&tx, frame(3)),
+            "a closed slot must end the feed instead of blocking"
+        );
     }
 
     // ── Motion preference (ui-005, WCAG 2.3.3) ─────────────────
@@ -21576,11 +21886,18 @@ type = {{ kind = "ui_panel", entry_point = "plugin.wasm" }}
                 continue;
             }
             pushes += 1;
-            let start = index.saturating_sub(20);
+            let start = index.saturating_sub(30);
+            // Composition happens right here for the UI-thread drains, or on
+            // the capture worker, whose frame the UI only hands to the
+            // encoder to start the pipeline.
+            let composed_nearby = lines[start..index]
+                .iter()
+                .any(|line| line.contains("compose_output_frame("));
+            let from_capture_worker = lines[start..index]
+                .iter()
+                .any(|line| line.contains("game_feed.as_mut()"));
             assert!(
-                lines[start..index]
-                    .iter()
-                    .any(|line| line.contains("compose_output_frame(")),
+                composed_nearby || from_capture_worker,
                 "a capture frame reached the encoder without scene composition at line {}",
                 index + 1
             );

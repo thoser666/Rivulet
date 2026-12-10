@@ -1,5 +1,16 @@
 ## [Unreleased]
 
+- fix(gui): **a game capture recording keeps running while the game covers the
+  window, and it finalizes.** The capture channel was drained inside the UI
+  loop: one tick composed and pushed a 2560x1440 frame, and when that took
+  longer than the frame interval the producer refilled the slot before the loop
+  saw it empty, so the loop never ended and the whole window stopped ticking.
+  The recording could not be stopped, the file came out without its index, and
+  the app could die on an allocation failure. A capture worker now owns the
+  frames: it composes with its own scene snapshot and pushes into the encoder
+  through the new `rivulet_core::VideoFramePump`, while the UI only picks up the
+  newest preview frame. The queue between capture and worker holds one frame
+  and drops a frame that does not fit.
 - fix(gui): **stopping a game capture recording resets the app.** The stop
   cleared the window-capture flag but left the game-capture flag, the frame
   channel and the capture handle in place, so the UI kept reporting a recording

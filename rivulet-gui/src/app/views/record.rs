@@ -586,6 +586,13 @@ impl RivuletApp {
         if let Some(signal) = &self.stop_signal {
             signal.store(true, Ordering::SeqCst);
         }
+        #[cfg(target_os = "windows")]
+        {
+            // Stop the capture worker before the teardown pushes EOS: it holds
+            // its own pipeline handle and must not push into a finalizing
+            // session.
+            self.game_feed = None;
+        }
         // Teardown runs on a background thread so the UI never freezes for the
         // EOS wait / auto-remux / cloud upload (see stop_recording_background).
         self.begin_background_stop();
