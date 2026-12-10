@@ -3771,9 +3771,6 @@ impl GameCaptureFeed {
                     if let Ok(mut at) = last_frame_at.lock() {
                         *at = Some(Instant::now());
                     }
-                    // Only the newest preview matters: a full slot drops this
-                    // frame instead of queueing megabytes for the UI.
-                    let _ = preview_tx.try_send((composed.output.clone(), composed.capture));
                     if let Some(pump) = &pump {
                         if !paused.load(Ordering::Relaxed) {
                             if let Err(err) = pump.push(&composed.output.data) {
@@ -3782,6 +3779,10 @@ impl GameCaptureFeed {
                             }
                         }
                     }
+                    // Push first, then hand the frame over: only the newest
+                    // preview matters, and a full slot drops this frame instead
+                    // of queueing megabytes for the UI.
+                    let _ = preview_tx.try_send((composed.output, composed.capture));
                 }
             })
         };
@@ -12172,11 +12173,10 @@ impl eframe::App for RivuletApp {
             if let Some(at) = feed_at {
                 self.last_frame_at = Some(at);
             }
-            let mut preview = latest;
-            if needs_pump {
-                // The first frame still starts the pipeline on this thread;
-                // from then on the worker owns every push.
-                if let Some((output, capture)) = preview.take() {
+            if let Some((output, capture)) = latest {
+                if needs_pump {
+                    // The first frame still starts the pipeline on this thread;
+                    // from then on the worker owns every push.
                     self.engine
                         .process_raw_frame(&output.data, output.width, output.height);
                     if let Some(pump) = self.engine.video_frame_pump() {
@@ -12184,10 +12184,7 @@ impl eframe::App for RivuletApp {
                             feed.install_pump(pump);
                         }
                     }
-                    self.pending_capture_frame = capture;
-                    self.pending_preview_frame = Some(output);
                 }
-            } else if let Some((output, capture)) = preview {
                 self.pending_capture_frame = capture;
                 self.pending_preview_frame = Some(output);
             }

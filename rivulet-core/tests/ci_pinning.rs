@@ -12051,11 +12051,18 @@ fn live_scene_composition_reaches_the_output() {
             continue;
         }
         pushes += 1;
-        let start = index.saturating_sub(20);
+        let start = index.saturating_sub(30);
+        // Composition happens right here for the UI-thread drains, or on the
+        // capture worker, whose frame the UI only hands to the encoder to start
+        // the pipeline.
+        let composed_nearby = lines[start..index]
+            .iter()
+            .any(|line| line.contains("compose_output_frame("));
+        let from_capture_worker = lines[start..index]
+            .iter()
+            .any(|line| line.contains("game_feed.as_mut()"));
         assert!(
-            lines[start..index]
-                .iter()
-                .any(|line| line.contains("compose_output_frame(")),
+            composed_nearby || from_capture_worker,
             "a capture frame reaches the encoder without composition at app.rs:{}",
             index + 1
         );

@@ -1,5 +1,15 @@
 ## [Unreleased]
 
+- perf(core): **a recording of a single full-frame game capture no longer pays
+  for scene composition.** Such a scene has nothing to compose: the picture is
+  the capture itself. `live_compositor` now detects it
+  (`is_full_frame_capture_scene`) and scales the capture straight onto the live
+  canvas with a separable bilinear pass, instead of walking the layer rasterizer
+  per pixel and copying the frame twice for the layout snapshot. A 1920x1080
+  capture is copied row for row, so it reaches the encoder unchanged. In a
+  release build on a desktop CPU the 2560x1440 -> 1920x1080 rasterizer alone
+  drops from ~72 ms to ~13 ms per frame; composition no longer holds the feed
+  below the capture rate.
 - fix(gui): **a game capture recording keeps running while the game covers the
   window, and it finalizes.** The capture channel was drained inside the UI
   loop: one tick composed and pushed a 2560x1440 frame, and when that took

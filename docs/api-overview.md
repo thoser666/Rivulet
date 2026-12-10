@@ -92,7 +92,7 @@ re-export that disappeared.
 | `image_source` | (no module documentation) | 3 | yes |
 | `inspect` | Capability feature detection for the headless inspector (M7 W5, issue | 8 | yes |
 | `kick_chat` | Optional Kick chat reader for the streamer-facing chat dock. | 6 | yes |
-| `live_compositor` | Live scene composition for the recording and streaming output path. | 7 | yes |
+| `live_compositor` | Live scene composition for the recording and streaming output path. | 8 | yes |
 | `media_source` | (no module documentation) | 3 | yes |
 | `metrics` | Recording performance metrics. | 2 | yes |
 | `midi` | MIDI controller mapping (Korg NanoKontrol & friends). | 8 | yes |

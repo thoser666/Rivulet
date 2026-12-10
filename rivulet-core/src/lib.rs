@@ -543,23 +543,19 @@ struct StoppedParts {
     replay: Option<Arc<Mutex<ReplayBuffer>>>,
 }
 
-/// A thread-safe handle that pushes raw video frames into the running
-/// session's encoder branch.
+/// The engine's video push path, usable from any thread.
 ///
-/// [`RivuletEngine::process_raw_frame`] runs on the caller's thread: the frame
-/// is copied and pushed into the `appsrc`, and that push can block while the
-/// encoder catches up. A capture worker owns this handle so a fullscreen feed
-/// keeps running while the UI thread is busy or its window is covered. The
-/// handle never stops the session; dropping it only releases its extra
-/// `appsrc` reference.
+/// This is the only place a video frame is copied into a buffer, stamped and
+/// pushed: [`RivuletEngine::process_raw_frame`] builds a handle and calls
+/// [`VideoFramePump::push`], so the UI-thread feed and a capture worker cannot
+/// drift apart. A worker owns the handle so a fullscreen feed keeps running
+/// while the UI thread is busy or its window is covered. The handle never stops
+/// the session; dropping it only releases its extra `appsrc` reference.
 pub struct VideoFramePump {
     appsrc: gst_app::AppSrc,
     recording_metrics: Option<Arc<Mutex<RecordingStatsMonitor>>>,
     clock: clock::SharedClock,
     session_clock_base_ns: Option<u64>,
-    /// Virtual-clock sessions stamp PTS explicitly (`do-timestamp` is off for
-    /// them); system-clock sessions leave stamping to the appsrc.
-    virtual_clock: bool,
 }
 
 impl VideoFramePump {
@@ -580,10 +576,13 @@ impl VideoFramePump {
                 .map_err(|e| format!("Could not map a video buffer: {e}"))?;
             map.as_mut_slice().copy_from_slice(frame_data);
         }
-        let stamp_pts = if self.virtual_clock {
-            video_pts_ns(&self.clock, self.session_clock_base_ns)
-        } else {
-            None
+        // M7 W2a (issue #187): under the virtual clock the buffer is stamped
+        // explicitly at `session base + clock.now_ns()` (the appsrc's
+        // `do-timestamp` is disabled for that mode); the system clock keeps the
+        // wall-clock stamping (`None` = let appsrc stamp).
+        let stamp_pts = match self.clock.mode() {
+            clock::ClockMode::System => None,
+            clock::ClockMode::Virtual => video_pts_ns(&self.clock, self.session_clock_base_ns),
         };
         self.appsrc
             .push_buffer(stamp_video_buffer(buffer, stamp_pts))
@@ -3306,72 +3305,44 @@ impl RivuletEngine {
             self.initialize_and_start_pipeline(width, height);
         }
 
-        if let Some(appsrc) = &self.appsrc {
-            let make_buffer = || {
-                let mut buffer = gst::Buffer::with_size(frame_data.len()).unwrap();
-                {
-                    let buffer_ref = buffer.get_mut().expect("Buffer not writable");
-                    let mut map = buffer_ref
-                        .map_writable()
-                        .expect("Failed to map buffer writable");
-                    map.as_mut_slice().copy_from_slice(frame_data);
+        // The copy, the stamping and the push live in `VideoFramePump::push`,
+        // so this path and a capture worker share one implementation. No
+        // pipeline means no handle, and the frame is dropped as before.
+        let Some(pump) = self.video_frame_pump() else {
+            return;
+        };
+
+        // The first frame starts the pipeline lazily; if it races the state
+        // change to PLAYING the push can fail transiently (slow starts under
+        // load or coverage instrumentation). Retry briefly instead of treating
+        // a flush/flow hiccup as fatal.
+        let mut result = pump.push(frame_data);
+        if result.is_err() {
+            for _ in 0..3 {
+                if !self.is_recording || self.pipeline.is_none() {
+                    break;
                 }
-                buffer
-            };
-
-            // M7 W2a (issue #187): under the virtual clock the buffer is
-            // stamped explicitly at `session base + clock.now_ns()` (the
-            // appsrc's `do-timestamp` is disabled for that mode); the system
-            // clock keeps the wall-clock stamping (`None` = let appsrc stamp).
-            let stamp_pts = match self.clock.mode() {
-                clock::ClockMode::System => None,
-                clock::ClockMode::Virtual => video_pts_ns(&self.clock, self.session_clock_base_ns),
-            };
-
-            // The first frame starts the pipeline lazily; if it races the
-            // state change to PLAYING the push can fail transiently (slow
-            // starts under load or coverage instrumentation). Retry briefly
-            // instead of treating a flush/flow hiccup as fatal.
-            let mut result = appsrc.push_buffer(stamp_video_buffer(make_buffer(), stamp_pts));
-            if result.is_err() {
-                for _ in 0..3 {
-                    if !self.is_recording || self.pipeline.is_none() {
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(25));
-                    result = appsrc.push_buffer(stamp_video_buffer(make_buffer(), stamp_pts));
-                    if result.is_ok() {
-                        break;
-                    }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                result = pump.push(frame_data);
+                if result.is_ok() {
+                    break;
                 }
             }
+        }
 
-            match result {
-                Ok(_flow) => {
-                    if let Some(metrics) = self.recording_metrics.as_ref() {
-                        metrics
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .record_frame(0.0);
-                    }
-                    if let Some(health) = self.stream_health.as_mut() {
-                        health.record_frame_sent(frame_data.len());
-                    }
-                }
-                Err(err) => {
-                    if let Some(health) = self.stream_health.as_mut() {
-                        health.record_frame_dropped();
-                    }
-                    self.set_error(format!(
-                        "Could not push a frame into the recording pipeline: {:?}",
-                        err
-                    ));
-                    // Teardown on a background thread: the push failure may
-                    // leave the muxer waiting for EOS (up to 10 s), and the
-                    // engine must not block the GUI frame that reported it.
-                    self.stop_recording_background();
-                }
+        if let Some(health) = self.stream_health.as_mut() {
+            if result.is_ok() {
+                health.record_frame_sent(frame_data.len());
+            } else {
+                health.record_frame_dropped();
             }
+        }
+        if let Err(err) = result {
+            self.set_error(err);
+            // Teardown on a background thread: the push failure may leave the
+            // muxer waiting for EOS (up to 10 s), and the engine must not block
+            // the GUI frame that reported it.
+            self.stop_recording_background();
         }
     }
 
@@ -3386,14 +3357,13 @@ impl RivuletEngine {
     /// of a fullscreen frame never run on the UI thread. The push may still
     /// block while the encoder catches up — that is exactly why it belongs to
     /// the worker.
-    pub fn video_frame_pump(&mut self) -> Option<VideoFramePump> {
+    pub fn video_frame_pump(&self) -> Option<VideoFramePump> {
         let appsrc = self.appsrc.clone()?;
         Some(VideoFramePump {
             appsrc,
             recording_metrics: self.recording_metrics.clone(),
             clock: self.clock.clone(),
             session_clock_base_ns: self.session_clock_base_ns,
-            virtual_clock: self.clock.mode() == clock::ClockMode::Virtual,
         })
     }
 

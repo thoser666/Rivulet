@@ -290,14 +290,16 @@ window:
 | Other kinds | `Image`, `Text`, `Media`, `Color` and `Audio` keep their stable layout tile until their platform renderers exist ([#217](https://github.com/thoser666/Rivulet/issues/217)); they are never silently blanked. |
 | Empty scene | A scene with no visual layer — none at all, or only audio layers — returns `None` and the raw capture frame is recorded unchanged, so a misconfigured scene cannot black out a show. |
 | Cost | Composition runs on the CPU once per captured frame. Unrotated layers — every live capture and browser layer — take a row-wise nearest-neighbour path instead of the rotation math, and an unrotated 1:1 layer copies rows directly. |
+| One full-frame capture | A scene whose only visible layer is an uncropped capture across the whole canvas is scaled straight onto the canvas (`is_full_frame_capture_scene`), because that picture is the capture itself. A 2560x1440 game therefore records at the canvas size without the per-pixel layer walk: the filter runs as two row passes, which measured ~13 ms instead of ~72 ms per frame in a release build. A 1920x1080 capture is copied row for row. |
 
 Recording resolution follows the canvas while composition is on: a 1440p
 monitor is composed into 1080p. Turn the toggle off to record the capture's
 native resolution.
 
 Tests: `rivulet-core/src/live_compositor.rs` pins the layer-to-frame mapping,
-the empty-scene fallback, the canvas size and the tile fallback for unsupported
-kinds; `rivulet-core/src/scene_snapshot.rs` compares the axis-aligned fast path
+the empty-scene fallback, the canvas size, the tile fallback for unsupported
+kinds and the direct scale of a lone full-frame capture (including its sampling
+parity with the rasterizer); `rivulet-core/src/scene_snapshot.rs` compares the axis-aligned fast path
 against the general mapping; `rivulet-gui/src/app.rs` covers the toggle, the
 passthrough and the composed output; the `ci_pinning` guard
 `live_scene_composition_reaches_the_output` fails if the capture paths stop

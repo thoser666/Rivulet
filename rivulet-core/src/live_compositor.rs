@@ -8,7 +8,8 @@
 //! The GUI calls [`compose_scene`] once per captured frame, before the frame
 //! reaches the recording/stream engine (both outputs share that pipeline).
 
-use crate::{Scene, SceneSnapshot, SnapshotFrame, SourceKind, SourceManager};
+use crate::scene_snapshot::texel_sample;
+use crate::{Crop, Scene, SceneSnapshot, SnapshotFrame, SourceKind, SourceManager, Transform};
 use uuid::Uuid;
 
 /// Output canvas of a composed live frame.
@@ -94,6 +95,14 @@ pub fn compose_scene_with_chat(
     browser: Option<&SnapshotFrame>,
     chat: Option<&SnapshotFrame>,
 ) -> Option<ComposedFrame> {
+    // The common recording is one game filling the canvas. That scene has no
+    // layout to compose, so it takes the direct scale instead of the layer
+    // walk, which costs ~230 ms for a 2560x1440 capture on a 1920x1080 canvas.
+    if let Some(capture) = capture {
+        if is_full_frame_capture_scene(scene, sources) {
+            return Some(scale_onto_canvas(capture));
+        }
+    }
     let mut snapshot = SceneSnapshot::from_scene(scene, sources, collection, profile)
         .with_size(LIVE_CANVAS_WIDTH, LIVE_CANVAS_HEIGHT);
     // Audio layers belong to the scene but carry no picture: an audio-only
@@ -122,10 +131,160 @@ pub fn compose_scene_with_chat(
     })
 }
 
+/// Whether `scene` shows one live capture layer across the whole canvas.
+///
+/// That scene has nothing to compose: the picture is the capture itself, scaled
+/// onto the live canvas, and no other layer can be seen behind or above it.
+/// Every deviation - a second layer, a placed, cropped, faded or rotated capture
+/// layer, a layer that is not a capture - keeps the general rasterizer, because
+/// then the canvas background or a layout tile is part of the picture.
+pub fn is_full_frame_capture_scene(scene: &Scene, sources: &SourceManager) -> bool {
+    let canvas = Transform::new(
+        0.0,
+        0.0,
+        LIVE_CANVAS_WIDTH as f32,
+        LIVE_CANVAS_HEIGHT as f32,
+    );
+    let mut layers = 0;
+    for binding in sources.scene_sources(scene.id) {
+        let Some(source) = sources.get_source(binding.source_id) else {
+            continue;
+        };
+        if !binding.visible || !source.visible || matches!(source.kind, SourceKind::Audio) {
+            continue;
+        }
+        if !accepts_live_capture(&source.kind) {
+            return false;
+        }
+        if binding.crop != Crop::default() {
+            return false;
+        }
+        if binding.effective_transform(&source.transform) != &canvas {
+            return false;
+        }
+        layers += 1;
+    }
+    layers == 1
+}
+
+/// Scale one capture frame onto the live canvas.
+///
+/// Bilinear interpolation separates into a horizontal and a vertical pass, so
+/// the canvas costs two filtered rows per output row instead of a four-texel
+/// sample per pixel. The sampling positions come from [`texel_sample`], the same
+/// rule the general rasterizer uses; the horizontal pass rounds its filtered row
+/// to 8 bits, so a scaled picture may differ from the per-pixel path by a
+/// rounding level. A capture that already matches the canvas is copied row for
+/// row.
+fn scale_onto_canvas(capture: &SnapshotFrame) -> ComposedFrame {
+    let canvas_width = LIVE_CANVAS_WIDTH;
+    let canvas_height = LIVE_CANVAS_HEIGHT;
+    let row_bytes = canvas_width as usize * 4;
+    let scale_x = canvas_width as f32 / capture.width as f32;
+    let scale_y = canvas_height as f32 / capture.height as f32;
+    // Fixed-point weights (8 fractional bits): a byte-scaled multiply, an add
+    // and a shift per channel, which the compiler vectorizes. `texel_sample`
+    // decides which two texels and how much of the second one.
+    let columns: Vec<Column> = (0..canvas_width)
+        .map(|x| {
+            let sample = texel_sample(capture.width, (x as f32 + 0.5) / scale_x - 0.5);
+            Column {
+                left: sample.first * 4,
+                right: sample.second * 4,
+                right_weight: fixed_weight(sample.weight),
+            }
+        })
+        .collect();
+    // The two horizontally filtered capture rows the current output row lies
+    // between. Neighbouring output rows share one, so each capture row is
+    // filtered once or twice, never once per output pixel row.
+    let mut upper = vec![0u8; row_bytes];
+    let mut lower = vec![0u8; row_bytes];
+    let mut upper_index = usize::MAX;
+    let mut lower_index = usize::MAX;
+    let mut rgba = vec![0u8; row_bytes * canvas_height as usize];
+    for y in 0..canvas_height {
+        let row = texel_sample(capture.height, (y as f32 + 0.5) / scale_y - 0.5);
+        if upper_index != row.first && lower_index == row.first {
+            std::mem::swap(&mut upper, &mut lower);
+            std::mem::swap(&mut upper_index, &mut lower_index);
+        }
+        if upper_index != row.first {
+            filter_capture_row(capture, &columns, row.first, &mut upper);
+            upper_index = row.first;
+        }
+        if lower_index != row.second {
+            filter_capture_row(capture, &columns, row.second, &mut lower);
+            lower_index = row.second;
+        }
+        let start = y as usize * row_bytes;
+        let destination = &mut rgba[start..start + row_bytes];
+        let weight = fixed_weight(row.weight);
+        for ((pixel, above), below) in destination
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(upper.as_chunks::<4>().0)
+            .zip(lower.as_chunks::<4>().0)
+        {
+            for channel in 0..4 {
+                pixel[channel] = mix(above[channel], below[channel], weight);
+            }
+        }
+    }
+    ComposedFrame {
+        width: canvas_width,
+        height: canvas_height,
+        rgba,
+    }
+}
+
+/// One canvas column of the direct scale: the two capture bytes on that axis
+/// and the fixed-point weight of the second one.
+struct Column {
+    left: usize,
+    right: usize,
+    right_weight: u32,
+}
+
+/// An interpolation weight with 8 fractional bits, rounded to the nearest step.
+fn fixed_weight(weight: f32) -> u32 {
+    ((weight.clamp(0.0, 1.0) * 256.0).round() as u32).min(256)
+}
+
+/// Blend two channel values at a fixed-point weight of `second`.
+fn mix(first: u8, second: u8, second_weight: u32) -> u8 {
+    let sum = first as u32 * (256 - second_weight) + second as u32 * second_weight + 128;
+    (sum >> 8) as u8
+}
+
+/// Filter one capture row horizontally onto the canvas width.
+fn filter_capture_row(
+    capture: &SnapshotFrame,
+    columns: &[Column],
+    source_row: usize,
+    out: &mut [u8],
+) {
+    let row_bytes = capture.width as usize * 4;
+    let row_start = source_row * row_bytes;
+    let row = &capture.rgba[row_start..row_start + row_bytes];
+    for (pixel, column) in out.as_chunks_mut::<4>().0.iter_mut().zip(columns) {
+        let left = &row[column.left..column.left + 4];
+        let right = &row[column.right..column.right + 4];
+        if column.right_weight == 0 {
+            pixel.copy_from_slice(left);
+            continue;
+        }
+        for channel in 0..4 {
+            pixel[channel] = mix(left[channel], right[channel], column.right_weight);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Source, Transform};
+    use crate::{Crop, Source, Transform};
 
     fn scene_with(kind: SourceKind) -> (Scene, SourceManager, Uuid) {
         let scene = Scene::new("Live".to_string());
@@ -141,6 +300,31 @@ mod tests {
             pixels.extend_from_slice(&rgba);
         }
         SnapshotFrame::new(width, height, pixels).expect("valid frame")
+    }
+
+    /// A capture with a distinct colour in each quadrant, so a scaled picture
+    /// shows which corner of the source landed where.
+    fn quadrants(width: u32, height: u32) -> SnapshotFrame {
+        let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                let colour = match (x < width / 2, y < height / 2) {
+                    (true, true) => [255, 0, 0, 255],
+                    (false, true) => [0, 255, 0, 255],
+                    (true, false) => [0, 0, 255, 255],
+                    (false, false) => [255, 255, 255, 255],
+                };
+                pixels.extend_from_slice(&colour);
+            }
+        }
+        SnapshotFrame::new(width, height, pixels).expect("valid frame")
+    }
+
+    fn pixel_at(frame: &ComposedFrame, x: u32, y: u32) -> [u8; 4] {
+        let offset = ((y * frame.width + x) * 4) as usize;
+        frame.rgba[offset..offset + 4]
+            .try_into()
+            .expect("four channels")
     }
 
     #[test]
@@ -183,6 +367,117 @@ mod tests {
         }
         assert!(accepts_live_frame(&SourceKind::Browser));
         assert!(accepts_live_frame(&SourceKind::Chat));
+    }
+
+    #[test]
+    fn a_lone_full_canvas_capture_is_scaled_straight_onto_the_canvas() {
+        let (scene, sources, _) = scene_with(SourceKind::GameCapture);
+        assert!(is_full_frame_capture_scene(&scene, &sources));
+        // A 2560x1440 game on the 1920x1080 canvas: the capture fills the whole
+        // picture, so each canvas corner carries its own source quadrant.
+        let capture = quadrants(2560, 1440);
+        let composed = compose_scene(&scene, &sources, "Default", "Default", Some(&capture), None)
+            .expect("scene has a layer");
+        assert_eq!(composed.width, LIVE_CANVAS_WIDTH);
+        assert_eq!(composed.height, LIVE_CANVAS_HEIGHT);
+        assert_eq!(
+            composed.rgba.len(),
+            (LIVE_CANVAS_WIDTH * LIVE_CANVAS_HEIGHT * 4) as usize
+        );
+        let right = LIVE_CANVAS_WIDTH - 1;
+        let bottom = LIVE_CANVAS_HEIGHT - 1;
+        assert_eq!(pixel_at(&composed, 0, 0), [255, 0, 0, 255]);
+        assert_eq!(pixel_at(&composed, right, 0), [0, 255, 0, 255]);
+        assert_eq!(pixel_at(&composed, 0, bottom), [0, 0, 255, 255]);
+        assert_eq!(pixel_at(&composed, right, bottom), [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn a_canvas_sized_capture_is_copied_unchanged() {
+        // A 1920x1080 game needs no scaling at all: the direct path must hand
+        // the encoder exactly the pixels the capture produced.
+        let (scene, sources, _) = scene_with(SourceKind::GameCapture);
+        let capture = quadrants(LIVE_CANVAS_WIDTH, LIVE_CANVAS_HEIGHT);
+        let composed = compose_scene(&scene, &sources, "Default", "Default", Some(&capture), None)
+            .expect("scene has a layer");
+        assert_eq!(composed.rgba, capture.rgba);
+    }
+
+    #[test]
+    fn the_direct_scale_samples_like_the_general_rasterizer() {
+        // The shortcut runs two filtered rows per output row instead of a
+        // four-texel sample per pixel. The sampling positions are shared, so the
+        // picture may differ by a rounding level, never by placement or filter.
+        let (scene, sources, _) = scene_with(SourceKind::GameCapture);
+        let capture = quadrants(6, 4);
+        let direct = compose_scene(&scene, &sources, "Default", "Default", Some(&capture), None)
+            .expect("scene has a layer");
+        let mut snapshot = SceneSnapshot::from_scene(&scene, &sources, "Default", "Default")
+            .with_size(LIVE_CANVAS_WIDTH, LIVE_CANVAS_HEIGHT);
+        snapshot.attach_frames(&|_| Some(capture.clone()));
+        let general = snapshot.render_rgba();
+        assert_eq!(direct.rgba.len(), general.len());
+        let mut worst = 0u8;
+        for (shortcut, rasterized) in direct
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(general.as_chunks::<4>().0)
+        {
+            for channel in 0..4 {
+                worst = worst.max(shortcut[channel].abs_diff(rasterized[channel]));
+            }
+        }
+        assert!(
+            worst <= 2,
+            "the direct scale differs by {worst} levels from the rasterizer"
+        );
+    }
+
+    #[test]
+    fn only_a_lone_full_canvas_capture_takes_the_direct_scale() {
+        let (scene, mut sources, id) = scene_with(SourceKind::GameCapture);
+        sources.set_transform(id, scene.id, Transform::new(100.0, 100.0, 800.0, 600.0));
+        assert!(
+            !is_full_frame_capture_scene(&scene, &sources),
+            "a placed capture leaves the canvas background visible"
+        );
+        sources.set_transform(
+            id,
+            scene.id,
+            Transform::new(
+                0.0,
+                0.0,
+                LIVE_CANVAS_WIDTH as f32,
+                LIVE_CANVAS_HEIGHT as f32,
+            ),
+        );
+        assert!(is_full_frame_capture_scene(&scene, &sources));
+
+        sources.set_crop(id, scene.id, Crop::new(1, 0, 0, 0));
+        assert!(
+            !is_full_frame_capture_scene(&scene, &sources),
+            "a crop changes which source pixels fill the canvas"
+        );
+        sources.set_crop(id, scene.id, Crop::default());
+
+        // A second visible layer sits on top of the capture.
+        let overlay = sources.add_source(Source::new("Text".to_string(), SourceKind::Text));
+        sources.bind_source(overlay, scene.id, None);
+        assert!(
+            !is_full_frame_capture_scene(&scene, &sources),
+            "a layer above the capture is part of the picture"
+        );
+
+        // A lone layer that is not a capture keeps its layout tile.
+        let (browser_scene, browser_sources, _) = scene_with(SourceKind::Browser);
+        assert!(!is_full_frame_capture_scene(
+            &browser_scene,
+            &browser_sources
+        ));
+        let (audio_scene, audio_sources, _) = scene_with(SourceKind::Audio);
+        assert!(!is_full_frame_capture_scene(&audio_scene, &audio_sources));
     }
 
     #[test]

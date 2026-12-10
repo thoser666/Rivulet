@@ -360,6 +360,12 @@ impl SceneSnapshot {
 /// Clamp a source frame to the layer crop so the compositor only samples the
 /// visible region. `crop` dimensions reference source pixels.
 fn clamp_frame_to_crop(frame: &mut SnapshotFrame, crop: Crop) {
+    // No crop is the live case (a capture layer filling its rect): copying the
+    // whole frame to the same pixels would only cost a full-frame copy per
+    // layer per composed frame.
+    if crop == Crop::default() {
+        return;
+    }
     let region = crop_region(frame.width, frame.height, crop);
     let (left, top) = (region.left, region.top);
     let (out_width, out_height) = (region.width, region.height);
@@ -563,14 +569,17 @@ fn centre_covered(pixel: u32, start: f32, extent: f32) -> bool {
 ///
 /// Indices are clamped to the frame, which is the clamp-to-edge behaviour a
 /// `LINEAR` texture shows at its border.
-struct AxisSample {
-    first: usize,
-    second: usize,
-    weight: f32,
+pub(crate) struct AxisSample {
+    pub(crate) first: usize,
+    pub(crate) second: usize,
+    pub(crate) weight: f32,
 }
 
 /// Map a texel-space coordinate onto the two texels it is blended from.
-fn texel_sample(frame_size: u32, index: f32) -> AxisSample {
+///
+/// Shared with the live compositor's direct scale of a full-frame capture, so a
+/// shortcut cannot sample at a different position than the rasterizer.
+pub(crate) fn texel_sample(frame_size: u32, index: f32) -> AxisSample {
     let last = frame_size.saturating_sub(1) as f32;
     let first = index.floor();
     AxisSample {
