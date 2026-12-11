@@ -561,10 +561,16 @@ impl RivuletApp {
             });
             ui.horizontal(|ui| {
                 ui.label(self.tr("filter_gain"));
+                let system_gain_label = self.tr("filter_track_system");
+                let mic_gain_label = self.tr("filter_track_microphone");
                 ui.add(
-                    egui::Slider::new(&mut self.system_filters.gain_db, -30.0..=30.0).text("Sys"),
+                    egui::Slider::new(&mut self.system_filters.gain_db, -30.0..=30.0)
+                        .text(system_gain_label),
                 );
-                ui.add(egui::Slider::new(&mut self.mic_filters.gain_db, -30.0..=30.0).text("Mic"));
+                ui.add(
+                    egui::Slider::new(&mut self.mic_filters.gain_db, -30.0..=30.0)
+                        .text(mic_gain_label),
+                );
             });
             egui::CollapsingHeader::new(self.tr("filter_eq"))
                 .default_open(false)

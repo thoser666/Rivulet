@@ -79,7 +79,9 @@ impl RivuletApp {
                                     )
                                     .password(true),
                                 );
-                                if ui.button(self.tr("restream_remove_target")).clicked() {
+                                if theme::accent_button(ui, self.tr("restream_remove_target"))
+                                    .clicked()
+                                {
                                     remove_idx = Some(idx);
                                 }
                             });
@@ -94,7 +96,7 @@ impl RivuletApp {
 
                 // Add target button
                 if target_count < rivulet_core::MultistreamSettings::MAX_TARGETS {
-                    if ui.button(self.tr("restream_add_target")).clicked() {
+                    if theme::accent_button(ui, self.tr("restream_add_target")).clicked() {
                         let n = target_count + 1;
                         self.restream_targets.push(RestreamTargetConfig {
                             name: format!("Target {n}"),
@@ -312,7 +314,7 @@ impl RivuletApp {
                 }
                 2 => {
                     ui.label(self.tr("stream_setup_test_stream"));
-                    if ui.button(self.tr("stream_setup_run_test")).clicked() {
+                    if theme::accent_button(ui, self.tr("stream_setup_run_test")).clicked() {
                         self.setup_test_requested = true;
                         self.private_test_stream.start();
                         self.stream_status_message =
@@ -324,7 +326,7 @@ impl RivuletApp {
                             "Test status: {:?}",
                             self.private_test_stream.state()
                         ));
-                        if ui.button(self.tr("stream_stop")).clicked() {
+                        if theme::accent_button(ui, self.tr("stream_stop")).clicked() {
                             self.private_test_stream.stop();
                         }
                     }
@@ -339,16 +341,20 @@ impl RivuletApp {
                 }
             }
             ui.horizontal(|ui| {
-                if self.setup_wizard_step > 0 && ui.button(self.tr("back")).clicked() {
+                if self.setup_wizard_step > 0 && theme::accent_button(ui, self.tr("back")).clicked()
+                {
                     self.setup_wizard_step -= 1;
                 }
-                if self.setup_wizard_step < 3 && ui.button(self.tr("next")).clicked() {
+                if self.setup_wizard_step < 3 && theme::accent_button(ui, self.tr("next")).clicked()
+                {
                     self.setup_wizard_step += 1;
                 }
-                if self.setup_wizard_step == 3 && ui.button(self.tr("done")).clicked() {
+                if self.setup_wizard_step == 3
+                    && theme::accent_button(ui, self.tr("done")).clicked()
+                {
                     self.setup_wizard_open = false;
                 }
-                if ui.button(self.tr("cancel")).clicked() {
+                if theme::accent_button(ui, self.tr("cancel")).clicked() {
                     self.setup_wizard_open = false;
                 }
             });
@@ -586,7 +592,7 @@ impl RivuletApp {
                     && !self.discord_presence_client_id.trim().is_empty()
                 {
                     let reconnect_label = self.tr("discord_reconnect");
-                    if ui.button(reconnect_label).clicked() {
+                    if theme::accent_button(ui, reconnect_label).clicked() {
                         self.discord_reconnect_requested = true;
                     }
                 }
@@ -997,7 +1003,7 @@ impl RivuletApp {
                 );
                 ui.small(quota_hint);
             }
-            if ui.button(self.tr("chat_account_add")).clicked() {
+            if theme::accent_button(ui, self.tr("chat_account_add")).clicked() {
                 self.apply_chat_add_account();
                 if self.chat_add_error.is_none() {
                     self.store_chat_account_token();
@@ -1159,10 +1165,10 @@ impl RivuletApp {
             let state = self.chat_state;
             let is_connected = state == rivulet_core::ChatConnState::Connected;
             if is_connected {
-                if ui.button(self.tr("chat_disconnect")).clicked() {
+                if theme::accent_button(ui, self.tr("chat_disconnect")).clicked() {
                     self.chat_action_pending = Some(ChatAction::Disconnect);
                 }
-            } else if ui.button(self.tr("chat_connect")).clicked() {
+            } else if theme::accent_button(ui, self.tr("chat_connect")).clicked() {
                 self.chat_action_pending = Some(ChatAction::Connect);
             }
             let conn_text = match state {
@@ -1188,7 +1194,7 @@ impl RivuletApp {
         // the streamer can check the dock layout offline and GUI tests verify
         // the wiring.
         ui.horizontal_wrapped(|ui| {
-            if ui.button(self.tr("alert_preview_button")).clicked() {
+            if theme::accent_button(ui, self.tr("alert_preview_button")).clicked() {
                 self.alert_preview_dirty = true;
             }
             ui.small(self.tr("alert_dock_hint"));
@@ -1617,7 +1623,7 @@ impl RivuletApp {
                     if theme::accent_button(ui, self.tr("stream_key_save")).clicked() {
                         self.stream_key_save_requested = true;
                     }
-                    if ui.button(self.tr("stream_key_delete")).clicked() {
+                    if theme::accent_button(ui, self.tr("stream_key_delete")).clicked() {
                         self.stream_key_delete_requested = true;
                     }
                     if let Some(status) = &self.stream_key_store_status {
@@ -1653,7 +1659,7 @@ impl RivuletApp {
                             self.stream_probe_running = false;
                         }
                     }
-                    if ui.button(self.tr("stream_setup_assistant")).clicked() {
+                    if theme::accent_button(ui, self.tr("stream_setup_assistant")).clicked() {
                         self.setup_wizard_open = true;
                         self.setup_wizard_step = 0;
                     }
@@ -1761,7 +1767,7 @@ impl RivuletApp {
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new(self.tr("stream_output_monitoring")).strong());
-            if ui.button(self.tr("stream_open_mixer")).clicked() {
+            if theme::accent_button(ui, self.tr("stream_open_mixer")).clicked() {
                 self.view = AppView::Mixer;
             }
         });

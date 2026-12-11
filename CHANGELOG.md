@@ -1,5 +1,13 @@
 ## [Unreleased]
 
+- fix(gui): **the mixer gain sliders and the Stream and Settings buttons follow
+  the design guide.** The two gain sliders carried the hard-coded English track
+  labels "Sys" and "Mic"; they now come from `filter_track_system` and
+  `filter_track_microphone` in both locales. The Stream and Settings views drew
+  their ordinary buttons with a bare `ui.button(...)`; they now use
+  `theme::accent_button`, so hover, press and focus show the same accent stroke
+  as in the other views. `ui_smoke` also scans `Slider::text` for hard-coded
+  text, which is how the slider labels slipped through.
 - perf(core): **a recording of a single full-frame game capture no longer pays
   for scene composition.** Such a scene has nothing to compose: the picture is
   the capture itself. `live_compositor` now detects it
