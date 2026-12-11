@@ -3663,6 +3663,54 @@ struct GameFeedInputs {
     generation: u64,
 }
 
+/// Where the capture worker spent its time, written when it exits.
+///
+/// The worker is the only place that sees the capture wait, the composition and
+/// the encoder push in sequence, so this split explains a frame rate below the
+/// capture rate. A frame that is skipped while the recording is paused counts
+/// as `paused_frames`, not as a wasted push.
+#[cfg(target_os = "windows")]
+#[derive(Clone, Copy, Debug, Default)]
+struct FeedTimings {
+    frames: u64,
+    paused_frames: u64,
+    /// Time blocked in `recv_timeout` waiting for the next capture frame.
+    capture_wait: std::time::Duration,
+    compose: std::time::Duration,
+    /// Time `VideoFramePump::push` held the worker: it copies the frame into a
+    /// GStreamer buffer and waits when the encoder is behind.
+    push: std::time::Duration,
+    /// From the first capture frame to the last one the worker handled.
+    span: std::time::Duration,
+}
+
+#[cfg(target_os = "windows")]
+impl FeedTimings {
+    /// One log line: the frame rate plus the per-frame split.
+    ///
+    /// `Drop` logs only a feed that handled a frame, so the division below has
+    /// no zero case.
+    fn log_line(&self) -> String {
+        let frames = self.frames as f64;
+        let per_frame = |total: std::time::Duration| total.as_secs_f64() * 1000.0 / frames;
+        let span_secs = self.span.as_secs_f64();
+        let fps = if span_secs > 0.0 {
+            self.frames as f64 / span_secs
+        } else {
+            0.0
+        };
+        format!(
+            "frames={} paused={} span={span_secs:.2}s fps={fps:.1} per-frame ms: \
+             capture_wait={:.1} compose={:.1} push={:.1}",
+            self.frames,
+            self.paused_frames,
+            per_frame(self.capture_wait),
+            per_frame(self.compose),
+            per_frame(self.push)
+        )
+    }
+}
+
 /// Hand one capture frame to the feed slot without ever blocking.
 ///
 /// A full slot means the worker has not taken the previous frame yet; the next
@@ -3708,7 +3756,8 @@ struct GameCaptureFeed {
     error: Arc<Mutex<Option<String>>>,
     inputs: Arc<Mutex<GameFeedInputs>>,
     inputs_published_at: Option<Instant>,
-    join: Option<thread::JoinHandle<()>>,
+    /// The worker returns its timings when it exits; `Drop` logs them.
+    join: Option<thread::JoinHandle<FeedTimings>>,
 }
 
 #[cfg(target_os = "windows")]
@@ -3740,6 +3789,8 @@ impl GameCaptureFeed {
             thread::spawn(move || {
                 let mut pump: Option<rivulet_core::VideoFramePump> = None;
                 let mut local = inputs.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let mut measured = FeedTimings::default();
+                let mut first_frame_at: Option<Instant> = None;
                 while !stop.load(Ordering::Relaxed) {
                     if pump.is_none() {
                         if let Ok(handed_over) = pump_rx.try_recv() {
@@ -3751,11 +3802,14 @@ impl GameCaptureFeed {
                             local = shared.clone();
                         }
                     }
+                    let wait_started = Instant::now();
                     let frame = match frames.recv_timeout(std::time::Duration::from_millis(50)) {
                         Ok(frame) => frame,
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                     };
+                    measured.capture_wait += wait_started.elapsed();
+                    let compose_started = Instant::now();
                     let composed = compose_output_frame(
                         local.compose,
                         &local.scenes,
@@ -3768,22 +3822,33 @@ impl GameCaptureFeed {
                             height: frame.height,
                         },
                     );
+                    measured.compose += compose_started.elapsed();
                     if let Ok(mut at) = last_frame_at.lock() {
                         *at = Some(Instant::now());
                     }
                     if let Some(pump) = &pump {
                         if !paused.load(Ordering::Relaxed) {
-                            if let Err(err) = pump.push(&composed.output.data) {
+                            let push_started = Instant::now();
+                            let pushed = pump.push(&composed.output.data);
+                            measured.push += push_started.elapsed();
+                            if let Err(err) = pushed {
                                 *error.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
                                 stop.store(true, Ordering::Relaxed);
                             }
+                        } else {
+                            measured.paused_frames += 1;
                         }
                     }
                     // Push first, then hand the frame over: only the newest
                     // preview matters, and a full slot drops this frame instead
                     // of queueing megabytes for the UI.
                     let _ = preview_tx.try_send((composed.output, composed.capture));
+                    measured.frames += 1;
+                    let now = Instant::now();
+                    let first = *first_frame_at.get_or_insert(now);
+                    measured.span = now.duration_since(first);
                 }
+                measured
             })
         };
 
@@ -3863,8 +3928,15 @@ impl Drop for GameCaptureFeed {
         // The worker must stop before the session pushes EOS, and it holds its
         // own pipeline handle until it exits.
         self.stop.store(true, Ordering::Relaxed);
-        if let Some(join) = self.join.take() {
-            let _ = join.join();
+        // The worker is joined, so the split is complete: log where a frame
+        // rate below the capture rate went.
+        let timings = self
+            .join
+            .take()
+            .and_then(|join| join.join().ok())
+            .unwrap_or_default();
+        if timings.frames > 0 {
+            tracing::info!("Game capture feed stopped: {}", timings.log_line());
         }
     }
 }
@@ -17862,6 +17934,31 @@ mod tests {
             !forward_capture_frame(&tx, frame(3)),
             "a closed slot must end the feed instead of blocking"
         );
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn feed_timings_report_the_per_frame_split() {
+        let timings = FeedTimings {
+            frames: 100,
+            paused_frames: 3,
+            capture_wait: std::time::Duration::from_secs_f64(2.0),
+            compose: std::time::Duration::from_secs_f64(1.3),
+            push: std::time::Duration::from_secs_f64(5.2),
+            span: std::time::Duration::from_secs(10),
+        };
+        let line = timings.log_line();
+        for field in [
+            "frames=100",
+            "paused=3",
+            "span=10.00s",
+            "fps=10.0",
+            "capture_wait=20.0",
+            "compose=13.0",
+            "push=52.0",
+        ] {
+            assert!(line.contains(field), "{field} missing from {line}");
+        }
     }
 
     // ── Motion preference (ui-005, WCAG 2.3.3) ─────────────────

@@ -1,5 +1,11 @@
 ## [Unreleased]
 
+- feat(gui): **a stopped game capture recording logs where its frame time
+  went.** The capture worker now measures the capture wait, the composition and
+  the encoder push per frame, and the stop log line reports them as
+  milliseconds per frame next to the achieved frame rate. A low frame rate is
+  then explainable from the log instead of guesswork, and a paused recording
+  counts its skipped frames separately.
 - fix(gui): **the mixer gain sliders and the Stream and Settings buttons follow
   the design guide.** The two gain sliders carried the hard-coded English track
   labels "Sys" and "Mic"; they now come from `filter_track_system` and
