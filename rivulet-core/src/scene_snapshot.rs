@@ -368,10 +368,11 @@ impl SceneSnapshot {
     /// Layers before it (audio layers) paint nothing, so [`Self::render_rgba`]
     /// can start the canvas with that capture and walk the layers above it.
     /// Every deviation keeps the per-pixel rasterizer: a placed, cropped,
-    /// rotated or faded layer, a layer that is not a capture, and a capture
-    /// that does not sit on exactly `0, 0 .. width, height` (the scale samples
-    /// the frame across that rect, so a larger or shifted rect would land the
-    /// picture elsewhere).
+    /// rotated or faded layer, a layer that is not a capture, a capture that
+    /// does not sit on exactly `0, 0 .. width, height` (the scale samples the
+    /// frame across that rect, so a larger or shifted rect would land the
+    /// picture elsewhere), and a capture with a single transparent pixel (the
+    /// walk blends it over the canvas background; the scale would replace it).
     fn base_full_frame_capture(&self) -> Option<(usize, &SnapshotFrame)> {
         let (index, layer) = self
             .layers
@@ -394,6 +395,9 @@ impl SceneSnapshot {
             || transform.width != self.width as f32
             || transform.height != self.height as f32
         {
+            return None;
+        }
+        if !is_opaque(frame) {
             return None;
         }
         Some((index, frame))
@@ -444,6 +448,21 @@ impl SceneSnapshot {
             }
         }
     }
+}
+
+/// Whether every pixel of `frame` is fully opaque.
+///
+/// The direct scale writes the capture's own alpha, while the per-pixel walk
+/// blends it over the canvas background. A transparent pixel would therefore
+/// look different on air than in the preview, so only an opaque capture takes
+/// the shortcut.
+fn is_opaque(frame: &SnapshotFrame) -> bool {
+    frame
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .all(|pixel| pixel[3] == 255)
 }
 
 /// Fill a canvas with the background every composition starts from.
@@ -1470,6 +1489,40 @@ mod tests {
         assert_eq!(&pixels[..4], &[18, 22, 29, 255], "the background stays");
         let offset = ((20 * snapshot.width + 20) * 4) as usize;
         assert_eq!(&pixels[offset..offset + 4], &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn a_capture_with_a_transparent_pixel_keeps_the_pixel_walk() {
+        // A capture that is not fully opaque must blend over the canvas
+        // background like any other layer. The direct scale writes the
+        // capture's own alpha instead, so it may not take this capture.
+        let scene = Scene::new("Live".to_string());
+        let mut sources = SourceManager::new();
+        let id = sources.add_source(Source::new("Game".to_string(), SourceKind::GameCapture));
+        sources.bind_source(id, scene.id, Some(Transform::new(0.0, 0.0, 4.0, 4.0)));
+        let mut snapshot =
+            SceneSnapshot::from_scene(&scene, &sources, "Default", "Default").with_size(4, 4);
+        let mut rgba = quadrant_frame(4, 4).rgba;
+        rgba[3] = 0;
+        let capture = SnapshotFrame::new(4, 4, rgba).expect("valid frame");
+        snapshot.attach_frames(&|_| Some(capture.clone()));
+
+        assert!(
+            snapshot.base_full_frame_capture().is_none(),
+            "a transparent capture keeps the per-pixel walk"
+        );
+        let walked = snapshot.render_rgba();
+        assert_eq!(
+            &walked[..4],
+            &[18, 22, 29, 255],
+            "the canvas background shows through the transparent pixel"
+        );
+
+        // What the shortcut would have written instead: the transparent pixel
+        // replaces the background.
+        let mut scaled = vec![0u8; 4 * 4 * 4];
+        scale_frame_into(&capture, 4, 4, &mut scaled);
+        assert_eq!(&scaled[..4], &[255, 0, 0, 0]);
     }
 
     #[test]

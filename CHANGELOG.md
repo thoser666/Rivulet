@@ -27,8 +27,9 @@
   change and in 19.5 ms after it, in a release build. `SceneSnapshot` now paints
   the bottom-most
   picture layer with that scale when it is one uncropped, unrotated,
-  full-opacity capture across the whole canvas, and the layers above it blend
-  over that picture. Capture layers of one scene also share a single
+  full-opacity capture without a transparent pixel across the whole canvas,
+  and the layers above it blend over that picture. A half-transparent capture
+  keeps the per-pixel walk, which blends it over the canvas background. Capture layers of one scene also share a single
   `Arc<SnapshotFrame>` instead of copying the live frame per layer, and a
   full-opacity tile fills its rectangle row by row. The result is pinned
   against the pixel walk by
