@@ -33,6 +33,13 @@
   full-opacity tile fills its rectangle row by row. The result is pinned
   against the pixel walk by
   `a_full_canvas_capture_at_the_bottom_matches_the_pixel_walk`.
+- fix(gui): **a mixer source whose audio device is gone no longer breaks the
+  recording.** A saved device source can outlive its endpoint; the capture then
+  failed after the start, its audio branch stayed without a single frame, and
+  the muxer wrote an audio track with no sample description — the MP4 or the
+  ingest was unreadable (`Invalid mdhd time scale 0`). The start now probes the
+  endpoint, keeps a dead source out of the session (it stays in the mixer and is
+  retried next time), and leaves the audio branch off when no source is left.
 - fix(gui): **a stream from a monitor, a window or a camera now sends picture.**
   Only a game capture opened its feed, so a stream of another source stayed
   empty. The stream start now picks the source by the recording's order (the

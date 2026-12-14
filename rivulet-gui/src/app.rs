@@ -2112,6 +2112,13 @@ pub struct RivuletApp {
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     #[serde(skip)]
     device_audio_captures: Vec<(uuid::Uuid, String, AudioDeviceCapture)>,
+    /// Sources whose device capture did not start in the last sync (endpoint
+    /// gone or not openable). They stay in the mixer but sit out the running
+    /// session: their audio branch would never receive a frame, and the muxer
+    /// writes a track without a sample description (an unreadable MP4).
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    #[serde(skip)]
+    device_audio_failed: Vec<uuid::Uuid>,
     /// Frame channels for the live device captures; drained on the UI tick.
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     #[serde(skip)]
@@ -3178,6 +3185,8 @@ impl Default for RivuletApp {
             #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
             device_audio_captures: Vec::new(),
             #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+            device_audio_failed: Vec::new(),
+            #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
             device_audio_frame_receivers: Vec::new(),
 
             ndi_output_enabled: false,
@@ -3421,9 +3430,16 @@ impl RivuletApp {
             if !self.device_audio_captures.is_empty() {
                 self.device_audio_captures.clear(); // Drop stops each capture thread.
             }
+            // A new session probes every source again: the device may be back.
+            self.device_audio_failed.clear();
             return;
         }
-        let wanted = routed_device_targets(&self.audio_sources);
+        // A source that failed once stays out for this session, so the probe
+        // does not run and log on every UI tick.
+        let wanted: Vec<(uuid::Uuid, String)> = routed_device_targets(&self.audio_sources)
+            .into_iter()
+            .filter(|(id, _)| !self.device_audio_failed.contains(id))
+            .collect();
         // Stop captures whose source disappeared, was unrouted, or re-targeted.
         self.device_audio_captures.retain(|(id, device_id, _)| {
             wanted
@@ -3459,6 +3475,7 @@ impl RivuletApp {
                 }
                 Err(err) => {
                     tracing::warn!(%device_id, %err, "device audio capture failed to start");
+                    self.device_audio_failed.push(id);
                     self.last_error = Some(
                         self.tr_fmt("audio_device_capture_failed", &[device_id, err.to_string()]),
                     );
@@ -4170,6 +4187,7 @@ impl RivuletApp {
             self.engine.set_video_effects(self.video_effects);
             self.apply_replay_setting();
             self.apply_ndi_output();
+            self.prepare_windows_audio();
             self.engine.start_local_recording(path.clone());
             self.start_windows_audio();
 
@@ -4230,6 +4248,7 @@ impl RivuletApp {
             self.engine.set_video_effects(self.video_effects);
             self.apply_replay_setting();
             self.apply_ndi_output();
+            self.prepare_windows_audio();
             self.engine.start_local_recording(path.clone());
             self.start_windows_audio();
 
@@ -4302,6 +4321,7 @@ impl RivuletApp {
             self.engine.set_video_effects(self.video_effects);
             self.apply_replay_setting();
             self.apply_ndi_output();
+            self.prepare_windows_audio();
             self.engine.start_local_recording(path.clone());
             self.start_windows_audio();
 
@@ -4343,6 +4363,7 @@ impl RivuletApp {
         self.engine.set_video_effects(self.video_effects);
         self.apply_replay_setting();
         self.apply_ndi_output();
+        self.prepare_windows_audio();
         self.engine.start_local_recording(path.clone());
         self.start_windows_audio();
 
@@ -4647,11 +4668,51 @@ impl RivuletApp {
     /// frame those captures produce, so the file and the stream stay silent.
     #[cfg(target_os = "windows")]
     fn start_windows_audio(&mut self) {
-        self.engine.set_audio_enabled(true);
         // Start the sources now instead of on the next UI tick, so the first
         // word of the session is not cut off.
         self.sync_app_audio_captures();
         self.sync_device_audio_captures();
+    }
+
+    /// The sources the engine runs with: a source whose device did not open
+    /// stays in the mixer but out of the pipeline.
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    fn engine_audio_sources(&self) -> Vec<rivulet_core::AudioSource> {
+        session_audio_sources(&self.audio_sources, &self.device_audio_failed)
+    }
+
+    /// Fix this session's audio sources before the session starts.
+    ///
+    /// A saved device source can outlive its endpoint. Its branch would never
+    /// receive a frame, and the muxer then writes an audio track without a
+    /// sample description — the file is unreadable. Probing here keeps such a
+    /// source out of the session, and a session with no source left runs with
+    /// the audio branch off.
+    #[cfg(target_os = "windows")]
+    fn prepare_windows_audio(&mut self) {
+        self.device_audio_failed.clear();
+        for (id, device_id) in routed_device_targets(&self.audio_sources) {
+            let Some(target) = rivulet_core::device_target(&device_id) else {
+                continue;
+            };
+            if let Err(err) = AudioDeviceCapture::probe_target(&target) {
+                tracing::warn!(
+                    %device_id,
+                    %err,
+                    "device audio source cannot open; left out of the session"
+                );
+                self.device_audio_failed.push(id);
+            }
+        }
+        let session = self.engine_audio_sources();
+        if session.len() != self.audio_sources.len() {
+            tracing::warn!(
+                skipped = self.audio_sources.len() - session.len(),
+                "device audio sources without an openable endpoint left out of the session"
+            );
+        }
+        self.engine.set_audio_sources(session.clone());
+        self.engine.set_audio_enabled(!session.is_empty());
     }
 
     /// End the capture feed a stream started, before its pipeline goes away.
@@ -11869,6 +11930,7 @@ impl RivuletApp {
         self.apply_ndi_output();
         self.apply_restream_targets();
         #[cfg(target_os = "windows")]
+        self.prepare_windows_audio();
         self.engine.start_streaming();
         #[cfg(target_os = "windows")]
         self.start_windows_audio();
@@ -12129,9 +12191,10 @@ impl RivuletApp {
                 count = restored.audio_sources.len(),
                 "Restoring audio routing"
             );
-            restored
-                .engine
-                .set_audio_sources(restored.audio_sources.clone());
+            restored.engine.set_audio_sources(session_audio_sources(
+                &restored.audio_sources,
+                &restored.device_audio_failed,
+            ));
             restored.audio_mixer_needs_sync = false;
         }
         // Per-track bus model (issue #242): restore `audio_tracks_v1` from
@@ -13111,6 +13174,22 @@ fn audio_device_strip_label(
 /// (Windows), `pw-src:`/`pw-mon:` (Linux) or `core-audio-in:` (macOS) device
 /// id that is routed to at least one output. Pure so the mirror contract is
 /// testable; the capture lifecycle itself is platform-backed.
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+/// The sources a session runs with: a device source whose capture could not
+/// start is left out.
+///
+/// An endpoint that no longer opens never delivers a frame. Its branch would
+/// still claim a muxer pad, and the MP4 would carry an audio track with no
+/// sample description — unreadable for every player. The source keeps its place
+/// in the mixer and is retried on the next start.
+fn session_audio_sources(sources: &[AudioSource], failed: &[uuid::Uuid]) -> Vec<AudioSource> {
+    sources
+        .iter()
+        .filter(|source| !failed.contains(&source.id))
+        .cloned()
+        .collect()
+}
+
 fn routed_device_targets(sources: &[AudioSource]) -> Vec<(uuid::Uuid, String)> {
     sources
         .iter()
@@ -18520,7 +18599,7 @@ mod tests {
 
     #[test]
     #[cfg(target_os = "windows")]
-    fn a_windows_session_turns_the_audio_branch_on() {
+    fn a_windows_session_leaves_the_audio_branch_off_without_a_source() {
         let mut app = RivuletApp::default();
         assert!(
             !app.engine.audio_enabled(),
@@ -18530,8 +18609,9 @@ mod tests {
         app.start_windows_audio();
 
         assert!(
-            app.engine.audio_enabled(),
-            "the session must build its audio branch, or it records silence"
+            !app.engine.audio_enabled(),
+            "a session with no routed source that started must keep the branch off, or \
+             the muxer writes an audio track without a sample description"
         );
     }
 
@@ -21475,6 +21555,44 @@ type = {{ kind = "ui_panel", entry_point = "plugin.wasm" }}
     }
 
     // ── Device capture (issue #229 WASAPI, issue #231 PipeWire) ─────
+
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_session_leaves_out_a_source_whose_endpoint_did_not_open() {
+        // The saved mix can outlive its devices. A source that fails to start
+        // must not reach the pipeline: its branch would never get a frame and
+        // the muxer would write an audio track without a sample description.
+        let live = AudioSource::output_device("Game", "wasapi-out:{0.0.0.00000000}.{abc}");
+        let gone = AudioSource::output_device("Gone", "wasapi-out:{0.0.0.00000000}.{def}");
+
+        let session = session_audio_sources(&[live.clone(), gone.clone()], &[gone.id]);
+        assert_eq!(session.len(), 1, "only the source that started is used");
+        assert_eq!(session[0].id, live.id);
+
+        // Nothing left means no audio branch at all (the caller disables it).
+        assert!(session_audio_sources(std::slice::from_ref(&gone), &[gone.id]).is_empty());
+        // A source that starts keeps its place unchanged.
+        assert_eq!(
+            session_audio_sources(std::slice::from_ref(&live), &[]).len(),
+            1
+        );
+    }
+
+    #[test]
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    fn the_mixer_sync_pushes_only_the_sources_that_started() {
+        // The mixer sync runs on UI ticks; it must not put a dead source back
+        // into the engine after the session start left it out.
+        let mut app = RivuletApp::default();
+        let live = AudioSource::output_device("Game", "wasapi-out:{0.0.0.00000000}.{abc}");
+        let gone = AudioSource::output_device("Gone", "wasapi-out:{0.0.0.00000000}.{def}");
+        app.audio_sources = vec![live.clone(), gone.clone()];
+        app.device_audio_failed = vec![gone.id];
+
+        let pushed = app.engine_audio_sources();
+        assert_eq!(pushed.len(), 1, "the dead source stays out");
+        assert_eq!(pushed[0].id, live.id);
+    }
 
     #[test]
     fn routed_device_targets_selects_only_routed_device_sources() {

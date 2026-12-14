@@ -1247,7 +1247,7 @@ fn m6_audio_routing_phase2_gui_surface_is_pinned() {
         "fn draw_audio_source_filter_panel",
         "fn draw_audio_filter_fields",
         "fn audio_routing_badges",
-        "self.engine.set_audio_sources(self.audio_sources.clone())",
+        "self.engine.set_audio_sources(self.engine_audio_sources())",
         "audio_mixer_needs_sync",
         "audio_mixer_filter_source",
     ] {

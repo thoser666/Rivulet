@@ -10,7 +10,10 @@ impl RivuletApp {
     /// called on every mixer edit and before every session start).
     pub(crate) fn sync_audio_routing(&mut self) {
         if self.audio_mixer_needs_sync {
-            self.engine.set_audio_sources(self.audio_sources.clone());
+            // Only the sources that started go into the engine: a device source
+            // whose endpoint is gone must not claim an audio branch, or the
+            // muxer writes a track without a sample description.
+            self.engine.set_audio_sources(self.engine_audio_sources());
             self.audio_mixer_needs_sync = false;
         }
         // Per-track bus model (issue #242): push bus/send-track edits into
