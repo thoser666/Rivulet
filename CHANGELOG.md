@@ -8,6 +8,16 @@
   instead of blinking between two quiet frames. The Linux master VU and the
   per-source bars share one peak helper. New i18n key `audio_source_level`
   (EN/DE) and tests for the peak and the decay.
+- feat(gui): **a stopped recording is read back, so an unreadable file cannot
+  look saved.** The record status said "Recording saved." whatever the file
+  held. New `rivulet_core::check_recording` opens the finished file with the
+  GStreamer discoverer and reports its video and audio stream count and
+  duration; a missing, empty or unreadable file comes back as a reason. The GUI
+  remembers the output path before the stop clears it, runs the check on a
+  worker thread after the teardown, and the status then names what the file
+  holds: "video and audio", "video only", "no video track", or the parser's
+  reason (`recording_check_ok`, `recording_check_video_only`,
+  `recording_check_no_video`, `recording_check_failed`, EN and DE).
 - perf(core): **a scene with layers over its game capture no longer pays the
   per-pixel walk for the capture itself.** The fast separable scale reached
   only a scene whose single visible layer was one full-canvas capture; a

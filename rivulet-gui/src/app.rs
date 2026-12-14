@@ -1980,6 +1980,14 @@ pub struct RivuletApp {
     /// teardown (EOS finalization, auto-remux, cloud upload) has finished.
     #[serde(skip)]
     stop_finalizing: Option<Receiver<()>>,
+    /// Path of the recording that just stopped, captured before the engine
+    /// cleared it, so the finished file can be read back.
+    #[serde(skip)]
+    pending_check_path: Option<std::path::PathBuf>,
+    /// Background read-back of a finished recording. `Some` while the check
+    /// runs, so the status can report what the file actually holds.
+    #[serde(skip)]
+    recording_check_rx: Option<Receiver<Result<rivulet_core::RecordingCheck, String>>>,
     /// Peak of the newest audio frame per routed source, written by that
     /// source's capture thread (bits of an `f32`) and swapped to zero by the
     /// meter that reads it.
@@ -2954,6 +2962,8 @@ impl Default for RivuletApp {
             raw_rx: None,
             record_status: None,
             stop_finalizing: None,
+            pending_check_path: None,
+            recording_check_rx: None,
             audio_source_peaks: std::collections::HashMap::new(),
             audio_source_levels: std::collections::HashMap::new(),
 
@@ -3278,6 +3288,29 @@ fn meter_level(previous: f32, raw_peak: f32) -> f32 {
         .clamp(0.0, 1.0)
         .max(previous * 0.86)
         .clamp(0.0, 1.0)
+}
+
+/// Status line for a finished recording's read-back.
+///
+/// A stop that produced a file nobody can read must not look like a success:
+/// the message names what the file holds instead of only "saved".
+fn recording_check_text(
+    locale: Locale,
+    result: Result<rivulet_core::RecordingCheck, String>,
+) -> String {
+    match result {
+        Ok(check) if !check.has_video() => locale.tr("recording_check_no_video").to_string(),
+        Ok(check) => {
+            let seconds = format!("{:.1}", check.duration_seconds.unwrap_or(0.0));
+            let key = if check.has_audio() {
+                "recording_check_ok"
+            } else {
+                "recording_check_video_only"
+            };
+            locale.tr_fmt(key, &[seconds])
+        }
+        Err(reason) => locale.tr_fmt("recording_check_failed", &[reason]),
+    }
 }
 
 impl RivuletApp {
@@ -5313,15 +5346,20 @@ impl RivuletApp {
     /// has finished. [`Self::poll_stop_finalization`] flips the status to
     /// "Recording saved." when that happens.
     fn begin_background_stop(&mut self) {
+        // The stop clears the engine's path, so remember it now: the finished
+        // file is read back once the teardown has written it.
+        let check_path = self.engine.output_path().map(std::path::Path::to_path_buf);
         match self.engine.stop_recording_background() {
             Some(rx) => {
                 self.record_status = Some(self.tr("recording_finalizing").to_string());
                 self.stop_finalizing = Some(rx);
+                self.pending_check_path = check_path;
             }
             None => {
                 // Nothing was active (idempotent stop): there is no background
                 // work, so a "finalizing…" state would never clear itself.
                 self.stop_finalizing = None;
+                self.pending_check_path = None;
             }
         }
     }
@@ -5432,6 +5470,41 @@ impl RivuletApp {
         if finished {
             self.stop_finalizing = None;
             self.record_status = Some(self.tr("recording_saved").to_string());
+            if let Some(path) = self.pending_check_path.take() {
+                self.start_recording_check(path);
+            }
+        }
+        let checked = self
+            .recording_check_rx
+            .as_ref()
+            .map(|rx| match rx.try_recv() {
+                Ok(result) => Some(result),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Some(Err("the check did not finish".to_string()))
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            });
+        if let Some(Some(result)) = checked {
+            self.recording_check_rx = None;
+            self.record_status = Some(recording_check_text(self.locale, result));
+        }
+    }
+
+    /// Read the finished recording back on a worker thread, so the UI never
+    /// waits for the container parser. [`Self::poll_stop_finalization`] picks
+    /// the answer up on a later frame.
+    fn start_recording_check(&mut self, path: std::path::PathBuf) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("rivulet-recording-check".to_string())
+            .spawn(move || {
+                let _ = tx.send(rivulet_core::check_recording(&path));
+            });
+        match spawned {
+            Ok(_) => self.recording_check_rx = Some(rx),
+            Err(error) => {
+                tracing::warn!(%error, "could not spawn the recording check");
+            }
         }
     }
 
@@ -12306,9 +12379,9 @@ impl eframe::App for RivuletApp {
         // Push mixer edits into the engine before any session can start
         // (issue #154 Phase 2). No-op unless the mixer flagged a change.
         self.sync_audio_routing();
-        // Keep repainting while a stop finalization is in flight, so the
-        // status flips without requiring user input to trigger a frame.
-        if self.stop_finalizing.is_some() {
+        // Keep repainting while a stop finalization or the read-back of the
+        // finished file runs, so the status flips without user input.
+        if self.stop_finalizing.is_some() || self.recording_check_rx.is_some() {
             ctx.request_repaint();
         }
 
@@ -24676,6 +24749,18 @@ mod obs_merge_gui_tests {
 mod recording_readback_tests {
     use super::*;
 
+    fn check(
+        video: usize,
+        audio: usize,
+        seconds: f64,
+    ) -> Result<rivulet_core::RecordingCheck, String> {
+        Ok(rivulet_core::RecordingCheck {
+            video_streams: video,
+            audio_streams: audio,
+            duration_seconds: Some(seconds),
+        })
+    }
+
     #[test]
     fn a_peak_is_the_loudest_sample_and_never_above_full_scale() {
         assert_eq!(audio_peak_of(&[]), 0.0, "an empty frame is silent");
@@ -24702,6 +24787,40 @@ mod recording_readback_tests {
         assert!(
             (meter_level(0.2, 0.0) - 0.172).abs() < 0.001,
             "the decay step is fixed"
+        );
+    }
+
+    #[test]
+    fn the_status_line_names_what_the_file_holds() {
+        let ok = recording_check_text(Locale::En, check(1, 1, 12.25));
+        assert!(ok.contains("12.2"), "the duration is named: {ok}");
+        assert!(
+            ok.contains("video and audio"),
+            "both streams are named: {ok}"
+        );
+
+        let video_only = recording_check_text(Locale::En, check(1, 0, 5.0));
+        assert!(
+            video_only.contains("video only"),
+            "a file without sound says so: {video_only}"
+        );
+
+        let no_video = recording_check_text(Locale::En, check(0, 1, 5.0));
+        assert!(
+            no_video.contains("no video track"),
+            "a file without picture says so: {no_video}"
+        );
+
+        let failed = recording_check_text(Locale::En, Err("Invalid mdhd time scale 0".to_string()));
+        assert!(
+            failed.contains("Invalid mdhd time scale 0"),
+            "the reason reaches the status: {failed}"
+        );
+
+        let german = recording_check_text(Locale::De, Err("defekt".to_string()));
+        assert!(
+            german.contains("nicht lesbar") && german.contains("defekt"),
+            "the German status is translated: {german}"
         );
     }
 }

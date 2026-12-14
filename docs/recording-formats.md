@@ -108,6 +108,25 @@ under the record controls — "Finalizing recording…" while the teardown/remux
 upload runs, flipping to "Recording saved." the moment it completes (i18n
 `recording_finalizing` / `recording_saved`, both EN and DE).
 
+## Read-back after a stop
+
+A file that exists is not yet a recording: a muxer that never received a
+sample, an audio branch without a sample description, or an index that never
+landed all leave a file on disk that no player can open. After the teardown has
+finished, the GUI reads the file back with `rivulet_core::check_recording`: the
+GStreamer discoverer opens the container and reports the number of video and
+audio streams plus the duration, and a missing, empty or unreadable file comes
+back as a reason instead of a summary.
+
+The check runs on its own worker thread, so the container parser never blocks
+the UI. The record status then says what the file holds — "Recording saved:
+12.3s, video and audio.", a note that the file is video only, or that it has no
+video track, and a file that cannot be read keeps the parser's reason next to
+the "saved" message (i18n `recording_check_ok`,
+`recording_check_video_only`, `recording_check_no_video` and
+`recording_check_failed`, EN and DE). The engine's own path is cleared by the
+stop, so the GUI remembers it in `begin_background_stop` before it stops.
+
 ## Status
 
 - [x] Container model + validation + GUI picker

@@ -327,6 +327,10 @@ pub use live_compositor::{
     compose_scene, compose_scene_with_chat, ComposedFrame, LIVE_CANVAS_HEIGHT, LIVE_CANVAS_WIDTH,
 };
 
+/// Read a finished recording back: the streams and duration the file holds.
+pub mod media_check;
+pub use media_check::{check_recording, RecordingCheck};
+
 pub mod render;
 pub use render::{
     render_video, CanvasConfig, RenderConfigError, RenderError, RenderLayerConfig,
@@ -1075,6 +1079,14 @@ impl RivuletEngine {
     /// is currently active.
     pub fn is_recording(&self) -> bool {
         self.is_recording
+    }
+
+    /// Path the active session writes its local file to, if it writes one.
+    ///
+    /// Must be read before a stop: the stop detaches the session and clears the
+    /// path, and the file is only readable once the teardown finished.
+    pub fn output_path(&self) -> Option<&std::path::Path> {
+        self.output_path.as_deref()
     }
 
     /// Whether the engine records and streams at the same time (dual output).

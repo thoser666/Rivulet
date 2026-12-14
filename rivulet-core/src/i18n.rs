@@ -146,6 +146,22 @@ impl Locale {
                 ("recording_preview_select_source", "Select a source to preview it."),
                 ("recording_saved", "Recording saved."),
                 ("recording_finalizing", "Finalizing recording…"),
+                (
+                    "recording_check_ok",
+                    "Recording saved: {0}s, video and audio."
+                ),
+                (
+                    "recording_check_video_only",
+                    "Recording saved: {0}s, video only (no audio track)."
+                ),
+                (
+                    "recording_check_no_video",
+                    "Recording saved, but the file has no video track."
+                ),
+                (
+                    "recording_check_failed",
+                    "Recording saved, but the file could not be read: {0}"
+                ),
                 ("audio_source_level", "Level"),
                 ("mac_permission_hint", "Enable Screen Recording for Rivulet in System Settings → Privacy & Security → Screen Recording, then reopen Rivulet to list monitors and windows."),
                 ("mac_video_only_hint", "Video-only recording (no system/mic audio capture yet)."),
@@ -1260,6 +1276,22 @@ Discord Rich Presence. Never includes stream keys, URLs, paths or window titles.
                 ("recording_preview_select_source", "Wähle eine Quelle für die Vorschau aus."),
                 ("recording_saved", "Aufnahme gespeichert."),
                 ("recording_finalizing", "Aufnahme wird finalisiert…"),
+                (
+                    "recording_check_ok",
+                    "Aufnahme gespeichert: {0}s, Bild und Ton."
+                ),
+                (
+                    "recording_check_video_only",
+                    "Aufnahme gespeichert: {0}s, nur Bild (keine Tonspur)."
+                ),
+                (
+                    "recording_check_no_video",
+                    "Aufnahme gespeichert, aber die Datei hat keine Bildspur."
+                ),
+                (
+                    "recording_check_failed",
+                    "Aufnahme gespeichert, aber die Datei ist nicht lesbar: {0}"
+                ),
                 ("audio_source_level", "Pegel"),
                 ("mac_permission_hint", "Aktiviere Bildschirmaufnahme für Rivulet in Systemeinstellungen → Datenschutz & Sicherheit → Bildschirmaufnahme und starte Rivulet danach neu, um Monitore und Fenster aufzulisten."),
                 ("mac_video_only_hint", "Nur-Video-Aufnahme (noch keine System-/Mikrofon-Audioaufnahme)."),
