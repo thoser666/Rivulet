@@ -3322,13 +3322,22 @@ fn recording_check_text(
     match result {
         Ok(check) if !check.has_video() => locale.tr("recording_check_no_video").to_string(),
         Ok(check) => {
-            let seconds = format!("{:.1}", check.duration_seconds.unwrap_or(0.0));
-            let key = if check.has_audio() {
-                "recording_check_ok"
-            } else {
-                "recording_check_video_only"
+            // A container that declares no duration (or zero) must not show a
+            // made-up "0.0s": the status then says the duration is unknown.
+            let seconds = check
+                .duration_seconds
+                .filter(|seconds| *seconds > 0.0)
+                .map(|seconds| format!("{seconds:.1}"));
+            let key = match (check.has_audio(), seconds.is_some()) {
+                (true, true) => "recording_check_ok",
+                (true, false) => "recording_check_ok_no_duration",
+                (false, true) => "recording_check_video_only",
+                (false, false) => "recording_check_video_only_no_duration",
             };
-            locale.tr_fmt(key, &[seconds])
+            match seconds {
+                Some(seconds) => locale.tr_fmt(key, &[seconds]),
+                None => locale.tr(key).to_string(),
+            }
         }
         Err(reason) => locale.tr_fmt("recording_check_failed", &[reason]),
     }
@@ -24890,6 +24899,17 @@ mod recording_readback_tests {
         })
     }
 
+    fn unknown_duration(
+        video: usize,
+        audio: usize,
+    ) -> Result<rivulet_core::RecordingCheck, String> {
+        Ok(rivulet_core::RecordingCheck {
+            video_streams: video,
+            audio_streams: audio,
+            duration_seconds: None,
+        })
+    }
+
     #[test]
     fn a_peak_is_the_loudest_sample_and_never_above_full_scale() {
         assert_eq!(audio_peak_of(&[]), 0.0, "an empty frame is silent");
@@ -24960,6 +24980,30 @@ mod recording_readback_tests {
         assert!(
             no_video.contains("no video track"),
             "a file without picture says so: {no_video}"
+        );
+
+        let unknown = recording_check_text(Locale::En, unknown_duration(1, 1));
+        assert!(
+            unknown.contains("duration not reported") && !unknown.contains("0.0s"),
+            "a container without a duration says so instead of 0.0s: {unknown}"
+        );
+
+        let unknown_video_only = recording_check_text(Locale::En, unknown_duration(1, 0));
+        assert!(
+            unknown_video_only.contains("video only") && !unknown_video_only.contains("0.0s"),
+            "the missing track still reaches the status: {unknown_video_only}"
+        );
+
+        let zero = recording_check_text(Locale::En, check(1, 1, 0.0));
+        assert!(
+            zero.contains("duration not reported"),
+            "a zero duration is no duration: {zero}"
+        );
+
+        let german_unknown = recording_check_text(Locale::De, unknown_duration(1, 1));
+        assert!(
+            german_unknown.contains("Dauer unbekannt") && !german_unknown.contains("0.0s"),
+            "the German status is translated: {german_unknown}"
         );
 
         let failed = recording_check_text(Locale::En, Err("Invalid mdhd time scale 0".to_string()));

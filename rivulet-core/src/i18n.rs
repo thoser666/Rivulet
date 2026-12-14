@@ -155,6 +155,14 @@ impl Locale {
                     "Recording saved: {0}s, video only (no audio track)."
                 ),
                 (
+                    "recording_check_ok_no_duration",
+                    "Recording saved: video and audio, duration not reported."
+                ),
+                (
+                    "recording_check_video_only_no_duration",
+                    "Recording saved: video only (no audio track), duration not reported."
+                ),
+                (
                     "recording_check_no_video",
                     "Recording saved, but the file has no video track."
                 ),
@@ -1283,6 +1291,14 @@ Discord Rich Presence. Never includes stream keys, URLs, paths or window titles.
                 (
                     "recording_check_video_only",
                     "Aufnahme gespeichert: {0}s, nur Bild (keine Tonspur)."
+                ),
+                (
+                    "recording_check_ok_no_duration",
+                    "Aufnahme gespeichert: Bild und Ton, Dauer unbekannt."
+                ),
+                (
+                    "recording_check_video_only_no_duration",
+                    "Aufnahme gespeichert: nur Bild (keine Tonspur), Dauer unbekannt."
                 ),
                 (
                     "recording_check_no_video",

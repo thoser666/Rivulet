@@ -124,7 +124,12 @@ the UI. The record status then says what the file holds — "Recording saved:
 video track, and a file that cannot be read keeps the parser's reason next to
 the "saved" message (i18n `recording_check_ok`,
 `recording_check_video_only`, `recording_check_no_video` and
-`recording_check_failed`, EN and DE). The engine's own path is cleared by the
+`recording_check_failed`, EN and DE).
+
+A container that declares no duration, or a duration of zero, gets its own
+sentence instead of a made-up "0.0s": `recording_check_ok_no_duration` and
+`recording_check_video_only_no_duration` say that the duration was not
+reported and keep the stream count. The engine's own path is cleared by the
 stop, so the GUI remembers it in `begin_background_stop` before it stops.
 
 ## Status

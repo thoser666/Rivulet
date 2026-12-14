@@ -17,7 +17,10 @@
   worker thread after the teardown, and the status then names what the file
   holds: "video and audio", "video only", "no video track", or the parser's
   reason (`recording_check_ok`, `recording_check_video_only`,
-  `recording_check_no_video`, `recording_check_failed`, EN and DE).
+  `recording_check_no_video`, `recording_check_failed`, EN and DE). A
+  container that declares no duration, or a duration of zero, gets its own
+  sentence instead of a made-up "0.0s" (`recording_check_ok_no_duration`,
+  `recording_check_video_only_no_duration`, EN and DE).
 - perf(core): **a scene with layers over its game capture no longer pays the
   per-pixel walk for the capture itself.** The fast separable scale reached
   only a scene whose single visible layer was one full-canvas capture; a
