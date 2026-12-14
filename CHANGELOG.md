@@ -8,13 +8,10 @@
   counter is shown while the take runs and as a note after the stop
   (`record_dropped_note`, EN and DE), so a file that plays slower than the game
   names its own cause.
-- perf(core): **a source drawn at its own size no longer runs the sampler.**
-  The row-wise walk built a column-sample vector per layer and filtered every
-  pixel even when the source sat 1:1 on the canvas; such a layer now reads one
-  texel per canvas pixel and skips the blend for a transparent one. The
-  composed pixels are unchanged, which a test pins against the sampler. This is
-  a shortcut for that layer shape, not a speed-up of a scene whose browser
-  sources are scaled.
+- perf(core): **a fully transparent texel no longer enters the blend.** The
+  row-wise walk sampled the four texels of a pixel and blended even when all of
+  them were transparent, which is most of a browser overlay. The result is
+  unchanged - a blend with alpha zero leaves the destination as it was.
 - feat(gui): **a routed audio source shows its level while it runs.** The
   Mixer rows and the inline strips had no meter outside Linux, so a source that
   delivered only zeros looked the same as a working one. Every routed source's

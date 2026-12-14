@@ -646,11 +646,7 @@ fn rasterize_frame(
     // trigonometry per pixel. It filters like the general path, just without
     // the rotation terms.
     if t.rotation == 0.0 {
-        if is_one_to_one(t, frame) {
-            rasterize_one_to_one(canvas_width, pixels, layer, frame, (x0, y0, x1, y1));
-        } else {
-            rasterize_axis_aligned(canvas_width, pixels, layer, frame, (x0, y0, x1, y1));
-        }
+        rasterize_axis_aligned(canvas_width, pixels, layer, frame, (x0, y0, x1, y1));
         return;
     }
     let center_x = t.x + t.width / 2.0;
@@ -793,77 +789,6 @@ fn rasterize_axis_aligned(
                 premultiplied.map(|value| value * alpha),
                 sampled_alpha * alpha,
             );
-        }
-    }
-}
-
-/// Whether an unrotated layer covers exactly one texel per canvas pixel at a
-/// whole-pixel position.
-///
-/// For such a layer the sampler would return the texel under every pixel, so
-/// the blend can read it directly. A source that is drawn at its own size - a
-/// webcam, or an overlay rendered at canvas size - sits like this.
-fn is_one_to_one(t: &Transform, frame: &SnapshotFrame) -> bool {
-    t.rotation == 0.0
-        && t.x.fract() == 0.0
-        && t.y.fract() == 0.0
-        && t.width == frame.width as f32
-        && t.height == frame.height as f32
-}
-
-/// Paint an unrotated layer that sits 1:1 and on whole pixels of the canvas.
-///
-/// One texel per canvas pixel, so the source is read directly and the column
-/// samples of the general walk (a `Vec` per layer) are not built at all. The
-/// blend itself stays [`blend_rgba`], so the result is byte-identical to the
-/// sampler. A fully transparent texel skips the blend: most of a browser
-/// overlay is transparent, and that skip is where the time goes.
-fn rasterize_one_to_one(
-    canvas_width: u32,
-    pixels: &mut [u8],
-    layer: &SnapshotLayer,
-    frame: &SnapshotFrame,
-    bounds: (u32, u32, u32, u32),
-) {
-    let (x0, y0, x1, y1) = bounds;
-    let t = &layer.transform;
-    let alpha = t.opacity.clamp(0.0, 1.0);
-    if alpha <= 0.0 {
-        return;
-    }
-    let left = t.x as u32;
-    let top = t.y as u32;
-    let row_bytes = frame.width as usize * 4;
-    for y in y0..y1 {
-        if !centre_covered(y, t.y, t.height) {
-            continue;
-        }
-        let row_start = (y - top) as usize * row_bytes;
-        let Some(source_row) = frame.rgba.get(row_start..row_start + row_bytes) else {
-            continue;
-        };
-        let canvas_row = y as usize * canvas_width as usize;
-        for x in x0..x1 {
-            if !centre_covered(x, t.x, t.width) {
-                continue;
-            }
-            let column = (x - left) as usize * 4;
-            let Ok(source) = <&[u8; 4]>::try_from(&source_row[column..column + 4]) else {
-                continue;
-            };
-            let source_alpha = source[3] as f32 / 255.0 * alpha;
-            // A transparent texel leaves the destination untouched, so the
-            // blend is not even entered.
-            if source_alpha <= 0.0 {
-                continue;
-            }
-            let offset = (canvas_row + x as usize) * 4;
-            let destination = &mut pixels[offset..offset + 4];
-            if source_alpha >= 1.0 {
-                destination.copy_from_slice(source);
-                continue;
-            }
-            blend_rgba(destination, source, source_alpha);
         }
     }
 }
@@ -1700,48 +1625,6 @@ mod tests {
         }
         let _ = pipeline.set_state(gst::State::Null);
         let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn a_one_to_one_overlay_blends_like_the_pixel_walk() {
-        // A source drawn at its own size takes the fixed-point path. It must
-        // not differ from the sampler the general case uses.
-        let (width, height) = (8u32, 6u32);
-        let mut rgba = Vec::new();
-        for y in 0..height {
-            for x in 0..width {
-                let alpha = ((x * 37 + y * 11) % 256) as u8;
-                rgba.extend_from_slice(&[(x * 31) as u8, (y * 41) as u8, 200, alpha]);
-            }
-        }
-        let frame = SnapshotFrame::new(width, height, rgba).expect("frame");
-        let layer = SnapshotLayer {
-            source_id: Uuid::nil(),
-            name: "Overlay".to_string(),
-            kind: SourceKind::Browser,
-            transform: Transform::new(0.0, 0.0, width as f32, height as f32),
-            crop: Crop::default(),
-            z_order: 1,
-            frame: None,
-        };
-        assert!(is_one_to_one(&layer.transform, &frame));
-        let bounds = layer_bounds(&layer.transform, width, height);
-        let area = (bounds.x0, bounds.y0, bounds.x1, bounds.y1);
-
-        let mut walked = vec![0u8; (width * height * 4) as usize];
-        fill_canvas_background(&mut walked);
-        rasterize_axis_aligned(width, &mut walked, &layer, &frame, area);
-
-        let mut fast = vec![0u8; (width * height * 4) as usize];
-        fill_canvas_background(&mut fast);
-        rasterize_one_to_one(width, &mut fast, &layer, &frame, area);
-
-        for (index, (walked, fast)) in walked.iter().zip(&fast).enumerate() {
-            assert_eq!(
-                walked, fast,
-                "channel {index} of the 1:1 path must match the walk exactly"
-            );
-        }
     }
 
     #[test]
