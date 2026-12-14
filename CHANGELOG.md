@@ -1,5 +1,13 @@
 ## [Unreleased]
 
+- feat(gui): **a routed audio source shows its level while it runs.** The
+  Mixer rows and the inline strips had no meter outside Linux, so a source that
+  delivered only zeros looked the same as a working one. Every routed source's
+  capture thread now keeps the peak of its newest frame, the UI swaps that peak
+  to zero when it draws and decays the shown level, so the bar falls smoothly
+  instead of blinking between two quiet frames. The Linux master VU and the
+  per-source bars share one peak helper. New i18n key `audio_source_level`
+  (EN/DE) and tests for the peak and the decay.
 - perf(core): **a scene with layers over its game capture no longer pays the
   per-pixel walk for the capture itself.** The fast separable scale reached
   only a scene whose single visible layer was one full-canvas capture; a

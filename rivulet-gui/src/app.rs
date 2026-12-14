@@ -1980,6 +1980,14 @@ pub struct RivuletApp {
     /// teardown (EOS finalization, auto-remux, cloud upload) has finished.
     #[serde(skip)]
     stop_finalizing: Option<Receiver<()>>,
+    /// Peak of the newest audio frame per routed source, written by that
+    /// source's capture thread (bits of an `f32`) and swapped to zero by the
+    /// meter that reads it.
+    #[serde(skip)]
+    audio_source_peaks: std::collections::HashMap<uuid::Uuid, Arc<std::sync::atomic::AtomicU32>>,
+    /// Decayed level per routed source, so a meter falls instead of jumping.
+    #[serde(skip)]
+    audio_source_levels: std::collections::HashMap<uuid::Uuid, f32>,
 
     // Windows Fields
     #[cfg(target_os = "windows")]
@@ -2946,6 +2954,8 @@ impl Default for RivuletApp {
             raw_rx: None,
             record_status: None,
             stop_finalizing: None,
+            audio_source_peaks: std::collections::HashMap::new(),
+            audio_source_levels: std::collections::HashMap::new(),
 
             #[cfg(target_os = "windows")]
             is_windows_recording: false,
@@ -3247,6 +3257,29 @@ pub(crate) fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
+/// Peak sample magnitude of one audio frame, clamped to a meter's range.
+///
+/// Used by every capture path that feeds a level meter, so the master VU and a
+/// per-source bar cannot disagree about what "loud" means.
+fn audio_peak_of(samples: &[f32]) -> f32 {
+    samples
+        .iter()
+        .fold(0.0f32, |peak, sample| peak.max(sample.abs()))
+        .clamp(0.0, 1.0)
+}
+
+/// The level a meter shows this frame.
+///
+/// `raw_peak` is the loudest sample since the previous frame; the previous bar
+/// decays, so a meter that stops receiving peaks falls smoothly instead of
+/// dropping to zero between two quiet frames.
+fn meter_level(previous: f32, raw_peak: f32) -> f32 {
+    raw_peak
+        .clamp(0.0, 1.0)
+        .max(previous * 0.86)
+        .clamp(0.0, 1.0)
+}
+
 impl RivuletApp {
     // == Multi-track audio routing (issue #154 Phase 2) ==================
 
@@ -3288,9 +3321,13 @@ impl RivuletApp {
                 continue;
             }
             let (tx, rx) = std::sync::mpsc::channel::<rivulet_core::AudioFrame>();
+            let peak = self.audio_source_peak_slot(id);
             match AppAudioCapture::start(
                 pid,
                 Box::new(move |frame| {
+                    // The meter reads this on the UI thread; the peak is
+                    // non-negative, so its bit pattern orders like the value.
+                    peak.fetch_max(audio_peak_of(&frame.data).to_bits(), Ordering::SeqCst);
                     let _ = tx.send(frame); // Receiver gone (stopped) => drop frames.
                 }),
             ) {
@@ -3374,9 +3411,11 @@ impl RivuletApp {
                 None => continue,
             };
             let (tx, rx) = std::sync::mpsc::channel::<rivulet_core::AudioFrame>();
+            let peak = self.audio_source_peak_slot(id);
             match AudioDeviceCapture::start_for_target(
                 &target,
                 Box::new(move |frame| {
+                    peak.fetch_max(audio_peak_of(&frame.data).to_bits(), Ordering::SeqCst);
                     let _ = tx.send(frame); // Receiver gone (stopped) => drop frames.
                 }),
             ) {
@@ -3453,6 +3492,10 @@ impl RivuletApp {
                 #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
                 let display_name = source.name.clone();
                 ui.label(format!("{} {}", source.kind.icon(), display_name));
+                // Live level of the source's own capture thread, so a silent
+                // routed source is visible before a take starts.
+                #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+                self.draw_source_level(ui, id);
                 ui.add_space(4.0);
                 ui.add(egui::Slider::new(&mut volume, 0.0..=2.0).show_value(false));
                 let mute_label = self.tr("audio_source_mute");
@@ -4719,13 +4762,11 @@ impl RivuletApp {
             let sys_peak = Arc::clone(&peak);
             let mic_peak = Arc::clone(&peak);
             let sys_cb = move |frame: AudioFrame| {
-                let p = frame.data.iter().fold(0.0f32, |acc, s| acc.max(s.abs()));
-                sys_peak.store(p.to_bits(), Ordering::SeqCst);
+                sys_peak.store(audio_peak_of(&frame.data).to_bits(), Ordering::SeqCst);
                 let _ = sys_tx.send(frame);
             };
             let mic_cb = move |frame: AudioFrame| {
-                let p = frame.data.iter().fold(0.0f32, |acc, s| acc.max(s.abs()));
-                mic_peak.store(p.to_bits(), Ordering::SeqCst);
+                mic_peak.store(audio_peak_of(&frame.data).to_bits(), Ordering::SeqCst);
                 let _ = mic_tx.send(frame);
             };
             match audio.start_separated(Box::new(sys_cb), Box::new(mic_cb)) {
@@ -4745,8 +4786,7 @@ impl RivuletApp {
         } else {
             let (audio_tx, audio_rx) = std_mpsc::channel::<AudioFrame>();
             match audio.start(Box::new(move |frame| {
-                let p = frame.data.iter().fold(0.0f32, |acc, s| acc.max(s.abs()));
-                peak.store(p.to_bits(), Ordering::SeqCst);
+                peak.store(audio_peak_of(&frame.data).to_bits(), Ordering::SeqCst);
                 let _ = audio_tx.send(frame);
             })) {
                 Ok(()) => {
@@ -5393,6 +5433,37 @@ impl RivuletApp {
             self.stop_finalizing = None;
             self.record_status = Some(self.tr("recording_saved").to_string());
         }
+    }
+
+    /// The peak slot of one routed source, created on first use.
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    fn audio_source_peak_slot(&mut self, id: uuid::Uuid) -> Arc<std::sync::atomic::AtomicU32> {
+        let slot = self
+            .audio_source_peaks
+            .entry(id)
+            .or_insert_with(|| Arc::new(std::sync::atomic::AtomicU32::new(0)));
+        Arc::clone(slot)
+    }
+
+    /// One source's level bar: the peak since the last frame, or a decay of the
+    /// previous bar so the meter falls instead of jumping to zero.
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    fn draw_source_level(&mut self, ui: &mut egui::Ui, id: uuid::Uuid) {
+        let raw = self
+            .audio_source_peaks
+            .get(&id)
+            .map(|slot| f32::from_bits(slot.swap(0, Ordering::SeqCst)))
+            .unwrap_or(0.0);
+        let previous = self.audio_source_levels.get(&id).copied().unwrap_or(0.0);
+        let level = meter_level(previous, raw);
+        if level > 0.0 {
+            self.audio_source_levels.insert(id, level);
+        } else {
+            self.audio_source_levels.remove(&id);
+        }
+        let label = self.tr("audio_source_level");
+        ui.add(egui::ProgressBar::new(level).desired_width(70.0))
+            .on_hover_text(label);
     }
 
     /// Draw the aggregated global issue at the sidebar footer (ui-007): the
@@ -11724,6 +11795,7 @@ impl RivuletApp {
         self.last_error = None;
         self.apply_ndi_output();
         self.apply_restream_targets();
+        #[cfg(target_os = "windows")]
         self.engine.start_streaming();
         #[cfg(target_os = "windows")]
         self.start_windows_audio();
@@ -12966,7 +13038,6 @@ fn audio_device_strip_label(
 /// (Windows), `pw-src:`/`pw-mon:` (Linux) or `core-audio-in:` (macOS) device
 /// id that is routed to at least one output. Pure so the mirror contract is
 /// testable; the capture lifecycle itself is platform-backed.
-#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 fn routed_device_targets(sources: &[AudioSource]) -> Vec<(uuid::Uuid, String)> {
     sources
         .iter()
@@ -21332,7 +21403,6 @@ type = {{ kind = "ui_panel", entry_point = "plugin.wasm" }}
 
     // ── Device capture (issue #229 WASAPI, issue #231 PipeWire) ─────
 
-    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     #[test]
     fn routed_device_targets_selects_only_routed_device_sources() {
         // Exactly the contract `sync_device_audio_captures` implements:
@@ -24598,6 +24668,40 @@ mod obs_merge_gui_tests {
         assert!(
             status.contains(&path.display().to_string()),
             "the status must name the file that could not be read: {status}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod recording_readback_tests {
+    use super::*;
+
+    #[test]
+    fn a_peak_is_the_loudest_sample_and_never_above_full_scale() {
+        assert_eq!(audio_peak_of(&[]), 0.0, "an empty frame is silent");
+        assert_eq!(audio_peak_of(&[0.0, -0.25, 0.5, -0.125]), 0.5);
+        assert_eq!(
+            audio_peak_of(&[0.0, -2.5]),
+            1.0,
+            "a clipped sample reads as full scale, not above it"
+        );
+    }
+
+    #[test]
+    fn a_meter_follows_a_peak_and_falls_after_it() {
+        assert_eq!(meter_level(0.0, 0.8), 0.8, "a new peak sets the bar");
+        let fallen = meter_level(0.8, 0.0);
+        assert!(
+            fallen < 0.8 && fallen > 0.0,
+            "a silent frame decays: {fallen}"
+        );
+        assert!(
+            meter_level(0.8, 0.6) > 0.6,
+            "a decay that is still above the new peak wins"
+        );
+        assert!(
+            (meter_level(0.2, 0.0) - 0.172).abs() < 0.001,
+            "the decay step is fixed"
         );
     }
 }
