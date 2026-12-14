@@ -170,6 +170,14 @@ impl Locale {
                     "recording_check_failed",
                     "Recording saved, but the file could not be read: {0}"
                 ),
+                (
+                    "record_no_audio_source",
+                    "This take records no audio: no audio source is active or reachable."
+                ),
+                (
+                    "record_dropped_note",
+                    "The capture dropped {0} frames: the game ran faster than the file could take."
+                ),
                 ("audio_source_level", "Level"),
                 ("mac_permission_hint", "Enable Screen Recording for Rivulet in System Settings → Privacy & Security → Screen Recording, then reopen Rivulet to list monitors and windows."),
                 ("mac_video_only_hint", "Video-only recording (no system/mic audio capture yet)."),
@@ -1307,6 +1315,14 @@ Discord Rich Presence. Never includes stream keys, URLs, paths or window titles.
                 (
                     "recording_check_failed",
                     "Aufnahme gespeichert, aber die Datei ist nicht lesbar: {0}"
+                ),
+                (
+                    "record_no_audio_source",
+                    "Diese Aufnahme hat keinen Ton: keine Tonquelle ist aktiv oder erreichbar."
+                ),
+                (
+                    "record_dropped_note",
+                    "Die Aufnahme hat {0} Bilder verworfen: das Spiel lief schneller, als die Datei aufnehmen konnte."
                 ),
                 ("audio_source_level", "Pegel"),
                 ("mac_permission_hint", "Aktiviere Bildschirmaufnahme für Rivulet in Systemeinstellungen → Datenschutz & Sicherheit → Bildschirmaufnahme und starte Rivulet danach neu, um Monitore und Fenster aufzulisten."),

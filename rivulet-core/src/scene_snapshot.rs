@@ -646,7 +646,11 @@ fn rasterize_frame(
     // trigonometry per pixel. It filters like the general path, just without
     // the rotation terms.
     if t.rotation == 0.0 {
-        rasterize_axis_aligned(canvas_width, pixels, layer, frame, (x0, y0, x1, y1));
+        if is_one_to_one(t, frame) {
+            rasterize_one_to_one(canvas_width, pixels, layer, frame, (x0, y0, x1, y1));
+        } else {
+            rasterize_axis_aligned(canvas_width, pixels, layer, frame, (x0, y0, x1, y1));
+        }
         return;
     }
     let center_x = t.x + t.width / 2.0;
@@ -778,11 +782,88 @@ fn rasterize_axis_aligned(
                 continue;
             }
             let (premultiplied, sampled_alpha) = sample_bilinear(frame, column, &row);
+            // Four fully transparent texels are a no-op over any destination,
+            // and most of a browser overlay is transparent. Skipping here
+            // avoids the per-pixel blend, not just its result.
+            if sampled_alpha <= 0.0 {
+                continue;
+            }
             blend_premultiplied(
                 &mut pixels[dst..dst + 4],
                 premultiplied.map(|value| value * alpha),
                 sampled_alpha * alpha,
             );
+        }
+    }
+}
+
+/// Whether an unrotated layer covers exactly one texel per canvas pixel at a
+/// whole-pixel position.
+///
+/// For such a layer the sampler would return the texel under every pixel, so
+/// the blend can read it directly. A source that is drawn at its own size - a
+/// webcam, or an overlay rendered at canvas size - sits like this.
+fn is_one_to_one(t: &Transform, frame: &SnapshotFrame) -> bool {
+    t.rotation == 0.0
+        && t.x.fract() == 0.0
+        && t.y.fract() == 0.0
+        && t.width == frame.width as f32
+        && t.height == frame.height as f32
+}
+
+/// Paint an unrotated layer that sits 1:1 and on whole pixels of the canvas.
+///
+/// One texel per canvas pixel, so the source is read directly and the column
+/// samples of the general walk (a `Vec` per layer) are not built at all. The
+/// blend itself stays [`blend_rgba`], so the result is byte-identical to the
+/// sampler. A fully transparent texel skips the blend: most of a browser
+/// overlay is transparent, and that skip is where the time goes.
+fn rasterize_one_to_one(
+    canvas_width: u32,
+    pixels: &mut [u8],
+    layer: &SnapshotLayer,
+    frame: &SnapshotFrame,
+    bounds: (u32, u32, u32, u32),
+) {
+    let (x0, y0, x1, y1) = bounds;
+    let t = &layer.transform;
+    let alpha = t.opacity.clamp(0.0, 1.0);
+    if alpha <= 0.0 {
+        return;
+    }
+    let left = t.x as u32;
+    let top = t.y as u32;
+    let row_bytes = frame.width as usize * 4;
+    for y in y0..y1 {
+        if !centre_covered(y, t.y, t.height) {
+            continue;
+        }
+        let row_start = (y - top) as usize * row_bytes;
+        let Some(source_row) = frame.rgba.get(row_start..row_start + row_bytes) else {
+            continue;
+        };
+        let canvas_row = y as usize * canvas_width as usize;
+        for x in x0..x1 {
+            if !centre_covered(x, t.x, t.width) {
+                continue;
+            }
+            let column = (x - left) as usize * 4;
+            let Ok(source) = <&[u8; 4]>::try_from(&source_row[column..column + 4]) else {
+                continue;
+            };
+            let source_alpha = source[3] as f32 / 255.0 * alpha;
+            // A transparent texel leaves the destination untouched, so the
+            // blend is not even entered.
+            if source_alpha <= 0.0 {
+                continue;
+            }
+            let offset = (canvas_row + x as usize) * 4;
+            let destination = &mut pixels[offset..offset + 4];
+            if source_alpha >= 1.0 {
+                destination.copy_from_slice(source);
+                continue;
+            }
+            blend_rgba(destination, source, source_alpha);
         }
     }
 }
@@ -1489,6 +1570,178 @@ mod tests {
         assert_eq!(&pixels[..4], &[18, 22, 29, 255], "the background stays");
         let offset = ((20 * snapshot.width + 20) * 4) as usize;
         assert_eq!(&pixels[offset..offset + 4], &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn a_composed_transparent_overlay_survives_the_encoding_round_trip() {
+        // The file must show what the preview showed. A transparent overlay
+        // pixel has to blend over the canvas background; an earlier fast path
+        // wrote its alpha instead, and the file showed a hole the preview never
+        // had. Regions are compared as means, because the encoder is lossy.
+        use gstreamer as gst;
+        use gstreamer_app as gst_app;
+        use gstreamer_app::prelude::*;
+        if gst::init().is_err()
+            || gst::ElementFactory::find("x264enc").is_none()
+            || gst::ElementFactory::find("decodebin").is_none()
+        {
+            return;
+        }
+        let (width, height) = (320u32, 180u32);
+        // A teal block in the middle of an otherwise transparent overlay: the
+        // corners must show the background tile through it.
+        let mut overlay = vec![0u8; (width * height * 4) as usize];
+        for y in 60..120u32 {
+            for x in 100..220u32 {
+                let offset = ((y * width + x) * 4) as usize;
+                overlay[offset..offset + 4].copy_from_slice(&[20, 160, 160, 255]);
+            }
+        }
+        let snapshot = SceneSnapshot {
+            scene_name: "Live".to_string(),
+            collection: "Gaming".to_string(),
+            profile: "Default".to_string(),
+            width,
+            height,
+            layers: vec![
+                SnapshotLayer {
+                    source_id: Uuid::nil(),
+                    name: "Backdrop".to_string(),
+                    kind: SourceKind::Color,
+                    transform: Transform::new(0.0, 0.0, width as f32, height as f32),
+                    crop: Crop::default(),
+                    z_order: 0,
+                    frame: None,
+                },
+                SnapshotLayer {
+                    source_id: Uuid::from_u128(1),
+                    name: "Overlay".to_string(),
+                    kind: SourceKind::Browser,
+                    transform: Transform::new(0.0, 0.0, width as f32, height as f32),
+                    crop: Crop::default(),
+                    z_order: 1,
+                    frame: SnapshotFrame::new(width, height, overlay).map(Arc::new),
+                },
+            ],
+        };
+        let composed = snapshot.render_rgba();
+
+        let path =
+            std::env::temp_dir().join(format!("rivulet-round-trip-{}.mp4", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut engine = crate::RivuletEngine::default();
+        engine.set_video_encoder(crate::VideoEncoder::Software);
+        engine.set_auto_remux(false);
+        engine.start_local_recording(path.clone());
+        for _ in 0..10 {
+            engine.process_raw_frame(&composed, width, height);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        engine.stop_recording();
+
+        let pipeline = gst::parse::launch(&format!(
+            "filesrc location=\"{}\" ! decodebin ! videoconvert ! \
+             video/x-raw,format=RGBA ! appsink name=sink sync=false",
+            path.to_string_lossy().replace('\\', "/")
+        ))
+        .expect("decode pipeline builds");
+        pipeline.set_state(gst::State::Playing).expect("plays");
+        let bin = pipeline
+            .clone()
+            .downcast::<gst::Bin>()
+            .expect("a parsed pipeline is a bin");
+        let sink = bin
+            .by_name("sink")
+            .expect("the pipeline has the appsink")
+            .downcast::<gst_app::AppSink>()
+            .expect("appsink");
+        let sample = sink
+            .try_pull_sample(gst::ClockTime::from_seconds(10))
+            .expect("the file holds a decodable frame");
+        let info = gstreamer_video::VideoInfo::from_caps(
+            sample.caps().expect("the sample names its format"),
+        )
+        .expect("the decoded frame has video info");
+        let buffer = sample.buffer().expect("buffer");
+        let readable = buffer.map_readable().expect("readable frame");
+        let file_pixels = readable.as_slice();
+        let stride = info.stride()[0] as usize;
+        assert_eq!(info.width(), width, "the file keeps the canvas width");
+        assert_eq!(info.height(), height, "the file keeps the canvas height");
+
+        let mean = |pixels: &[u8], stride: usize, x0: usize, x1: usize, y0: usize, y1: usize| {
+            let mut sum = [0u64; 3];
+            let mut count = 0u64;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let offset = y * stride + x * 4;
+                    for channel in 0..3 {
+                        sum[channel] += u64::from(pixels[offset + channel]);
+                    }
+                    count += 1;
+                }
+            }
+            sum.map(|value| value as f64 / count as f64)
+        };
+        let composed_stride = width as usize * 4;
+        let regions = [
+            ("the transparent corner", 10usize, 60usize, 10usize, 40usize),
+            ("the opaque block", 140usize, 180usize, 80usize, 100usize),
+        ];
+        for (label, x0, x1, y0, y1) in regions {
+            let shown = mean(&composed, composed_stride, x0, x1, y0, y1);
+            let taken = mean(file_pixels, stride, x0, x1, y0, y1);
+            for channel in 0..3 {
+                assert!(
+                    (shown[channel] - taken[channel]).abs() <= 16.0,
+                    "{label} differs in channel {channel}: preview {shown:?}, file {taken:?}"
+                );
+            }
+        }
+        let _ = pipeline.set_state(gst::State::Null);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_one_to_one_overlay_blends_like_the_pixel_walk() {
+        // A source drawn at its own size takes the fixed-point path. It must
+        // not differ from the sampler the general case uses.
+        let (width, height) = (8u32, 6u32);
+        let mut rgba = Vec::new();
+        for y in 0..height {
+            for x in 0..width {
+                let alpha = ((x * 37 + y * 11) % 256) as u8;
+                rgba.extend_from_slice(&[(x * 31) as u8, (y * 41) as u8, 200, alpha]);
+            }
+        }
+        let frame = SnapshotFrame::new(width, height, rgba).expect("frame");
+        let layer = SnapshotLayer {
+            source_id: Uuid::nil(),
+            name: "Overlay".to_string(),
+            kind: SourceKind::Browser,
+            transform: Transform::new(0.0, 0.0, width as f32, height as f32),
+            crop: Crop::default(),
+            z_order: 1,
+            frame: None,
+        };
+        assert!(is_one_to_one(&layer.transform, &frame));
+        let bounds = layer_bounds(&layer.transform, width, height);
+        let area = (bounds.x0, bounds.y0, bounds.x1, bounds.y1);
+
+        let mut walked = vec![0u8; (width * height * 4) as usize];
+        fill_canvas_background(&mut walked);
+        rasterize_axis_aligned(width, &mut walked, &layer, &frame, area);
+
+        let mut fast = vec![0u8; (width * height * 4) as usize];
+        fill_canvas_background(&mut fast);
+        rasterize_one_to_one(width, &mut fast, &layer, &frame, area);
+
+        for (index, (walked, fast)) in walked.iter().zip(&fast).enumerate() {
+            assert_eq!(
+                walked, fast,
+                "channel {index} of the 1:1 path must match the walk exactly"
+            );
+        }
     }
 
     #[test]

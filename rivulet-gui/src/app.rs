@@ -1974,6 +1974,12 @@ pub struct RivuletApp {
     /// "Recording saved." once it finished. Runtime-only, never persisted.
     #[serde(skip)]
     record_status: Option<String>,
+    /// Note shown with a session that runs without an audio branch: the file
+    /// and the stream then carry no sound at all.
+    audio_warning: Option<String>,
+    /// Frames the last session's capture slot dropped, for the note under the
+    /// record status.
+    last_dropped: Option<u64>,
     /// Completion handle of an in-flight background stop (see
     /// `begin_background_stop`/`poll_stop_finalization`): while `Some`, the UI
     /// shows the "finalizing" status; the receiver fires once the background
@@ -2964,6 +2970,8 @@ impl Default for RivuletApp {
             #[cfg(target_os = "linux")]
             raw_rx: None,
             record_status: None,
+            audio_warning: None,
+            last_dropped: None,
             stop_finalizing: None,
             pending_check_path: None,
             recording_check_rx: None,
@@ -4133,6 +4141,13 @@ impl GameCaptureFeed {
         !self.pump_installed
     }
 
+    /// Frames the one-frame slot dropped so far: the worker is behind the
+    /// capture. The counter is live, so the record view can show it while the
+    /// take runs and not only in the stop log.
+    fn dropped_frames(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+
     /// Hand the encoder handle to the worker; it owns the feed from now on.
     fn install_pump(&mut self, pump: rivulet_core::VideoFramePump) {
         self.pump_installed = true;
@@ -4401,6 +4416,8 @@ impl RivuletApp {
         self.last_error = None;
         self.record_started = Instant::now();
         self.last_frame_at = None;
+        // A new take starts with a clean drop count; the previous note goes.
+        self.last_dropped = None;
 
         if self.game_feed.is_some() {
             return;
@@ -4732,6 +4749,9 @@ impl RivuletApp {
                 "device audio sources without an openable endpoint left out of the session"
             );
         }
+        // An empty session turns the audio branch off, so the take has no sound
+        // at all. Say it before the take, not in the read-back after the stop.
+        self.audio_warning = session_audio_warning(self.locale, &session);
         self.engine.set_audio_sources(session.clone());
         self.engine.set_audio_enabled(!session.is_empty());
     }
@@ -13202,6 +13222,23 @@ fn audio_device_strip_label(
 /// still claim a muxer pad, and the MP4 would carry an audio track with no
 /// sample description — unreadable for every player. The source keeps its place
 /// in the mixer and is retried on the next start.
+/// The note a session with no audio branch shows.
+///
+/// An empty session means the engine runs with the audio branch off: the file
+/// and the stream carry no sound. The read-back can only report that after the
+/// stop, so the record view says it up front.
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+fn session_audio_warning(locale: Locale, session: &[AudioSource]) -> Option<String> {
+    session
+        .is_empty()
+        .then(|| locale.tr("record_no_audio_source").to_string())
+}
+
+/// The line under the record status that names frames the capture slot dropped.
+fn dropped_note(locale: Locale, dropped: u64) -> String {
+    locale.tr_fmt("record_dropped_note", &[dropped.to_string()])
+}
+
 fn session_audio_sources(sources: &[AudioSource], failed: &[uuid::Uuid]) -> Vec<AudioSource> {
     sources
         .iter()
@@ -24959,6 +24996,41 @@ mod recording_readback_tests {
             "the removed source leaves no meter state behind"
         );
         assert!(app.source_levels.contains_key(&kept.id));
+    }
+
+    #[test]
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    fn a_session_without_audio_names_it_before_the_take() {
+        let warning = session_audio_warning(Locale::En, &[]);
+        assert!(
+            warning
+                .as_deref()
+                .is_some_and(|text| text.contains("no audio source")),
+            "an empty session warns before the take: {warning:?}"
+        );
+        let source = AudioSource::output_device("Game", "wasapi-out:{0.0.0.00000000}.{abc}");
+        assert!(
+            session_audio_warning(Locale::En, std::slice::from_ref(&source)).is_none(),
+            "a routed source needs no warning"
+        );
+        let german = session_audio_warning(Locale::De, &[]);
+        assert!(
+            german
+                .as_deref()
+                .is_some_and(|text| text.contains("keine Tonquelle")),
+            "the German warning is translated: {german:?}"
+        );
+    }
+
+    #[test]
+    fn a_dropped_frame_note_names_the_count() {
+        let note = dropped_note(Locale::En, 123);
+        assert!(note.contains("123"), "the count is named: {note}");
+        let german = dropped_note(Locale::De, 7);
+        assert!(
+            german.contains('7') && german.contains("verworfen"),
+            "the German note is translated: {german}"
+        );
     }
 
     #[test]

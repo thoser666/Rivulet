@@ -161,6 +161,15 @@ per-source bars share `audio_peak_of`, so they cannot disagree about full scale.
 The meter state of a source is dropped with the source in `sync_audio_routing`,
 so adding and removing sources does not grow it.
 
+### A session without an audio branch says so first
+
+A device source whose endpoint no longer opens is left out of the session, and a
+session with no source left runs with the audio branch off: the file and the
+stream then carry no sound at all. `prepare_windows_audio` sets
+`audio_warning` in that case, and the record view shows
+`record_no_audio_source` under the status before the take starts. The read-back
+after the stop reports the same fact, but only once the file exists.
+
 ### Inline mixers in Record / Stream views
 
 The same per-source controls (volume, mute, filter) must be reachable without

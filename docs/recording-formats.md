@@ -129,7 +129,20 @@ the "saved" message (i18n `recording_check_ok`,
 A container that declares no duration, or a duration of zero, gets its own
 sentence instead of a made-up "0.0s": `recording_check_ok_no_duration` and
 `recording_check_video_only_no_duration` say that the duration was not
-reported and keep the stream count. The engine's own path is cleared by the
+reported and keep the stream count.
+
+## Frames the capture lost
+
+The capture side keeps its own counter next to the read-back. The one-frame
+slot between the capture thread and the compose worker drops a frame whenever
+the worker is still busy with the previous one, and `GameCaptureFeed::dropped_frames`
+reads that counter. The record view shows it while the take runs and keeps the
+final value as a note under the status after the stop
+(`record_dropped_note`, EN and DE), so a file that plays slower than the game
+names its own cause instead of leaving it to the stop log.
+
+A take that runs with the audio branch off says so before it starts
+(`record_no_audio_source`); see [m6-audio-routing.md](m6-audio-routing.md). The engine's own path is cleared by the
 stop, so the GUI remembers it in `begin_background_stop` before it stops.
 
 ## Status
