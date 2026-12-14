@@ -86,6 +86,18 @@ struct RawFrame {
     height: u32,
 }
 
+/// A camera frame is the same three fields, so the feed can take it directly.
+#[cfg(target_os = "windows")]
+impl From<rivulet_core::CameraFrame> for RawFrame {
+    fn from(frame: rivulet_core::CameraFrame) -> Self {
+        RawFrame {
+            data: frame.data,
+            width: frame.width,
+            height: frame.height,
+        }
+    }
+}
+
 /// Live preview of the selected monitor inside the region editor, including
 /// the drag state for selecting the capture region on top of the image.
 struct RegionPreview {
@@ -3258,7 +3270,7 @@ impl RivuletApp {
     /// only ever touched from the UI thread.
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     fn sync_app_audio_captures(&mut self) {
-        let session_active = self.is_recording_active() || self.engine.is_streaming();
+        let session_active = self.engine.is_recording() || self.engine.is_streaming();
         if !session_active {
             if !self.app_audio_captures.is_empty() {
                 self.app_audio_captures.clear(); // Drop joins each capture thread.
@@ -3334,7 +3346,7 @@ impl RivuletApp {
     /// mirroring the per-app capture lifecycle.
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     fn sync_device_audio_captures(&mut self) {
-        let session_active = self.is_recording_active() || self.engine.is_streaming();
+        let session_active = self.engine.is_recording() || self.engine.is_streaming();
         if !session_active {
             if !self.device_audio_captures.is_empty() {
                 self.device_audio_captures.clear(); // Drop stops each capture thread.
@@ -3720,23 +3732,78 @@ impl FeedTimings {
     }
 }
 
-/// Whether a stream start must open its own capture feed.
-///
-/// A running feed already pushes every frame into the shared pipeline, and a
-/// recording owns its feed. Anything else would leave the stream without a
-/// first frame, and the engine builds its pipeline only from one.
+/// Which capture a session films, in the recording's order.
 #[cfg(target_os = "windows")]
-fn stream_needs_capture_feed(has_feed: bool, recording_active: bool) -> bool {
-    !has_feed && !recording_active
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CaptureChoice {
+    /// The game window the active scene names.
+    SceneGame,
+    /// The Record view's window pick.
+    Window,
+    /// The Record view's monitor pick.
+    Monitor,
+    /// The Record view's game pick.
+    GamePick,
+    /// The Record view's camera pick.
+    Camera,
 }
 
-/// Whether a stream keeps the capture feed after a recording stops.
+/// The first available capture in the recording's order.
 ///
-/// The feed is shared: ending a recording must not cut the stream's picture,
-/// and a stream that already stopped must not keep the capture running.
+/// `start_windows_recording` picks in this order; a stream must film what a
+/// recording films, or a session that does both shows two different pictures.
 #[cfg(target_os = "windows")]
-fn stream_keeps_capture_feed(stream_feed: bool, streaming: bool) -> bool {
-    stream_feed && streaming
+fn capture_choice(
+    scene_game: bool,
+    window_pick: bool,
+    monitor_pick: bool,
+    game_pick: bool,
+    camera_pick: bool,
+) -> Option<CaptureChoice> {
+    if scene_game {
+        return Some(CaptureChoice::SceneGame);
+    }
+    if window_pick {
+        return Some(CaptureChoice::Window);
+    }
+    if monitor_pick {
+        return Some(CaptureChoice::Monitor);
+    }
+    if game_pick {
+        return Some(CaptureChoice::GamePick);
+    }
+    if camera_pick {
+        return Some(CaptureChoice::Camera);
+    }
+    None
+}
+
+/// The capture a stream starts, once the choice is resolved.
+#[cfg(target_os = "windows")]
+enum StreamCapture {
+    Game(rivulet_core::GameWindow),
+    Window(Window),
+    Monitor(Monitor),
+    Camera(rivulet_core::CameraDevice),
+}
+
+/// Capture frames the worker may hold while it composes the previous one.
+///
+/// Two frames absorb the jitter between a capture that runs at the preset's
+/// frame rate and a worker whose compose step takes close to one frame
+/// interval. A third frame is dropped instead of queued, so a stalled worker
+/// cannot grow memory without limit.
+#[cfg(target_os = "windows")]
+const CAPTURE_SLOT_FRAMES: usize = 2;
+
+/// Minimum time between two Windows Graphics Capture frames for `fps`.
+///
+/// The capture follows the preset instead of the window: a 144 Hz game with a
+/// 60 fps preset would otherwise deliver every frame, and each unused one costs
+/// a 14 MB copy before the slot drops it.
+#[cfg(target_os = "windows")]
+fn capture_interval(fps: u32) -> std::time::Duration {
+    std::time::Duration::from_secs_f64(1.0 / fps.max(1) as f64)
 }
 
 /// Hand one capture frame to the feed slot without ever blocking.
@@ -4028,6 +4095,7 @@ impl RivuletApp {
             self.apply_replay_setting();
             self.apply_ndi_output();
             self.engine.start_local_recording(path.clone());
+            self.start_windows_audio();
 
             let (sender, receiver) = mpsc::channel();
             self.frame_receiver = Some(receiver);
@@ -4087,6 +4155,7 @@ impl RivuletApp {
             self.apply_replay_setting();
             self.apply_ndi_output();
             self.engine.start_local_recording(path.clone());
+            self.start_windows_audio();
 
             let (sender, receiver) = mpsc::channel();
             self.frame_receiver = Some(receiver);
@@ -4158,6 +4227,7 @@ impl RivuletApp {
             self.apply_replay_setting();
             self.apply_ndi_output();
             self.engine.start_local_recording(path.clone());
+            self.start_windows_audio();
 
             let config = rivulet_core::CameraConfig::default();
             let (camera_rx, handle) = rivulet_core::camera::start_camera_capture(&device, &config);
@@ -4198,6 +4268,7 @@ impl RivuletApp {
         self.apply_replay_setting();
         self.apply_ndi_output();
         self.engine.start_local_recording(path.clone());
+        self.start_windows_audio();
 
         self.is_aux_recording = true;
         self.start_game_feed(game_window, allow_vulkan_layer);
@@ -4244,7 +4315,8 @@ impl RivuletApp {
             // grows without limit whenever the consumer is behind and ends in
             // an allocation failure. A stalled sender drops instead.
             let (raw_tx, raw_rx) = mpsc::channel::<RawFrame>();
-            let (frame_tx, frame_rx) = mpsc::sync_channel::<rivulet_core::GameCaptureFrame>(1);
+            let (frame_tx, frame_rx) =
+                mpsc::sync_channel::<rivulet_core::GameCaptureFrame>(CAPTURE_SLOT_FRAMES);
 
             let (error_sender, error_receiver) = mpsc::channel::<String>();
             self.error_receiver = Some(error_receiver);
@@ -4278,7 +4350,9 @@ impl RivuletApp {
                     CursorCaptureSettings::Default,
                     DrawBorderSettings::Default,
                     SecondaryWindowSettings::Default,
-                    MinimumUpdateIntervalSettings::Default,
+                    // Follow the preset, not the window: the worker cannot use
+                    // frames the game renders faster than the recording runs.
+                    MinimumUpdateIntervalSettings::Custom(capture_interval(fps)),
                     DirtyRegionSettings::Default,
                     ColorFormat::Rgba8,
                     (raw_tx, stop_signal),
@@ -4301,6 +4375,16 @@ impl RivuletApp {
         // The feed runs on its own thread from here on: the UI never drains a
         // capture queue again, so a covered window or a slow repaint cannot
         // stall the recording or its finalization.
+        self.start_capture_feed(frames, dropped);
+    }
+
+    /// Hand a started capture to the worker that composes and pushes it.
+    #[cfg(target_os = "windows")]
+    fn start_capture_feed(
+        &mut self,
+        frames: Receiver<rivulet_core::GameCaptureFrame>,
+        dropped: Arc<AtomicU64>,
+    ) {
         self.game_feed = Some(GameCaptureFeed::spawn(
             frames,
             GameFeedInputs {
@@ -4316,22 +4400,182 @@ impl RivuletApp {
         ));
     }
 
+    /// Wrap a raw capture channel into the feed's slot and start the worker.
+    ///
+    /// It is the same slot and worker the game capture uses, so a stream from a
+    /// monitor or a window follows its recording: the worker composes and
+    /// pushes on its own thread, not on the UI's.
+    #[cfg(target_os = "windows")]
+    fn start_raw_feed<F>(&mut self, raw_rx: Receiver<F>)
+    where
+        F: Into<RawFrame> + Send + 'static,
+    {
+        let (frame_tx, frame_rx) =
+            mpsc::sync_channel::<rivulet_core::GameCaptureFrame>(CAPTURE_SLOT_FRAMES);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let dropped_by_slot = dropped.clone();
+        thread::spawn(move || {
+            while let Ok(raw) = raw_rx.recv() {
+                let raw = raw.into();
+                let frame = rivulet_core::GameCaptureFrame {
+                    data: raw.data,
+                    width: raw.width,
+                    height: raw.height,
+                };
+                if !forward_capture_frame(&frame_tx, frame, &dropped_by_slot) {
+                    break;
+                }
+            }
+        });
+        self.start_capture_feed(frame_rx, dropped);
+    }
+
+    /// Stream the Record view's window pick.
+    #[cfg(target_os = "windows")]
+    fn start_window_stream_feed(&mut self, window: Window) {
+        let fps = self.selected_preset.effective_fps(30);
+        let (raw_tx, raw_rx) = mpsc::channel::<RawFrame>();
+        let (error_sender, error_receiver) = mpsc::channel::<String>();
+        self.error_receiver = Some(error_receiver);
+        let stop_signal = Arc::new(AtomicBool::new(false));
+        self.stop_signal = Some(stop_signal.clone());
+        thread::spawn(move || {
+            let settings = Settings::new(
+                window,
+                CursorCaptureSettings::Default,
+                DrawBorderSettings::Default,
+                SecondaryWindowSettings::Default,
+                MinimumUpdateIntervalSettings::Custom(capture_interval(fps)),
+                DirtyRegionSettings::Default,
+                ColorFormat::Rgba8,
+                (raw_tx, stop_signal),
+            );
+            tracing::info!("Starting stream capture thread (window)");
+            if let Err(e) = CaptureHandler::start(settings) {
+                if !e.to_string().contains("user stopped")
+                    && !e.to_string().contains("GUI channel closed")
+                {
+                    let message = format!("Stream capture error: {}", e);
+                    tracing::error!("{message}");
+                    let _ = error_sender.send(message);
+                }
+            }
+            tracing::info!("Stream capture thread stopped");
+        });
+        self.start_raw_feed(raw_rx);
+    }
+
+    /// Stream the Record view's monitor pick.
+    #[cfg(target_os = "windows")]
+    fn start_monitor_stream_feed(&mut self, monitor: Monitor) {
+        let fps = self.selected_preset.effective_fps(30);
+        let (raw_tx, raw_rx) = mpsc::channel::<RawFrame>();
+        let (error_sender, error_receiver) = mpsc::channel::<String>();
+        self.error_receiver = Some(error_receiver);
+        let stop_signal = Arc::new(AtomicBool::new(false));
+        self.stop_signal = Some(stop_signal.clone());
+        thread::spawn(move || {
+            let settings = Settings::new(
+                monitor,
+                CursorCaptureSettings::Default,
+                DrawBorderSettings::Default,
+                SecondaryWindowSettings::Default,
+                MinimumUpdateIntervalSettings::Custom(capture_interval(fps)),
+                DirtyRegionSettings::Default,
+                ColorFormat::Rgba8,
+                (raw_tx, stop_signal),
+            );
+            tracing::info!("Starting stream capture thread (monitor)");
+            if let Err(e) = CaptureHandler::start(settings) {
+                if !e.to_string().contains("user stopped")
+                    && !e.to_string().contains("GUI channel closed")
+                {
+                    let message = format!("Stream capture error: {}", e);
+                    tracing::error!("{message}");
+                    let _ = error_sender.send(message);
+                }
+            }
+            tracing::info!("Stream capture thread stopped");
+        });
+        self.start_raw_feed(raw_rx);
+    }
+
+    /// Stream the Record view's camera pick.
+    #[cfg(target_os = "windows")]
+    fn start_camera_stream_feed(&mut self, device: rivulet_core::CameraDevice) {
+        let config = rivulet_core::CameraConfig::default();
+        let (camera_rx, handle) = rivulet_core::camera::start_camera_capture(&device, &config);
+        self.camera_handle = Some(handle);
+        self.capture_backend = None;
+        self.start_raw_feed(camera_rx);
+    }
+
+    /// The capture a stream films, by the recording rule.
+    #[cfg(target_os = "windows")]
+    fn stream_capture_target(&self) -> Option<StreamCapture> {
+        let scene_window = self.scene_capture_window();
+        match capture_choice(
+            scene_window.is_some(),
+            self.selected_window_idx.is_some(),
+            self.selected_monitor_idx.is_some(),
+            self.use_game_capture,
+            self.selected_camera_idx.is_some(),
+        )? {
+            CaptureChoice::SceneGame => scene_window.map(StreamCapture::Game),
+            CaptureChoice::Window => self
+                .selected_window_idx
+                .and_then(|idx| self.windows.get(idx).cloned())
+                .map(StreamCapture::Window),
+            CaptureChoice::Monitor => self
+                .selected_monitor_idx
+                .and_then(|idx| self.monitors.get(idx).cloned())
+                .map(StreamCapture::Monitor),
+            CaptureChoice::GamePick => self.recording_game_window().map(StreamCapture::Game),
+            CaptureChoice::Camera => self
+                .selected_camera_idx
+                .and_then(|idx| self.camera_devices.get(idx).cloned())
+                .map(StreamCapture::Camera),
+        }
+    }
+
     /// Start the capture feed for a stream that has no recording.
     ///
     /// The engine builds its pipeline from the first video frame, so a stream
-    /// without a capture source would never connect. The feed follows the
-    /// recording rule: the scene's capture source first, the Record view's game
-    /// pick as the fallback.
+    /// without a capture source would never connect. The feed films what a
+    /// recording would film: the scene's game window first, then the Record
+    /// view's window, monitor, game and camera picks.
     #[cfg(target_os = "windows")]
     fn start_stream_capture(&mut self) {
-        if !stream_needs_capture_feed(self.game_feed.is_some(), self.is_recording_active()) {
+        // A running feed already pushes every frame into the shared pipeline,
+        // and a recording owns its own.
+        if self.game_feed.is_some() || self.is_recording_active() {
             return;
         }
-        let Some(window) = self.recording_game_window() else {
+        let Some(target) = self.stream_capture_target() else {
             return;
         };
         self.stream_feed = true;
-        self.start_game_feed(window, false);
+        match target {
+            StreamCapture::Game(window) => self.start_game_feed(window, false),
+            StreamCapture::Window(window) => self.start_window_stream_feed(window),
+            StreamCapture::Monitor(monitor) => self.start_monitor_stream_feed(monitor),
+            StreamCapture::Camera(device) => self.start_camera_stream_feed(device),
+        }
+    }
+
+    /// Turn the engine's audio path on for a Windows session.
+    ///
+    /// Windows has no `capture_system`/`capture_mic` state like Linux: the
+    /// routed sources are WASAPI captures that run while a session is active.
+    /// Without this flag the engine builds no audio branch and drops every
+    /// frame those captures produce, so the file and the stream stay silent.
+    #[cfg(target_os = "windows")]
+    fn start_windows_audio(&mut self) {
+        self.engine.set_audio_enabled(true);
+        // Start the sources now instead of on the next UI tick, so the first
+        // word of the session is not cut off.
+        self.sync_app_audio_captures();
+        self.sync_device_audio_captures();
     }
 
     /// End the capture feed a stream started, before its pipeline goes away.
@@ -4344,14 +4588,9 @@ impl RivuletApp {
         self.game_feed = None;
         self.game_capture_rx = None;
         self.game_capture_handle = None;
+        // A streamed camera lives in the feed too; the handle stops it.
+        self.camera_handle = None;
         self.capture_backend = None;
-        self.stream_feed = false;
-    }
-
-    /// The same stop on the platforms that have no capture feed.
-    #[cfg(not(target_os = "windows"))]
-    fn stop_stream_feed(&mut self) {
-        self.stream_feed = false;
     }
 
     #[cfg(target_os = "windows")]
@@ -4365,8 +4604,7 @@ impl RivuletApp {
         // the frames. Without one the worker must be gone before the teardown
         // pushes EOS, because it would keep pushing into a finalizing session.
         let kept_by_stream =
-            stream_keeps_capture_feed(self.stream_feed, self.engine.is_streaming())
-                && self.game_feed.is_some();
+            self.stream_feed && self.engine.is_streaming() && self.game_feed.is_some();
         // A game-capture session is an aux recording: its frames arrive from
         // the capture worker, so the stop has to end that state too, or the UI
         // keeps reporting a recording that no longer runs.
@@ -5061,6 +5299,7 @@ impl RivuletApp {
         // A lone stream started its capture feed; end it before the pipeline
         // goes away so the worker is joined and logs its timings. A running
         // recording keeps the feed.
+        #[cfg(target_os = "windows")]
         if self.stream_feed && !self.is_recording_active() {
             self.stop_stream_feed();
         }
@@ -10138,22 +10377,7 @@ impl RivuletApp {
                         comment: "Stream already active".into(),
                     }
                 } else {
-                    let settings = StreamSettings::new(
-                        self.stream_platform,
-                        self.stream_ingest_url.clone(),
-                        self.stream_key.clone(),
-                    )
-                    .with_preset(self.stream_preset)
-                    .with_vod_track(self.stream_vod_track());
-                    self.engine.set_stream_settings(Some(settings));
-                    // Clear a stale error so a new stream starts from the
-                    // Ready/Streaming label (mirrors the recording starts).
-                    self.last_error = None;
-                    self.apply_ndi_output();
-                    self.apply_restream_targets();
-                    self.engine.start_streaming();
-                    #[cfg(target_os = "windows")]
-                    self.start_stream_capture();
+                    self.start_stream_session();
                     let active = self.engine.is_streaming();
                     self.obs_ws_last_public_state = Some(self.obs_ws_public_state());
                     if active {
@@ -11481,6 +11705,32 @@ impl RivuletApp {
         VodTrack::new(self.stream_vod_enabled).with_recorded(self.stream_vod_recorded)
     }
 
+    /// Apply the configured stream settings and start the stream session.
+    ///
+    /// Shared by the Stream workspace button and obs-websocket, so the two
+    /// cannot drift apart again: a stream without a recording needs the capture
+    /// feed too, and only one of the two call sites had it.
+    fn start_stream_session(&mut self) {
+        let settings = StreamSettings::new(
+            self.stream_platform,
+            self.stream_ingest_url.clone(),
+            self.stream_key.clone(),
+        )
+        .with_preset(self.stream_preset)
+        .with_vod_track(self.stream_vod_track());
+        self.engine.set_stream_settings(Some(settings));
+        // Clear a stale error so a new stream starts from the Ready/Streaming
+        // label (mirrors the recording starts).
+        self.last_error = None;
+        self.apply_ndi_output();
+        self.apply_restream_targets();
+        self.engine.start_streaming();
+        #[cfg(target_os = "windows")]
+        self.start_windows_audio();
+        #[cfg(target_os = "windows")]
+        self.start_stream_capture();
+    }
+
     /// Start/stop streaming button of the Stream workspace action bar.
     /// A stream can start once platform, ingest URL and key validate. Shared by
     /// the Stream view and the Live workspace, so both agree on the same gate.
@@ -11513,22 +11763,7 @@ impl RivuletApp {
             if self.engine.is_streaming() {
                 self.stop_streaming_session();
             } else {
-                let settings = StreamSettings::new(
-                    self.stream_platform,
-                    self.stream_ingest_url.clone(),
-                    self.stream_key.clone(),
-                )
-                .with_preset(self.stream_preset)
-                .with_vod_track(self.stream_vod_track());
-                self.engine.set_stream_settings(Some(settings));
-                // Clear a stale error so a new stream starts from the
-                // Ready/Streaming label (mirrors the recording starts).
-                self.last_error = None;
-                self.apply_ndi_output();
-                self.apply_restream_targets();
-                self.engine.start_streaming();
-                #[cfg(target_os = "windows")]
-                self.start_stream_capture();
+                self.start_stream_session();
                 self.stream_status_message = Some(self.tr("stream_status_connecting").to_owned());
             }
         }
@@ -15257,13 +15492,24 @@ mod tests {
         // attach the VodTrack derived from the selectors, so an active VOD
         // track actually reaches the dual-output recording branch.
         let source = gui_source();
+        // Production part only: this test's own source text contains the same
+        // call and would inflate both counts.
+        let production = source
+            .split_once("#[cfg(test)]")
+            .map(|(head, _)| head)
+            .unwrap_or(&source);
         // Built at runtime so this test's own source text does not count as a
-        // match site (self-reference would inflate the count by one).
+        // match site.
         let needle = format!(".{}", "with_vod_track(self.stream_vod_track())");
         assert_eq!(
-            source.matches(&needle).count(),
+            production.matches(&needle).count(),
+            1,
+            "one construction site: start_stream_session"
+        );
+        assert_eq!(
+            production.matches("self.start_stream_session();").count(),
             2,
-            "both stream-start construction sites must attach the VodTrack"
+            "the button and the OBS command share the start"
         );
         assert!(source.contains("fn stream_vod_track(&self) -> VodTrack"));
         assert!(source.contains("stream_vod_section"));
@@ -15998,14 +16244,19 @@ mod tests {
             .map(|(head, _)| head)
             .unwrap_or(&source);
         let streaming_starts = production.matches("self.engine.start_streaming();").count();
-        assert!(streaming_starts >= 2, "streaming start paths must exist");
-        // The two production start paths begin with the stale-error reset.
+        assert_eq!(
+            streaming_starts, 1,
+            "both start paths share one streaming start"
+        );
+        assert_eq!(
+            production.matches("self.start_stream_session();").count(),
+            2,
+            "the button and the OBS command use the shared start"
+        );
+        // The shared start clears the stale error before it starts the engine.
         assert!(
-            production
-                .matches("// Clear a stale error so a new stream starts")
-                .count()
-                >= 2,
-            "every streaming start must clear last_error"
+            production.contains("// Clear a stale error so a new stream starts"),
+            "the shared streaming start must clear last_error"
         );
     }
 
@@ -16126,40 +16377,6 @@ mod tests {
         })
         .expect("status must flip to saved after the background finalization");
         assert!(app.stop_finalizing.is_none());
-    }
-
-    #[test]
-    #[cfg(target_os = "windows")]
-    fn a_stream_start_needs_its_own_capture_feed() {
-        assert!(
-            stream_needs_capture_feed(false, false),
-            "a lone stream must start a capture, or it never gets a first frame"
-        );
-        assert!(
-            !stream_needs_capture_feed(true, false),
-            "a running feed is reused, not opened twice"
-        );
-        assert!(
-            !stream_needs_capture_feed(false, true),
-            "a recording already feeds the session"
-        );
-    }
-
-    #[test]
-    #[cfg(target_os = "windows")]
-    fn a_recording_stop_keeps_the_feed_only_for_a_running_stream() {
-        assert!(
-            stream_keeps_capture_feed(true, true),
-            "the stream still needs the frames"
-        );
-        assert!(
-            !stream_keeps_capture_feed(true, false),
-            "a stopped stream must not keep the capture running"
-        );
-        assert!(
-            !stream_keeps_capture_feed(false, true),
-            "the recording owned the feed; it ends with the recording"
-        );
     }
 
     #[test]
@@ -18109,6 +18326,91 @@ mod tests {
 
     #[test]
     #[cfg(target_os = "windows")]
+    fn a_stream_films_the_scene_window_before_the_record_view_picks() {
+        use CaptureChoice::*;
+        assert_eq!(
+            capture_choice(true, true, true, true, true),
+            Some(SceneGame),
+            "the scene's capture is what the Live picture shows"
+        );
+        assert_eq!(capture_choice(false, true, true, true, true), Some(Window));
+        assert_eq!(
+            capture_choice(false, false, true, true, true),
+            Some(Monitor)
+        );
+        assert_eq!(
+            capture_choice(false, false, false, true, true),
+            Some(GamePick)
+        );
+        assert_eq!(
+            capture_choice(false, false, false, false, true),
+            Some(Camera)
+        );
+        assert_eq!(
+            capture_choice(false, false, false, false, false),
+            None,
+            "no source means no feed, not a game-only fallback"
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn every_stream_source_kind_starts_a_feed() {
+        // A missing arm leaves that source without a first frame, and the
+        // stream stays empty until the no-frame timeout ends it.
+        let source = gui_source();
+        let production = source
+            .split_once("#[cfg(test)]")
+            .map(|(head, _)| head)
+            .unwrap_or(&source);
+        assert!(production.contains("self.stream_capture_target()"));
+        for call in [
+            "self.start_game_feed(window, false)",
+            "self.start_window_stream_feed(window)",
+            "self.start_monitor_stream_feed(monitor)",
+            "self.start_camera_stream_feed(device)",
+        ] {
+            assert!(production.contains(call), "the stream must start {call}");
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn a_windows_session_turns_the_audio_branch_on() {
+        let mut app = RivuletApp::default();
+        assert!(
+            !app.engine.audio_enabled(),
+            "the engine starts without an audio branch"
+        );
+
+        app.start_windows_audio();
+
+        assert!(
+            app.engine.audio_enabled(),
+            "the session must build its audio branch, or it records silence"
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn every_windows_start_turns_audio_on() {
+        // Window, monitor, camera and game-capture recordings, plus the stream
+        // start. A start path that forgets the call records silence, and no
+        // build error catches that.
+        let source = gui_source();
+        let production = source
+            .split_once("#[cfg(test)]")
+            .map(|(head, _)| head)
+            .unwrap_or(&source);
+        assert_eq!(
+            production.matches("self.start_windows_audio();").count(),
+            5,
+            "every recording and stream start on Windows must enable audio"
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
     fn a_full_capture_slot_drops_the_frame_and_keeps_the_feed_alive() {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let frame = |width| rivulet_core::GameCaptureFrame {
@@ -18143,6 +18445,44 @@ mod tests {
             1,
             "a closed slot is not a drop"
         );
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn the_capture_slot_absorbs_two_frames() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(CAPTURE_SLOT_FRAMES);
+        let frame = |width| rivulet_core::GameCaptureFrame {
+            data: vec![0u8; 64],
+            width,
+            height: 1,
+        };
+        let dropped = AtomicU64::new(0);
+
+        assert!(forward_capture_frame(&tx, frame(1), &dropped));
+        assert!(forward_capture_frame(&tx, frame(2), &dropped));
+        assert_eq!(
+            dropped.load(Ordering::Relaxed),
+            0,
+            "two frames in flight are the reserve for a late worker"
+        );
+        assert!(forward_capture_frame(&tx, frame(3), &dropped));
+        assert_eq!(
+            dropped.load(Ordering::Relaxed),
+            1,
+            "a third frame is dropped, not queued"
+        );
+        assert_eq!(rx.try_recv().expect("first frame").width, 1);
+        assert_eq!(rx.try_recv().expect("second frame").width, 2);
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn the_capture_interval_follows_the_preset() {
+        // 1/60 s and 1/30 s, with the rounding of `from_secs_f64` allowed.
+        assert!(capture_interval(60).as_nanos().abs_diff(16_666_667) <= 1);
+        assert!(capture_interval(30).as_nanos().abs_diff(33_333_333) <= 1);
+        // A preset without a rate must not turn into an infinite interval.
+        assert_eq!(capture_interval(0).as_secs(), 1);
     }
 
     #[test]

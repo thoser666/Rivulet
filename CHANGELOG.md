@@ -1,5 +1,24 @@
 ## [Unreleased]
 
+- fix(gui): **a stream from a monitor, a window or a camera now sends picture.**
+  Only a game capture opened its feed, so a stream of another source stayed
+  empty. The stream start now picks the source by the recording's order (the
+  scene's game window, then the Record view's window, monitor, game and camera
+  picks) and runs it through the same worker, slot and drop count as a
+  recording of that source.
+- fix(gui): **a Windows recording and a stream now carry sound.** Windows has
+  no `capture_system`/`capture_mic` switch like Linux; its audio comes from the
+  WASAPI captures of the routed mixer sources. Only the Linux and macOS start
+  paths enabled the engine's audio branch, so on Windows those captures ran and
+  every frame was dropped: the MP4 and the ingest had a video track and nothing
+  else. Every recording and stream start now enables audio and starts the
+  routed sources right away.
+- feat(gui): **the game capture runs at the preset's frame rate.** Windows
+  Graphics Capture delivered every frame the window produced, so a 144 Hz game
+  with a 60 fps preset filled the hand-over with frames the encoder could not
+  use. The capture now keeps the preset's frame interval, and the hand-over
+  slot holds two frames instead of one, so a worker that finishes a frame late
+  no longer drops the next one. The stop log counts the drops that remain.
 - fix(gui): **a stream started without a recording now sends picture.** The
   engine builds its streaming pipeline from the first video frame, and the only
   producer was the recording path: a stream-only session connected nowhere, the
@@ -12,7 +31,7 @@
   went.** The capture worker now measures the capture wait, the composition and
   the encoder push per frame, and the stop log line reports them as
   milliseconds per frame next to the achieved frame rate, and counts the
-  capture frames the one-frame slot dropped, so a worker that falls behind the
+  capture frames the hand-over slot dropped, so a worker that falls behind the
   game shows up in the line. A low frame rate is then explainable from the log
   instead of guesswork, and a paused recording counts its skipped frames
   separately.
