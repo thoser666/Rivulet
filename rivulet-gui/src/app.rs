@@ -2596,6 +2596,10 @@ pub struct RivuletApp {
     // Platform-agnostic recording flag (used by camera + game capture)
     #[serde(skip)]
     is_aux_recording: bool,
+    /// A stream started the capture feed. A recording keeps the feed alive
+    /// after the stream stops, a lone stream ends it. Not persisted.
+    #[serde(skip)]
+    stream_feed: bool,
 }
 
 /// Subset of the observable app state used to broadcast OBS WebSocket events
@@ -3185,6 +3189,7 @@ impl Default for RivuletApp {
             game_feed: None,
             game_capture_handle: None,
             use_game_capture: false,
+            stream_feed: false,
             is_aux_recording: false,
         }
     }
@@ -3673,6 +3678,9 @@ struct GameFeedInputs {
 #[derive(Clone, Copy, Debug, Default)]
 struct FeedTimings {
     frames: u64,
+    /// Frames the one-frame slot dropped because the worker had not taken the
+    /// previous one: the worker is behind the capture.
+    dropped: u64,
     paused_frames: u64,
     /// Time blocked in `recv_timeout` waiting for the next capture frame.
     capture_wait: std::time::Duration,
@@ -3700,15 +3708,35 @@ impl FeedTimings {
             0.0
         };
         format!(
-            "frames={} paused={} span={span_secs:.2}s fps={fps:.1} per-frame ms: \
+            "frames={} dropped={} paused={} span={span_secs:.2}s fps={fps:.1} per-frame ms: \
              capture_wait={:.1} compose={:.1} push={:.1}",
             self.frames,
+            self.dropped,
             self.paused_frames,
             per_frame(self.capture_wait),
             per_frame(self.compose),
             per_frame(self.push)
         )
     }
+}
+
+/// Whether a stream start must open its own capture feed.
+///
+/// A running feed already pushes every frame into the shared pipeline, and a
+/// recording owns its feed. Anything else would leave the stream without a
+/// first frame, and the engine builds its pipeline only from one.
+#[cfg(target_os = "windows")]
+fn stream_needs_capture_feed(has_feed: bool, recording_active: bool) -> bool {
+    !has_feed && !recording_active
+}
+
+/// Whether a stream keeps the capture feed after a recording stops.
+///
+/// The feed is shared: ending a recording must not cut the stream's picture,
+/// and a stream that already stopped must not keep the capture running.
+#[cfg(target_os = "windows")]
+fn stream_keeps_capture_feed(stream_feed: bool, streaming: bool) -> bool {
+    stream_feed && streaming
 }
 
 /// Hand one capture frame to the feed slot without ever blocking.
@@ -3722,9 +3750,14 @@ impl FeedTimings {
 fn forward_capture_frame(
     tx: &std::sync::mpsc::SyncSender<rivulet_core::GameCaptureFrame>,
     frame: rivulet_core::GameCaptureFrame,
+    dropped: &AtomicU64,
 ) -> bool {
     match tx.try_send(frame) {
-        Ok(()) | Err(std::sync::mpsc::TrySendError::Full(_)) => true,
+        Ok(()) => true,
+        Err(std::sync::mpsc::TrySendError::Full(_)) => {
+            dropped.fetch_add(1, Ordering::Relaxed);
+            true
+        }
         Err(std::sync::mpsc::TrySendError::Disconnected(_)) => false,
     }
 }
@@ -3755,6 +3788,8 @@ struct GameCaptureFeed {
     last_frame_at: Arc<Mutex<Option<Instant>>>,
     error: Arc<Mutex<Option<String>>>,
     inputs: Arc<Mutex<GameFeedInputs>>,
+    /// Capture frames the slot dropped; the capture thread counts them.
+    dropped: Arc<AtomicU64>,
     inputs_published_at: Option<Instant>,
     /// The worker returns its timings when it exits; `Drop` logs them.
     join: Option<thread::JoinHandle<FeedTimings>>,
@@ -3767,6 +3802,7 @@ impl GameCaptureFeed {
         frames: std::sync::mpsc::Receiver<rivulet_core::GameCaptureFrame>,
         inputs: GameFeedInputs,
         paused: bool,
+        dropped: Arc<AtomicU64>,
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let paused_state = Arc::new(AtomicBool::new(paused));
@@ -3861,6 +3897,7 @@ impl GameCaptureFeed {
             last_frame_at,
             error,
             inputs,
+            dropped,
             inputs_published_at: None,
             join: Some(join),
         }
@@ -3930,11 +3967,12 @@ impl Drop for GameCaptureFeed {
         self.stop.store(true, Ordering::Relaxed);
         // The worker is joined, so the split is complete: log where a frame
         // rate below the capture rate went.
-        let timings = self
+        let mut timings = self
             .join
             .take()
             .and_then(|join| join.join().ok())
             .unwrap_or_default();
+        timings.dropped = self.dropped.load(Ordering::Relaxed);
         if timings.frames > 0 {
             tracing::info!("Game capture feed stopped: {}", timings.log_line());
         }
@@ -4162,9 +4200,22 @@ impl RivuletApp {
         self.engine.start_local_recording(path.clone());
 
         self.is_aux_recording = true;
+        self.start_game_feed(game_window, allow_vulkan_layer);
+    }
+
+    /// Start the capture feed on `game_window`, unless one already runs.
+    ///
+    /// The feed owns the frames for a recording and a stream alike, so a second
+    /// start reuses the running one instead of opening another capture.
+    #[cfg(target_os = "windows")]
+    fn start_game_feed(&mut self, game_window: rivulet_core::GameWindow, allow_vulkan_layer: bool) {
         self.last_error = None;
         self.record_started = Instant::now();
         self.last_frame_at = None;
+
+        if self.game_feed.is_some() {
+            return;
+        }
 
         let fps = self.selected_preset.effective_fps(30);
 
@@ -4174,6 +4225,9 @@ impl RivuletApp {
         let layer = allow_vulkan_layer
             .then(|| rivulet_core::game_capture::start_vulkan_layer_capture(fps))
             .flatten();
+        // The capture thread counts what the slot dropped, so the stop log can
+        // say whether the worker kept up with the game.
+        let dropped = Arc::new(AtomicU64::new(0));
         let frames = if let Some((rx, handle)) = layer {
             // Preferred backend: frames arrive through the layer's shared
             // memory channel; the capture worker below feeds the encoder.
@@ -4200,6 +4254,7 @@ impl RivuletApp {
 
             // Adapter thread: re-wrap the WGC RawFrame into a
             // GameCaptureFrame for the aux-recording drain.
+            let dropped_by_slot = dropped.clone();
             thread::spawn(move || {
                 while let Ok(raw) = raw_rx.recv() {
                     let frame = rivulet_core::GameCaptureFrame {
@@ -4211,7 +4266,7 @@ impl RivuletApp {
                     // frame yet; the next capture frame follows in ~25 ms, so
                     // drop this one instead of queueing memory up. A closed
                     // slot means the session ended.
-                    if !forward_capture_frame(&frame_tx, frame) {
+                    if !forward_capture_frame(&frame_tx, frame, &dropped_by_slot) {
                         break;
                     }
                 }
@@ -4257,7 +4312,46 @@ impl RivuletApp {
                 generation: 0,
             },
             self.is_paused,
+            dropped,
         ));
+    }
+
+    /// Start the capture feed for a stream that has no recording.
+    ///
+    /// The engine builds its pipeline from the first video frame, so a stream
+    /// without a capture source would never connect. The feed follows the
+    /// recording rule: the scene's capture source first, the Record view's game
+    /// pick as the fallback.
+    #[cfg(target_os = "windows")]
+    fn start_stream_capture(&mut self) {
+        if !stream_needs_capture_feed(self.game_feed.is_some(), self.is_recording_active()) {
+            return;
+        }
+        let Some(window) = self.recording_game_window() else {
+            return;
+        };
+        self.stream_feed = true;
+        self.start_game_feed(window, false);
+    }
+
+    /// End the capture feed a stream started, before its pipeline goes away.
+    #[cfg(target_os = "windows")]
+    fn stop_stream_feed(&mut self) {
+        if let Some(signal) = &self.stop_signal {
+            signal.store(true, Ordering::SeqCst);
+        }
+        self.stop_signal = None;
+        self.game_feed = None;
+        self.game_capture_rx = None;
+        self.game_capture_handle = None;
+        self.capture_backend = None;
+        self.stream_feed = false;
+    }
+
+    /// The same stop on the platforms that have no capture feed.
+    #[cfg(not(target_os = "windows"))]
+    fn stop_stream_feed(&mut self) {
+        self.stream_feed = false;
     }
 
     #[cfg(target_os = "windows")]
@@ -4267,17 +4361,22 @@ impl RivuletApp {
             signal.store(true, Ordering::SeqCst);
         }
         self.is_windows_recording = false;
-        // The capture worker must be gone before the teardown pushes EOS: it
-        // holds its own pipeline handle and would otherwise keep pushing into
-        // a session that is finalizing.
-        self.game_feed = None;
+        // A stream that started the feed keeps it: its pipeline still needs
+        // the frames. Without one the worker must be gone before the teardown
+        // pushes EOS, because it would keep pushing into a finalizing session.
+        let kept_by_stream =
+            stream_keeps_capture_feed(self.stream_feed, self.engine.is_streaming())
+                && self.game_feed.is_some();
         // A game-capture session is an aux recording: its frames arrive from
         // the capture worker, so the stop has to end that state too, or the UI
         // keeps reporting a recording that no longer runs.
         self.is_aux_recording = false;
-        self.game_capture_rx = None;
-        self.game_capture_handle = None;
-        self.capture_backend = None;
+        if !kept_by_stream {
+            self.game_feed = None;
+            self.game_capture_rx = None;
+            self.game_capture_handle = None;
+            self.capture_backend = None;
+        }
         // Teardown runs on a background thread (never freezes the UI); the
         // "finalizing…" → "Recording saved." status is driven by
         // begin_background_stop/poll_stop_finalization.
@@ -4959,6 +5058,15 @@ impl RivuletApp {
     /// an active engine session.
     fn stop_streaming_session(&mut self) {
         let end_session = self.engine.is_recording() && !self.engine.is_dual_output();
+        // A lone stream started its capture feed; end it before the pipeline
+        // goes away so the worker is joined and logs its timings. A running
+        // recording keeps the feed.
+        if self.stream_feed && !self.is_recording_active() {
+            self.stop_stream_feed();
+        }
+        // The stream is over either way; only a running recording keeps the
+        // feed it now owns.
+        self.stream_feed = false;
         self.engine.set_stream_settings(None);
         if end_session {
             self.begin_background_stop();
@@ -10044,6 +10152,8 @@ impl RivuletApp {
                     self.apply_ndi_output();
                     self.apply_restream_targets();
                     self.engine.start_streaming();
+                    #[cfg(target_os = "windows")]
+                    self.start_stream_capture();
                     let active = self.engine.is_streaming();
                     self.obs_ws_last_public_state = Some(self.obs_ws_public_state());
                     if active {
@@ -11417,6 +11527,8 @@ impl RivuletApp {
                 self.apply_ndi_output();
                 self.apply_restream_targets();
                 self.engine.start_streaming();
+                #[cfg(target_os = "windows")]
+                self.start_stream_capture();
                 self.stream_status_message = Some(self.tr("stream_status_connecting").to_owned());
             }
         }
@@ -12198,7 +12310,7 @@ impl eframe::App for RivuletApp {
         }
 
         // ── Aux recording drain (camera / game capture) ─────────────
-        if self.is_aux_recording {
+        if self.is_aux_recording || self.stream_feed {
             let paused = self.is_paused;
             // Drain camera frames
             if let Some(rx) = &self.camera_rx {
@@ -12262,7 +12374,13 @@ impl eframe::App for RivuletApp {
             }
             if let Some(err) = feed_error {
                 self.last_error = Some(err);
-                self.stop_windows_recording();
+                if self.stream_feed && !self.is_recording_active() {
+                    // The stream has no other frame source: end it with the
+                    // capture instead of leaving an empty pipeline online.
+                    self.stop_streaming_session();
+                } else {
+                    self.stop_windows_recording();
+                }
             }
             // Update overlay
             if self.show_overlay && !paused {
@@ -12278,7 +12396,11 @@ impl eframe::App for RivuletApp {
             ) {
                 let secs = self.no_frame_timeout.as_secs();
                 self.last_error = Some(self.tr_fmt("recording_no_frames", &[secs.to_string()]));
-                self.stop_aux_recording();
+                if self.stream_feed && !self.is_recording_active() {
+                    self.stop_streaming_session();
+                } else {
+                    self.stop_aux_recording();
+                }
             }
             // Surface engine errors
             if let Some(err) = self.engine.take_error() {
@@ -16007,6 +16129,85 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "windows")]
+    fn a_stream_start_needs_its_own_capture_feed() {
+        assert!(
+            stream_needs_capture_feed(false, false),
+            "a lone stream must start a capture, or it never gets a first frame"
+        );
+        assert!(
+            !stream_needs_capture_feed(true, false),
+            "a running feed is reused, not opened twice"
+        );
+        assert!(
+            !stream_needs_capture_feed(false, true),
+            "a recording already feeds the session"
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn a_recording_stop_keeps_the_feed_only_for_a_running_stream() {
+        assert!(
+            stream_keeps_capture_feed(true, true),
+            "the stream still needs the frames"
+        );
+        assert!(
+            !stream_keeps_capture_feed(true, false),
+            "a stopped stream must not keep the capture running"
+        );
+        assert!(
+            !stream_keeps_capture_feed(false, true),
+            "the recording owned the feed; it ends with the recording"
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn a_lone_stream_ends_the_capture_feed_it_started() {
+        let mut app = RivuletApp::default();
+        app.engine
+            .set_stream_settings(Some(StreamSettings::twitch("live_123-test")));
+        app.engine.start_streaming();
+        app.stream_feed = true;
+
+        app.stop_streaming_session();
+
+        assert!(!app.stream_feed, "the stream must not keep the feed");
+        assert!(!app.is_aux_recording, "a stream feed is not a recording");
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn a_stream_stop_keeps_the_feed_of_a_running_recording() {
+        let mut app = RivuletApp::default();
+        app.engine
+            .set_stream_settings(Some(StreamSettings::twitch("live_123-test")));
+        let path = std::env::temp_dir().join(format!(
+            "rivulet_gui_stream_feed_{}.mp4",
+            std::process::id()
+        ));
+        // A configured stream plus a local path is the dual session the
+        // recording start builds.
+        app.engine.start_local_recording(path.clone());
+        app.is_windows_recording = true;
+        app.stream_feed = true;
+
+        app.stop_streaming_session();
+
+        assert!(!app.stream_feed, "the stream is over");
+        assert!(
+            app.is_recording_active(),
+            "the recording still needs the frames it owns"
+        );
+        assert!(
+            app.engine.is_recording(),
+            "the recording session still runs"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn stopping_the_stream_keeps_a_dual_recording_session_alive() {
         let mut app = RivuletApp::default();
         app.engine
@@ -17915,11 +18116,14 @@ mod tests {
             width,
             height: 1,
         };
+        let dropped = AtomicU64::new(0);
 
-        assert!(forward_capture_frame(&tx, frame(1)));
+        assert!(forward_capture_frame(&tx, frame(1), &dropped));
         // The worker has not taken the first frame yet. The next one is
-        // dropped instead of queueing memory up; the feed stays alive.
-        assert!(forward_capture_frame(&tx, frame(2)));
+        // dropped instead of queueing memory up; the feed stays alive and the
+        // drop shows in the stop log.
+        assert!(forward_capture_frame(&tx, frame(2), &dropped));
+        assert_eq!(dropped.load(Ordering::Relaxed), 1, "one dropped frame");
         assert_eq!(
             rx.try_recv().expect("the first frame is in flight").width,
             1
@@ -17931,8 +18135,13 @@ mod tests {
 
         drop(rx);
         assert!(
-            !forward_capture_frame(&tx, frame(3)),
+            !forward_capture_frame(&tx, frame(3), &dropped),
             "a closed slot must end the feed instead of blocking"
+        );
+        assert_eq!(
+            dropped.load(Ordering::Relaxed),
+            1,
+            "a closed slot is not a drop"
         );
     }
 
@@ -17941,6 +18150,7 @@ mod tests {
     fn feed_timings_report_the_per_frame_split() {
         let timings = FeedTimings {
             frames: 100,
+            dropped: 7,
             paused_frames: 3,
             capture_wait: std::time::Duration::from_secs_f64(2.0),
             compose: std::time::Duration::from_secs_f64(1.3),
@@ -17950,6 +18160,7 @@ mod tests {
         let line = timings.log_line();
         for field in [
             "frames=100",
+            "dropped=7",
             "paused=3",
             "span=10.00s",
             "fps=10.0",
