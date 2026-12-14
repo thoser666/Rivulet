@@ -8,8 +8,9 @@
 //! The GUI calls [`compose_scene`] once per captured frame, before the frame
 //! reaches the recording/stream engine (both outputs share that pipeline).
 
-use crate::scene_snapshot::texel_sample;
+use crate::scene_snapshot::scale_frame_into;
 use crate::{Crop, Scene, SceneSnapshot, SnapshotFrame, SourceKind, SourceManager, Transform};
+use std::sync::Arc;
 use uuid::Uuid;
 
 /// Output canvas of a composed live frame.
@@ -115,12 +116,17 @@ pub fn compose_scene_with_chat(
     {
         return None;
     }
-    snapshot.attach_frames(&|source_id: Uuid| {
+    // The same live capture fills every capture layer, so the layers share one
+    // frame instead of each copying it on every composed frame.
+    let shared = |frame: &SnapshotFrame| Arc::new(frame.clone());
+    let capture = capture.map(shared);
+    let browser = browser.map(shared);
+    snapshot.attach_shared_frames(&|source_id: Uuid| {
         let source = sources.get_source(source_id)?;
         match &source.kind {
-            SourceKind::Browser => browser.cloned(),
-            SourceKind::Chat => chat.cloned(),
-            kind if accepts_live_capture(kind) => capture.cloned(),
+            SourceKind::Browser => browser.clone(),
+            SourceKind::Chat => chat.map(shared),
+            kind if accepts_live_capture(kind) => capture.clone(),
             _ => None,
         }
     });
@@ -169,115 +175,16 @@ pub fn is_full_frame_capture_scene(scene: &Scene, sources: &SourceManager) -> bo
 
 /// Scale one capture frame onto the live canvas.
 ///
-/// Bilinear interpolation separates into a horizontal and a vertical pass, so
-/// the canvas costs two filtered rows per output row instead of a four-texel
-/// sample per pixel. The sampling positions come from [`texel_sample`], the same
-/// rule the general rasterizer uses; the horizontal pass rounds its filtered row
-/// to 8 bits, so a scaled picture may differ from the per-pixel path by a
-/// rounding level. A capture that already matches the canvas is copied row for
-/// row.
+/// The separable scale lives in [`scale_frame_into`], which also paints the
+/// bottom-most full-canvas capture of a general composition, so the shortcut
+/// and the rasterizer cannot drift apart.
 fn scale_onto_canvas(capture: &SnapshotFrame) -> ComposedFrame {
-    let canvas_width = LIVE_CANVAS_WIDTH;
-    let canvas_height = LIVE_CANVAS_HEIGHT;
-    let row_bytes = canvas_width as usize * 4;
-    let scale_x = canvas_width as f32 / capture.width as f32;
-    let scale_y = canvas_height as f32 / capture.height as f32;
-    // Fixed-point weights (8 fractional bits): a byte-scaled multiply, an add
-    // and a shift per channel, which the compiler vectorizes. `texel_sample`
-    // decides which two texels and how much of the second one.
-    let columns: Vec<Column> = (0..canvas_width)
-        .map(|x| {
-            let sample = texel_sample(capture.width, (x as f32 + 0.5) / scale_x - 0.5);
-            Column {
-                left: sample.first * 4,
-                right: sample.second * 4,
-                right_weight: fixed_weight(sample.weight),
-            }
-        })
-        .collect();
-    // The two horizontally filtered capture rows the current output row lies
-    // between. Neighbouring output rows share one, so each capture row is
-    // filtered once or twice, never once per output pixel row.
-    let mut upper = vec![0u8; row_bytes];
-    let mut lower = vec![0u8; row_bytes];
-    let mut upper_index = usize::MAX;
-    let mut lower_index = usize::MAX;
-    let mut rgba = vec![0u8; row_bytes * canvas_height as usize];
-    for y in 0..canvas_height {
-        let row = texel_sample(capture.height, (y as f32 + 0.5) / scale_y - 0.5);
-        if upper_index != row.first && lower_index == row.first {
-            std::mem::swap(&mut upper, &mut lower);
-            std::mem::swap(&mut upper_index, &mut lower_index);
-        }
-        if upper_index != row.first {
-            filter_capture_row(capture, &columns, row.first, &mut upper);
-            upper_index = row.first;
-        }
-        if lower_index != row.second {
-            filter_capture_row(capture, &columns, row.second, &mut lower);
-            lower_index = row.second;
-        }
-        let start = y as usize * row_bytes;
-        let destination = &mut rgba[start..start + row_bytes];
-        let weight = fixed_weight(row.weight);
-        for ((pixel, above), below) in destination
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .zip(upper.as_chunks::<4>().0)
-            .zip(lower.as_chunks::<4>().0)
-        {
-            for channel in 0..4 {
-                pixel[channel] = mix(above[channel], below[channel], weight);
-            }
-        }
-    }
+    let mut rgba = vec![0u8; (LIVE_CANVAS_WIDTH * LIVE_CANVAS_HEIGHT * 4) as usize];
+    scale_frame_into(capture, LIVE_CANVAS_WIDTH, LIVE_CANVAS_HEIGHT, &mut rgba);
     ComposedFrame {
-        width: canvas_width,
-        height: canvas_height,
+        width: LIVE_CANVAS_WIDTH,
+        height: LIVE_CANVAS_HEIGHT,
         rgba,
-    }
-}
-
-/// One canvas column of the direct scale: the two capture bytes on that axis
-/// and the fixed-point weight of the second one.
-struct Column {
-    left: usize,
-    right: usize,
-    right_weight: u32,
-}
-
-/// An interpolation weight with 8 fractional bits, rounded to the nearest step.
-fn fixed_weight(weight: f32) -> u32 {
-    ((weight.clamp(0.0, 1.0) * 256.0).round() as u32).min(256)
-}
-
-/// Blend two channel values at a fixed-point weight of `second`.
-fn mix(first: u8, second: u8, second_weight: u32) -> u8 {
-    let sum = first as u32 * (256 - second_weight) + second as u32 * second_weight + 128;
-    (sum >> 8) as u8
-}
-
-/// Filter one capture row horizontally onto the canvas width.
-fn filter_capture_row(
-    capture: &SnapshotFrame,
-    columns: &[Column],
-    source_row: usize,
-    out: &mut [u8],
-) {
-    let row_bytes = capture.width as usize * 4;
-    let row_start = source_row * row_bytes;
-    let row = &capture.rgba[row_start..row_start + row_bytes];
-    for (pixel, column) in out.as_chunks_mut::<4>().0.iter_mut().zip(columns) {
-        let left = &row[column.left..column.left + 4];
-        let right = &row[column.right..column.right + 4];
-        if column.right_weight == 0 {
-            pixel.copy_from_slice(left);
-            continue;
-        }
-        for channel in 0..4 {
-            pixel[channel] = mix(left[channel], right[channel], column.right_weight);
-        }
     }
 }
 

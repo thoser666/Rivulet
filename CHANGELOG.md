@@ -1,5 +1,20 @@
 ## [Unreleased]
 
+- perf(core): **a scene with layers over its game capture no longer pays the
+  per-pixel walk for the capture itself.** The fast separable scale reached
+  only a scene whose single visible layer was one full-canvas capture; a
+  five-layer scene rasterized every layer per canvas pixel instead, which
+  measured 130-160 ms per frame. A five-layer 1080p scene (1440p game capture,
+  webcam, chat and two text layers) composed in 72.9 ms per frame before this
+  change and in 19.5 ms after it, in a release build. `SceneSnapshot` now paints
+  the bottom-most
+  picture layer with that scale when it is one uncropped, unrotated,
+  full-opacity capture across the whole canvas, and the layers above it blend
+  over that picture. Capture layers of one scene also share a single
+  `Arc<SnapshotFrame>` instead of copying the live frame per layer, and a
+  full-opacity tile fills its rectangle row by row. The result is pinned
+  against the pixel walk by
+  `a_full_canvas_capture_at_the_bottom_matches_the_pixel_walk`.
 - fix(gui): **a stream from a monitor, a window or a camera now sends picture.**
   Only a game capture opened its feed, so a stream of another source stayed
   empty. The stream start now picks the source by the recording's order (the

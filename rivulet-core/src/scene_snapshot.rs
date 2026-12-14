@@ -1,4 +1,5 @@
 use crate::{Crop, Scene, SourceKind, SourceManager, Transform};
+use std::sync::Arc;
 use uuid::Uuid;
 
 /// Virtual canvas used by the scene editor and snapshot export.
@@ -206,7 +207,11 @@ pub struct SnapshotLayer {
     /// larger values land on top.
     pub z_order: i32,
     /// Native source pixels supplied by a renderer, if available.
-    pub frame: Option<SnapshotFrame>,
+    ///
+    /// Shared rather than owned: one live capture feeds several layers of a
+    /// scene, and a copy per layer would mean a full-frame memory copy for
+    /// every one of them on every composed frame.
+    pub frame: Option<Arc<SnapshotFrame>>,
 }
 
 /// A deterministic representation of the current scene composition.
@@ -297,12 +302,30 @@ impl SceneSnapshot {
     /// The frame is validated against the layer's crop: `crop` dims reference
     /// source pixels, so an out-of-bounds crop yields a frame that samples
     /// only the visible region during rendering.
+    ///
+    /// Every layer gets its own frame, so a caller that hands the same live
+    /// capture to several layers copies it per layer. Callers in the live path
+    /// use [`SceneSnapshot::attach_shared_frames`] instead.
     pub fn attach_frames(&mut self, frame_of: &dyn Fn(Uuid) -> Option<SnapshotFrame>) {
+        self.attach_shared_frames(&|source_id| frame_of(source_id).map(Arc::new));
+    }
+
+    /// Attach native frames that several layers can share.
+    ///
+    /// A live capture fills every capture layer of a scene with the same
+    /// pixels, so the caller builds the frame once and hands out clones of the
+    /// [`Arc`] instead of a full copy per layer. A layer with a crop still gets
+    /// its own cropped copy, because the crop changes the sampled region.
+    pub fn attach_shared_frames(&mut self, frame_of: &dyn Fn(Uuid) -> Option<Arc<SnapshotFrame>>) {
         for layer in &mut self.layers {
             let Some(mut frame) = frame_of(layer.source_id) else {
                 continue;
             };
-            clamp_frame_to_crop(&mut frame, layer.crop);
+            // Only a crop needs its own pixels; without one the layer keeps
+            // the shared frame, so `make_mut` must not run first.
+            if layer.crop != Crop::default() {
+                clamp_frame_to_crop(Arc::make_mut(&mut frame), layer.crop);
+            }
             if frame.width == 0 || frame.height == 0 {
                 continue;
             }
@@ -316,14 +339,69 @@ impl SceneSnapshot {
     /// content (scaled, cropped, and rotated inside the bounding box of their
     /// rotated rect, then alpha-blended); layers without a frame fall back to a
     /// stable source-kind color so the layout stays legible.
+    ///
+    /// The bottom-most picture layer is painted by the separable scale of
+    /// [`scale_frame_into`] when it is one full-canvas capture: that layer is
+    /// the whole picture there, and one filtered row per output row is much
+    /// cheaper than a four-texel sample per canvas pixel.
     pub fn render_rgba(&self) -> Vec<u8> {
         let pixel_count = self.width as usize * self.height as usize;
         let mut pixels = vec![0u8; pixel_count * 4];
-        for pixel in pixels.as_chunks_mut::<4>().0 {
-            pixel.copy_from_slice(&[18, 22, 29, 255]);
-        }
+        let base = self.base_full_frame_capture();
+        let first = match base {
+            Some((index, frame)) => {
+                scale_frame_into(frame, self.width, self.height, &mut pixels);
+                index + 1
+            }
+            None => {
+                fill_canvas_background(&mut pixels);
+                0
+            }
+        };
+        self.paint_layers(&mut pixels, first);
+        pixels
+    }
 
-        for layer in &self.layers {
+    /// The bottom-most picture layer, when it is one opaque capture across the
+    /// whole canvas.
+    ///
+    /// Layers before it (audio layers) paint nothing, so [`Self::render_rgba`]
+    /// can start the canvas with that capture and walk the layers above it.
+    /// Every deviation keeps the per-pixel rasterizer: a placed, cropped,
+    /// rotated or faded layer, a layer that is not a capture, and a capture
+    /// that does not sit on exactly `0, 0 .. width, height` (the scale samples
+    /// the frame across that rect, so a larger or shifted rect would land the
+    /// picture elsewhere).
+    fn base_full_frame_capture(&self) -> Option<(usize, &SnapshotFrame)> {
+        let (index, layer) = self
+            .layers
+            .iter()
+            .enumerate()
+            .find(|(_, layer)| !matches!(layer.kind, SourceKind::Audio))?;
+        let frame = layer.frame.as_deref()?;
+        if !matches!(
+            layer.kind,
+            SourceKind::ScreenCapture | SourceKind::GameCapture | SourceKind::Webcam
+        ) {
+            return None;
+        }
+        let transform = &layer.transform;
+        if layer.crop != Crop::default() || transform.rotation != 0.0 || transform.opacity < 1.0 {
+            return None;
+        }
+        if transform.x != 0.0
+            || transform.y != 0.0
+            || transform.width != self.width as f32
+            || transform.height != self.height as f32
+        {
+            return None;
+        }
+        Some((index, frame))
+    }
+
+    /// Paint the layers from `first` upwards onto `pixels`.
+    fn paint_layers(&self, pixels: &mut [u8], first: usize) {
+        for layer in &self.layers[first..] {
             // An audio layer has no picture: painting its tile would cover the
             // program with a placed box where the sound actually is.
             if matches!(layer.kind, SourceKind::Audio) {
@@ -331,7 +409,7 @@ impl SceneSnapshot {
             }
             match &layer.frame {
                 Some(frame) => {
-                    rasterize_frame(self.width, self.height, &mut pixels, layer, frame);
+                    rasterize_frame(self.width, self.height, pixels, layer, frame);
                 }
                 None => {
                     let bounds = layer_bounds(&layer.transform, self.width, self.height);
@@ -340,7 +418,19 @@ impl SceneSnapshot {
                     }
                     let color = layer_tile_color(&layer.kind);
                     let alpha = layer.transform.opacity.clamp(0.0, 1.0);
-                    if layer.transform.rotation == 0.0 {
+                    if layer.transform.rotation == 0.0 && alpha >= 1.0 {
+                        // A full-opacity tile replaces the pixels under it, so
+                        // the rectangle is filled row by row instead of a
+                        // float blend per pixel.
+                        let rgba = [color[0], color[1], color[2], 255];
+                        for y in bounds.y0..bounds.y1 {
+                            let start = ((y * self.width + bounds.x0) * 4) as usize;
+                            let end = ((y * self.width + bounds.x1) * 4) as usize;
+                            for pixel in pixels[start..end].as_chunks_mut::<4>().0 {
+                                pixel.copy_from_slice(&rgba);
+                            }
+                        }
+                    } else if layer.transform.rotation == 0.0 {
                         for y in bounds.y0..bounds.y1 {
                             for x in bounds.x0..bounds.x1 {
                                 let offset = ((y * self.width + x) * 4) as usize;
@@ -348,12 +438,136 @@ impl SceneSnapshot {
                             }
                         }
                     } else {
-                        paint_rotated_tile(self.width, &mut pixels, layer, bounds, color, alpha);
+                        paint_rotated_tile(self.width, pixels, layer, bounds, color, alpha);
                     }
                 }
             }
         }
-        pixels
+    }
+}
+
+/// Fill a canvas with the background every composition starts from.
+fn fill_canvas_background(pixels: &mut [u8]) {
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        pixel.copy_from_slice(&[18, 22, 29, 255]);
+    }
+}
+
+/// Scale one capture frame onto a canvas of `canvas_width` x `canvas_height`.
+///
+/// Bilinear interpolation separates into a horizontal and a vertical pass, so
+/// the canvas costs two filtered rows per output row instead of a four-texel
+/// sample per pixel. The sampling positions come from [`texel_sample`], the same
+/// rule the general rasterizer uses; the horizontal pass rounds its filtered row
+/// to 8 bits, so a scaled picture may differ from the per-pixel path by a
+/// rounding level. A capture that already matches the canvas is copied row for
+/// row.
+///
+/// Shared with the live compositor's direct scale of a lone full-frame capture,
+/// so the shortcut and the bottom-layer fast path cannot disagree.
+pub(crate) fn scale_frame_into(
+    capture: &SnapshotFrame,
+    canvas_width: u32,
+    canvas_height: u32,
+    out: &mut [u8],
+) {
+    let row_bytes = canvas_width as usize * 4;
+    if capture.width == canvas_width && capture.height == canvas_height {
+        out.copy_from_slice(&capture.rgba);
+        return;
+    }
+    let scale_x = canvas_width as f32 / capture.width as f32;
+    let scale_y = canvas_height as f32 / capture.height as f32;
+    // Fixed-point weights (8 fractional bits): a byte-scaled multiply, an add
+    // and a shift per channel, which the compiler vectorizes. `texel_sample`
+    // decides which two texels and how much of the second one.
+    let columns: Vec<Column> = (0..canvas_width)
+        .map(|x| {
+            let sample = texel_sample(capture.width, (x as f32 + 0.5) / scale_x - 0.5);
+            Column {
+                left: sample.first * 4,
+                right: sample.second * 4,
+                right_weight: fixed_weight(sample.weight),
+            }
+        })
+        .collect();
+    // The two horizontally filtered capture rows the current output row lies
+    // between. Neighbouring output rows share one, so each capture row is
+    // filtered once or twice, never once per output pixel row.
+    let mut upper = vec![0u8; row_bytes];
+    let mut lower = vec![0u8; row_bytes];
+    let mut upper_index = usize::MAX;
+    let mut lower_index = usize::MAX;
+    for y in 0..canvas_height {
+        let row = texel_sample(capture.height, (y as f32 + 0.5) / scale_y - 0.5);
+        if upper_index != row.first && lower_index == row.first {
+            std::mem::swap(&mut upper, &mut lower);
+            std::mem::swap(&mut upper_index, &mut lower_index);
+        }
+        if upper_index != row.first {
+            filter_capture_row(capture, &columns, row.first, &mut upper);
+            upper_index = row.first;
+        }
+        if lower_index != row.second {
+            filter_capture_row(capture, &columns, row.second, &mut lower);
+            lower_index = row.second;
+        }
+        let start = y as usize * row_bytes;
+        let destination = &mut out[start..start + row_bytes];
+        let weight = fixed_weight(row.weight);
+        for ((pixel, above), below) in destination
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(upper.as_chunks::<4>().0)
+            .zip(lower.as_chunks::<4>().0)
+        {
+            for channel in 0..4 {
+                pixel[channel] = mix(above[channel], below[channel], weight);
+            }
+        }
+    }
+}
+
+/// One canvas column of the direct scale: the two capture bytes on that axis
+/// and the fixed-point weight of the second one.
+struct Column {
+    left: usize,
+    right: usize,
+    right_weight: u32,
+}
+
+/// An interpolation weight with 8 fractional bits, rounded to the nearest step.
+fn fixed_weight(weight: f32) -> u32 {
+    ((weight.clamp(0.0, 1.0) * 256.0).round() as u32).min(256)
+}
+
+/// Blend two channel values at a fixed-point weight of `second`.
+fn mix(first: u8, second: u8, second_weight: u32) -> u8 {
+    let sum = first as u32 * (256 - second_weight) + second as u32 * second_weight + 128;
+    (sum >> 8) as u8
+}
+
+/// Filter one capture row horizontally onto the canvas width.
+fn filter_capture_row(
+    capture: &SnapshotFrame,
+    columns: &[Column],
+    source_row: usize,
+    out: &mut [u8],
+) {
+    let row_bytes = capture.width as usize * 4;
+    let row_start = source_row * row_bytes;
+    let row = &capture.rgba[row_start..row_start + row_bytes];
+    for (pixel, column) in out.as_chunks_mut::<4>().0.iter_mut().zip(columns) {
+        let left = &row[column.left..column.left + 4];
+        let right = &row[column.right..column.right + 4];
+        if column.right_weight == 0 {
+            pixel.copy_from_slice(left);
+            continue;
+        }
+        for channel in 0..4 {
+            pixel[channel] = mix(left[channel], right[channel], column.right_weight);
+        }
     }
 }
 
@@ -1165,5 +1379,120 @@ mod tests {
         assert_eq!(&pixels[..4], &[18, 22, 29, 255]);
         let last = pixels.len() - 4;
         assert_eq!(&pixels[last..], &[18, 22, 29, 255]);
+    }
+
+    /// A capture with a distinct colour in each quadrant, so a scaled picture
+    /// shows which corner of the source landed where.
+    fn quadrant_frame(width: u32, height: u32) -> SnapshotFrame {
+        let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                let colour = match (x < width / 2, y < height / 2) {
+                    (true, true) => [255, 0, 0, 255],
+                    (false, true) => [0, 255, 0, 255],
+                    (true, false) => [0, 0, 255, 255],
+                    (false, false) => [255, 255, 255, 255],
+                };
+                rgba.extend_from_slice(&colour);
+            }
+        }
+        SnapshotFrame::new(width, height, rgba).expect("valid frame")
+    }
+
+    #[test]
+    fn a_full_canvas_capture_at_the_bottom_matches_the_pixel_walk() {
+        // The live path puts the game capture at the bottom of the scene. That
+        // layer is the whole picture, so the separable scale paints it and only
+        // the layers above it go through the per-pixel rasterizer. The result
+        // must still be the picture the pixel walk produces.
+        let scene = Scene::new("Live".to_string());
+        let mut sources = SourceManager::new();
+        let game = sources.add_source(Source::new("Game".to_string(), SourceKind::GameCapture));
+        sources.bind_source(game, scene.id, None);
+        let cam = sources.add_source(Source::new("Cam".to_string(), SourceKind::Webcam));
+        sources.bind_source(cam, scene.id, Some(Transform::new(40.0, 30.0, 160.0, 90.0)));
+        let mut snapshot = SceneSnapshot::from_scene(&scene, &sources, "Default", "Default");
+        let capture = quadrant_frame(8, 4);
+        let overlay = SnapshotFrame::new(2, 2, [9, 8, 7, 255].repeat(4)).expect("valid frame");
+        snapshot.attach_shared_frames(&|id| {
+            Some(Arc::new(if id == game {
+                capture.clone()
+            } else {
+                overlay.clone()
+            }))
+        });
+        assert!(
+            snapshot.base_full_frame_capture().is_some(),
+            "a full-canvas capture at the bottom takes the shortcut"
+        );
+
+        let fast = snapshot.render_rgba();
+        let mut general = vec![0u8; fast.len()];
+        fill_canvas_background(&mut general);
+        snapshot.paint_layers(&mut general, 0);
+
+        let mut worst = 0u8;
+        for (shortcut, rasterized) in fast
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(general.as_chunks::<4>().0)
+        {
+            for channel in 0..4 {
+                worst = worst.max(shortcut[channel].abs_diff(rasterized[channel]));
+            }
+        }
+        assert!(
+            worst <= 2,
+            "the bottom-layer shortcut differs by {worst} levels from the pixel walk"
+        );
+    }
+
+    #[test]
+    fn a_capture_that_is_not_the_bottom_layer_keeps_the_pixel_walk() {
+        // A colour layer under the capture is part of the picture only through
+        // the per-pixel walk, so the shortcut must stay off there.
+        let scene = Scene::new("Live".to_string());
+        let mut sources = SourceManager::new();
+        let free = sources.add_source(Source::new("Free".to_string(), SourceKind::GameCapture));
+        sources.bind_source(
+            free,
+            scene.id,
+            Some(Transform::new(10.0, 10.0, 100.0, 100.0)),
+        );
+        let mut snapshot = SceneSnapshot::from_scene(&scene, &sources, "Default", "Default");
+        snapshot.attach_frames(&|_| Some(quadrant_frame(4, 4)));
+        assert!(
+            snapshot.base_full_frame_capture().is_none(),
+            "a placed capture is not the whole canvas"
+        );
+        let pixels = snapshot.render_rgba();
+        assert_eq!(&pixels[..4], &[18, 22, 29, 255], "the background stays");
+        let offset = ((20 * snapshot.width + 20) * 4) as usize;
+        assert_eq!(&pixels[offset..offset + 4], &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn one_shared_frame_reaches_every_capture_layer_without_a_copy() {
+        let scene = Scene::new("Live".to_string());
+        let mut sources = SourceManager::new();
+        let first = sources.add_source(Source::new("A".to_string(), SourceKind::GameCapture));
+        let second = sources.add_source(Source::new("B".to_string(), SourceKind::Webcam));
+        sources.bind_source(first, scene.id, None);
+        sources.bind_source(second, scene.id, Some(Transform::new(0.0, 0.0, 10.0, 10.0)));
+        let mut snapshot = SceneSnapshot::from_scene(&scene, &sources, "Default", "Default");
+        let frame = Arc::new(quadrant_frame(2, 2));
+        let shared = Arc::clone(&frame);
+        snapshot.attach_shared_frames(&|_| Some(Arc::clone(&shared)));
+        let attached: Vec<_> = snapshot
+            .layers
+            .iter()
+            .filter_map(|layer| layer.frame.clone())
+            .collect();
+        assert_eq!(attached.len(), 2, "both layers carry pixels");
+        assert!(
+            attached.iter().all(|layer| Arc::ptr_eq(layer, &frame)),
+            "the layers must share one frame, not a copy each"
+        );
     }
 }
