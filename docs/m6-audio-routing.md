@@ -158,6 +158,8 @@ instead of jumping between two quiet frames. A routed source that stays silent
 is therefore visible before a take starts, and a device that delivers zeros
 reads as silence rather than as a working source. The Linux master VU and the
 per-source bars share `audio_peak_of`, so they cannot disagree about full scale.
+The meter state of a source is dropped with the source in `sync_audio_routing`,
+so adding and removing sources does not grow it.
 
 ### Inline mixers in Record / Stream views
 

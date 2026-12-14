@@ -1988,14 +1988,10 @@ pub struct RivuletApp {
     /// runs, so the status can report what the file actually holds.
     #[serde(skip)]
     recording_check_rx: Option<Receiver<Result<rivulet_core::RecordingCheck, String>>>,
-    /// Peak of the newest audio frame per routed source, written by that
-    /// source's capture thread (bits of an `f32`) and swapped to zero by the
-    /// meter that reads it.
+    /// Meter state per routed source. Pruned with the source in
+    /// `sync_audio_routing`, so a removed source leaves nothing behind.
     #[serde(skip)]
-    audio_source_peaks: std::collections::HashMap<uuid::Uuid, Arc<std::sync::atomic::AtomicU32>>,
-    /// Decayed level per routed source, so a meter falls instead of jumping.
-    #[serde(skip)]
-    audio_source_levels: std::collections::HashMap<uuid::Uuid, f32>,
+    source_levels: std::collections::HashMap<uuid::Uuid, SourceLevel>,
 
     // Windows Fields
     #[cfg(target_os = "windows")]
@@ -2971,8 +2967,7 @@ impl Default for RivuletApp {
             stop_finalizing: None,
             pending_check_path: None,
             recording_check_rx: None,
-            audio_source_peaks: std::collections::HashMap::new(),
-            audio_source_levels: std::collections::HashMap::new(),
+            source_levels: std::collections::HashMap::new(),
 
             #[cfg(target_os = "windows")]
             is_windows_recording: false,
@@ -3287,16 +3282,33 @@ fn audio_peak_of(samples: &[f32]) -> f32 {
         .clamp(0.0, 1.0)
 }
 
+/// Meter state of one routed source: the peak its capture thread publishes and
+/// the level the bar last showed.
+struct SourceLevel {
+    /// Bits of the newest frame's peak, written by the capture thread and
+    /// swapped to zero by the meter.
+    peak: Arc<std::sync::atomic::AtomicU32>,
+    /// Level of the last drawn bar, so a meter falls instead of jumping.
+    shown: f32,
+}
+
+impl SourceLevel {
+    fn new() -> Self {
+        Self {
+            peak: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            shown: 0.0,
+        }
+    }
+}
+
 /// The level a meter shows this frame.
 ///
 /// `raw_peak` is the loudest sample since the previous frame; the previous bar
 /// decays, so a meter that stops receiving peaks falls smoothly instead of
-/// dropping to zero between two quiet frames.
+/// dropping to zero between two quiet frames. `previous` is a stored bar level
+/// and therefore already inside `0..=1`.
 fn meter_level(previous: f32, raw_peak: f32) -> f32 {
-    raw_peak
-        .clamp(0.0, 1.0)
-        .max(previous * 0.86)
-        .clamp(0.0, 1.0)
+    raw_peak.clamp(0.0, 1.0).max(previous * 0.86)
 }
 
 /// Status line for a finished recording's read-back.
@@ -5538,16 +5550,20 @@ impl RivuletApp {
         let checked = self
             .recording_check_rx
             .as_ref()
-            .map(|rx| match rx.try_recv() {
+            .and_then(|rx| match rx.try_recv() {
                 Ok(result) => Some(result),
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     Some(Err("the check did not finish".to_string()))
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => None,
             });
-        if let Some(Some(result)) = checked {
+        if let Some(result) = checked {
             self.recording_check_rx = None;
-            self.record_status = Some(recording_check_text(self.locale, result));
+            // A take that started meanwhile owns the status line: the read-back
+            // of the previous file must not overprint it.
+            if !self.engine.is_recording() {
+                self.record_status = Some(recording_check_text(self.locale, result));
+            }
         }
     }
 
@@ -5573,28 +5589,23 @@ impl RivuletApp {
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     fn audio_source_peak_slot(&mut self, id: uuid::Uuid) -> Arc<std::sync::atomic::AtomicU32> {
         let slot = self
-            .audio_source_peaks
+            .source_levels
             .entry(id)
-            .or_insert_with(|| Arc::new(std::sync::atomic::AtomicU32::new(0)));
-        Arc::clone(slot)
+            .or_insert_with(SourceLevel::new);
+        Arc::clone(&slot.peak)
     }
 
     /// One source's level bar: the peak since the last frame, or a decay of the
     /// previous bar so the meter falls instead of jumping to zero.
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     fn draw_source_level(&mut self, ui: &mut egui::Ui, id: uuid::Uuid) {
-        let raw = self
-            .audio_source_peaks
-            .get(&id)
-            .map(|slot| f32::from_bits(slot.swap(0, Ordering::SeqCst)))
-            .unwrap_or(0.0);
-        let previous = self.audio_source_levels.get(&id).copied().unwrap_or(0.0);
-        let level = meter_level(previous, raw);
-        if level > 0.0 {
-            self.audio_source_levels.insert(id, level);
-        } else {
-            self.audio_source_levels.remove(&id);
-        }
+        let slot = self
+            .source_levels
+            .entry(id)
+            .or_insert_with(SourceLevel::new);
+        let raw = f32::from_bits(slot.peak.swap(0, Ordering::SeqCst));
+        slot.shown = meter_level(slot.shown, raw);
+        let level = slot.shown;
         let label = self.tr("audio_source_level");
         ui.add(egui::ProgressBar::new(level).desired_width(70.0))
             .on_hover_text(label);
@@ -24906,6 +24917,28 @@ mod recording_readback_tests {
             (meter_level(0.2, 0.0) - 0.172).abs() < 0.001,
             "the decay step is fixed"
         );
+    }
+
+    #[test]
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    fn a_removed_source_leaves_no_meter_state_behind() {
+        let mut app = RivuletApp::default();
+        let kept = AudioSource::output_device("Game", "wasapi-out:{0.0.0.00000000}.{abc}");
+        let gone = AudioSource::output_device("Gone", "wasapi-out:{0.0.0.00000000}.{def}");
+        app.audio_sources = vec![kept.clone(), gone.clone()];
+        let _ = app.audio_source_peak_slot(kept.id);
+        let _ = app.audio_source_peak_slot(gone.id);
+        assert_eq!(app.source_levels.len(), 2, "both sources have a meter");
+
+        app.audio_sources.retain(|source| source.id == kept.id);
+        app.sync_audio_routing();
+
+        assert_eq!(
+            app.source_levels.len(),
+            1,
+            "the removed source leaves no meter state behind"
+        );
+        assert!(app.source_levels.contains_key(&kept.id));
     }
 
     #[test]

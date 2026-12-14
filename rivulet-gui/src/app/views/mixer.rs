@@ -9,6 +9,11 @@ impl RivuletApp {
     /// Push the current [`AudioSource`] list into the engine (idempotent --
     /// called on every mixer edit and before every session start).
     pub(crate) fn sync_audio_routing(&mut self) {
+        // Meter state belongs to a source that is still in the mixer: a source
+        // the user removed must not leave its slot behind, so the meter cannot
+        // grow with every added and removed source.
+        self.source_levels
+            .retain(|id, _| self.audio_sources.iter().any(|source| source.id == *id));
         if self.audio_mixer_needs_sync {
             // Only the sources that started go into the engine: a device source
             // whose endpoint is gone must not claim an audio branch, or the
