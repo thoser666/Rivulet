@@ -280,10 +280,12 @@ Each browser source is its own page: two browser layers never share a picture.
 - **One runtime per visible source**: the GUI keeps
   `browser_runtimes: HashMap<Uuid, BrowserRuntime>` with the backend, the
   applied-settings diff state and the preview texture for each browser source
-  that is needed right now (visible browser layers of the composed scene and
-  of the Live/Studio preview scene, plus the source the Scenes panel edits).
-  Backends spawn lazily per source; hiding a layer or deleting the source
-  drops its runtime, which closes that WebView2, and clears its cached frame.
+  that is needed right now: the visible browser layers of the composed active
+  scene and of the Live/Studio preview scene. Backends spawn lazily per
+  source; hiding a layer or deleting the source drops its runtime, which
+  closes that WebView2, and clears its cached frame. The Scenes panel still
+  edits a hidden source's settings; it shows the pending preview until the
+  source is visible again.
 - **Cheap snapshots**: `BrowserSource::latest_frame` is an `Arc<BrowserFrame>`,
   so the capture worker's scene snapshot every 250 ms shares the frame buffer
   instead of copying it.

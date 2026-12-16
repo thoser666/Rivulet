@@ -87,9 +87,11 @@ pub fn compose_scene(
 ///
 /// [`compose_scene`] is this function without a chat frame: a chat layer then
 /// keeps its layout tile, exactly like a capture layer without a capture.
-/// `chat` is the frame [`crate::chat_overlay::render`] builds from the dock's
-/// bounded message list, so the encoder composites the same pixels the Live
-/// picture shows.
+/// `browsers` holds the newest frame of every browser source keyed by its
+/// source id, so each browser layer gets its own source's picture. `chat` is
+/// the frame [`crate::chat_overlay::render`] builds from the dock's bounded
+/// message list, so the encoder composites the same pixels the Live picture
+/// shows.
 pub fn compose_scene_with_chat(
     scene: &Scene,
     sources: &SourceManager,
