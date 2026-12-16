@@ -10,6 +10,7 @@
 
 use crate::scene_snapshot::scale_frame_into;
 use crate::{Crop, Scene, SceneSnapshot, SnapshotFrame, SourceKind, SourceManager, Transform};
+use std::collections::HashMap;
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -62,9 +63,11 @@ pub fn accepts_live_frame(kind: &SourceKind) -> bool {
 
 /// Compose `scene` into one encoded-frame candidate.
 ///
-/// `capture` is the picture the capture pipeline just produced, `browser` the
-/// newest browser-source frame. Frames are attached to the visible layers whose
-/// kind accepts them; layers without a frame keep their layout tile.
+/// `capture` is the picture the capture pipeline just produced, `browsers` the
+/// newest frame of every browser source keyed by its source id, so each
+/// browser layer gets the picture of its own source and never another layer's.
+/// Frames are attached to the visible layers whose kind accepts them; layers
+/// without a frame keep their layout tile.
 ///
 /// Returns `None` when the scene has no visible layer at all. The caller then
 /// keeps the raw capture frame, so a misconfigured scene can never black out a
@@ -75,9 +78,9 @@ pub fn compose_scene(
     collection: &str,
     profile: &str,
     capture: Option<&SnapshotFrame>,
-    browser: Option<&SnapshotFrame>,
+    browsers: &HashMap<Uuid, SnapshotFrame>,
 ) -> Option<ComposedFrame> {
-    compose_scene_with_chat(scene, sources, collection, profile, capture, browser, None)
+    compose_scene_with_chat(scene, sources, collection, profile, capture, browsers, None)
 }
 
 /// Compose a scene with a rendered chat frame for [`SourceKind::Chat`] layers.
@@ -93,7 +96,7 @@ pub fn compose_scene_with_chat(
     collection: &str,
     profile: &str,
     capture: Option<&SnapshotFrame>,
-    browser: Option<&SnapshotFrame>,
+    browsers: &HashMap<Uuid, SnapshotFrame>,
     chat: Option<&SnapshotFrame>,
 ) -> Option<ComposedFrame> {
     // The common recording is one game filling the canvas. That scene has no
@@ -120,11 +123,14 @@ pub fn compose_scene_with_chat(
     // frame instead of each copying it on every composed frame.
     let shared = |frame: &SnapshotFrame| Arc::new(frame.clone());
     let capture = capture.map(shared);
-    let browser = browser.map(shared);
+    let browsers: HashMap<Uuid, Arc<SnapshotFrame>> = browsers
+        .iter()
+        .map(|(source_id, frame)| (*source_id, shared(frame)))
+        .collect();
     snapshot.attach_shared_frames(&|source_id: Uuid| {
         let source = sources.get_source(source_id)?;
         match &source.kind {
-            SourceKind::Browser => browser.clone(),
+            SourceKind::Browser => browsers.get(&source_id).cloned(),
             SourceKind::Chat => chat.map(shared),
             kind if accepts_live_capture(kind) => capture.clone(),
             _ => None,
@@ -192,6 +198,7 @@ fn scale_onto_canvas(capture: &SnapshotFrame) -> ComposedFrame {
 mod tests {
     use super::*;
     use crate::{Crop, Source, Transform};
+    use std::collections::HashMap;
 
     fn scene_with(kind: SourceKind) -> (Scene, SourceManager, Uuid) {
         let scene = Scene::new("Live".to_string());
@@ -238,8 +245,15 @@ mod tests {
     fn composes_the_capture_picture_into_the_output_canvas() {
         let (scene, sources, _) = scene_with(SourceKind::ScreenCapture);
         let capture = solid(2, 2, [200, 10, 10, 255]);
-        let composed = compose_scene(&scene, &sources, "Default", "Default", Some(&capture), None)
-            .expect("scene has a layer");
+        let composed = compose_scene(
+            &scene,
+            &sources,
+            "Default",
+            "Default",
+            Some(&capture),
+            &HashMap::new(),
+        )
+        .expect("scene has a layer");
         assert_eq!(composed.width, LIVE_CANVAS_WIDTH);
         assert_eq!(composed.height, LIVE_CANVAS_HEIGHT);
         assert_eq!(
@@ -283,8 +297,15 @@ mod tests {
         // A 2560x1440 game on the 1920x1080 canvas: the capture fills the whole
         // picture, so each canvas corner carries its own source quadrant.
         let capture = quadrants(2560, 1440);
-        let composed = compose_scene(&scene, &sources, "Default", "Default", Some(&capture), None)
-            .expect("scene has a layer");
+        let composed = compose_scene(
+            &scene,
+            &sources,
+            "Default",
+            "Default",
+            Some(&capture),
+            &HashMap::new(),
+        )
+        .expect("scene has a layer");
         assert_eq!(composed.width, LIVE_CANVAS_WIDTH);
         assert_eq!(composed.height, LIVE_CANVAS_HEIGHT);
         assert_eq!(
@@ -305,8 +326,15 @@ mod tests {
         // the encoder exactly the pixels the capture produced.
         let (scene, sources, _) = scene_with(SourceKind::GameCapture);
         let capture = quadrants(LIVE_CANVAS_WIDTH, LIVE_CANVAS_HEIGHT);
-        let composed = compose_scene(&scene, &sources, "Default", "Default", Some(&capture), None)
-            .expect("scene has a layer");
+        let composed = compose_scene(
+            &scene,
+            &sources,
+            "Default",
+            "Default",
+            Some(&capture),
+            &HashMap::new(),
+        )
+        .expect("scene has a layer");
         assert_eq!(composed.rgba, capture.rgba);
     }
 
@@ -317,8 +345,15 @@ mod tests {
         // picture may differ by a rounding level, never by placement or filter.
         let (scene, sources, _) = scene_with(SourceKind::GameCapture);
         let capture = quadrants(6, 4);
-        let direct = compose_scene(&scene, &sources, "Default", "Default", Some(&capture), None)
-            .expect("scene has a layer");
+        let direct = compose_scene(
+            &scene,
+            &sources,
+            "Default",
+            "Default",
+            Some(&capture),
+            &HashMap::new(),
+        )
+        .expect("scene has a layer");
         let mut snapshot = SceneSnapshot::from_scene(&scene, &sources, "Default", "Default")
             .with_size(LIVE_CANVAS_WIDTH, LIVE_CANVAS_HEIGHT);
         snapshot.attach_frames(&|_| Some(capture.clone()));
@@ -398,14 +433,21 @@ mod tests {
             "Default",
             "Default",
             Some(&capture),
-            None,
+            &HashMap::new(),
             Some(&chat),
         )
         .expect("scene has a layer");
         assert_eq!(&composed.rgba[..4], &[12, 240, 12, 255]);
         // Without a rendered frame the layer keeps its tile, never the capture.
-        let tile = compose_scene(&scene, &sources, "Default", "Default", Some(&capture), None)
-            .expect("scene has a layer");
+        let tile = compose_scene(
+            &scene,
+            &sources,
+            "Default",
+            "Default",
+            Some(&capture),
+            &HashMap::new(),
+        )
+        .expect("scene has a layer");
         assert_eq!(&tile.rgba[..4], &[255, 111, 97, 255]);
     }
 
@@ -414,18 +456,30 @@ mod tests {
         let scene = Scene::new("Empty".to_string());
         let sources = SourceManager::new();
         let capture = solid(1, 1, [1, 2, 3, 255]);
-        assert!(
-            compose_scene(&scene, &sources, "Default", "Default", Some(&capture), None).is_none()
-        );
+        assert!(compose_scene(
+            &scene,
+            &sources,
+            "Default",
+            "Default",
+            Some(&capture),
+            &HashMap::new()
+        )
+        .is_none());
     }
 
     #[test]
     fn audio_only_scene_keeps_the_raw_capture_frame() {
         let (scene, sources, _) = scene_with(SourceKind::Audio);
         let capture = solid(1, 1, [11, 22, 33, 255]);
-        assert!(
-            compose_scene(&scene, &sources, "Default", "Default", Some(&capture), None).is_none()
-        );
+        assert!(compose_scene(
+            &scene,
+            &sources,
+            "Default",
+            "Default",
+            Some(&capture),
+            &HashMap::new()
+        )
+        .is_none());
     }
 
     #[test]
@@ -436,36 +490,106 @@ mod tests {
         sources.bind_source(id, scene.id, None);
         sources.set_visibility(id, scene.id, false);
         let capture = solid(1, 1, [9, 9, 9, 255]);
-        assert!(
-            compose_scene(&scene, &sources, "Default", "Default", Some(&capture), None).is_none()
-        );
+        assert!(compose_scene(
+            &scene,
+            &sources,
+            "Default",
+            "Default",
+            Some(&capture),
+            &HashMap::new()
+        )
+        .is_none());
     }
 
     #[test]
     fn unsupported_kind_keeps_its_layout_tile() {
         let (scene, sources, _) = scene_with(SourceKind::Text);
         let capture = solid(1, 1, [200, 10, 10, 255]);
-        let composed = compose_scene(&scene, &sources, "Default", "Default", Some(&capture), None)
-            .expect("scene has a layer");
-        // Text keeps its stable tile colour instead of borrowing the capture.
-        assert_eq!(&composed.rgba[..4], &[46, 204, 113, 255]);
-    }
-
-    #[test]
-    fn browser_layer_uses_the_browser_frame_not_the_capture() {
-        let (scene, sources, _) = scene_with(SourceKind::Browser);
-        let capture = solid(1, 1, [200, 10, 10, 255]);
-        let browser = solid(1, 1, [7, 8, 9, 255]);
         let composed = compose_scene(
             &scene,
             &sources,
             "Default",
             "Default",
             Some(&capture),
-            Some(&browser),
+            &HashMap::new(),
+        )
+        .expect("scene has a layer");
+        // Text keeps its stable tile colour instead of borrowing the capture.
+        assert_eq!(&composed.rgba[..4], &[46, 204, 113, 255]);
+    }
+
+    #[test]
+    fn browser_layer_uses_the_browser_frame_not_the_capture() {
+        let (scene, sources, browser_id) = scene_with(SourceKind::Browser);
+        let capture = solid(1, 1, [200, 10, 10, 255]);
+        let browser = solid(1, 1, [7, 8, 9, 255]);
+        let browsers = HashMap::from([(browser_id, browser)]);
+        let composed = compose_scene(
+            &scene,
+            &sources,
+            "Default",
+            "Default",
+            Some(&capture),
+            &browsers,
         )
         .expect("scene has a layer");
         assert_eq!(&composed.rgba[..4], &[7, 8, 9, 255]);
+    }
+
+    #[test]
+    fn each_browser_layer_takes_the_frame_of_its_own_source() {
+        // Two overlays side by side: the left half is filled by the first
+        // browser source, the right half by the second. Neither may show the
+        // other's picture, and a layer whose own source has no frame keeps its
+        // tile instead of borrowing the neighbour's frame.
+        let scene = Scene::new("Live".to_string());
+        let mut sources = SourceManager::new();
+        let left = sources.add_source(Source::new("Alerts".to_string(), SourceKind::Browser));
+        let right = sources.add_source(Source::new("Chat".to_string(), SourceKind::Browser));
+        sources.bind_source(left, scene.id, None);
+        sources.bind_source(right, scene.id, None);
+        sources.set_transform(
+            left,
+            scene.id,
+            Transform::new(
+                0.0,
+                0.0,
+                LIVE_CANVAS_WIDTH as f32 / 2.0,
+                LIVE_CANVAS_HEIGHT as f32,
+            ),
+        );
+        sources.set_transform(
+            right,
+            scene.id,
+            Transform::new(
+                LIVE_CANVAS_WIDTH as f32 / 2.0,
+                0.0,
+                LIVE_CANVAS_WIDTH as f32 / 2.0,
+                LIVE_CANVAS_HEIGHT as f32,
+            ),
+        );
+        let browsers = HashMap::from([
+            (left, solid(2, 2, [220, 30, 40, 255])),
+            (right, solid(2, 2, [20, 180, 60, 255])),
+        ]);
+        let composed = compose_scene(&scene, &sources, "Default", "Default", None, &browsers)
+            .expect("scene has layers");
+        assert_eq!(pixel_at(&composed, 100, 100), [220, 30, 40, 255]);
+        assert_eq!(pixel_at(&composed, 1100, 100), [20, 180, 60, 255]);
+        assert_eq!(pixel_at(&composed, 100, 100), pixel_at(&composed, 900, 500));
+        assert_eq!(
+            pixel_at(&composed, 1100, 100),
+            pixel_at(&composed, 1500, 500)
+        );
+
+        // Without a frame for the right source its half falls back to the
+        // browser tile, while the left half keeps its own frame.
+        let browsers = HashMap::from([(left, solid(2, 2, [220, 30, 40, 255]))]);
+        let partial = compose_scene(&scene, &sources, "Default", "Default", None, &browsers)
+            .expect("scene has layers");
+        assert_eq!(pixel_at(&partial, 100, 100), [220, 30, 40, 255]);
+        let [red, green, blue] = crate::layer_tile_color(&SourceKind::Browser);
+        assert_eq!(pixel_at(&partial, 1100, 100), [red, green, blue, 255]);
     }
 
     #[test]
@@ -475,8 +599,15 @@ mod tests {
         let id = sources.add_source(Source::new("Game".to_string(), SourceKind::GameCapture));
         sources.bind_source(id, scene.id, Some(Transform::new(0.0, 0.0, 2.0, 2.0)));
         let capture = solid(1, 1, [50, 60, 70, 255]);
-        let composed = compose_scene(&scene, &sources, "Default", "Default", Some(&capture), None)
-            .expect("scene has a layer");
+        let composed = compose_scene(
+            &scene,
+            &sources,
+            "Default",
+            "Default",
+            Some(&capture),
+            &HashMap::new(),
+        )
+        .expect("scene has a layer");
         assert_eq!(&composed.rgba[..4], &[50, 60, 70, 255]);
         // Pixel (2, 2) is outside the 2x2 rect, so it keeps the canvas
         // background instead of the capture colour.
@@ -487,8 +618,15 @@ mod tests {
     #[test]
     fn missing_capture_keeps_capture_layers_as_tiles() {
         let (scene, sources, _) = scene_with(SourceKind::ScreenCapture);
-        let composed = compose_scene(&scene, &sources, "Default", "Default", None, None)
-            .expect("scene has a layer");
+        let composed = compose_scene(
+            &scene,
+            &sources,
+            "Default",
+            "Default",
+            None,
+            &HashMap::new(),
+        )
+        .expect("scene has a layer");
         assert_eq!(&composed.rgba[..4], &[149, 165, 166, 255]);
     }
 }

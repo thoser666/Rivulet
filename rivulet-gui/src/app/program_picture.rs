@@ -14,7 +14,7 @@
 //! caller can compare every pixel with
 //! [`rivulet_core::SceneSnapshot::render_rgba`].
 
-use super::RivuletApp;
+use super::{scene_browser_frames, RivuletApp};
 use eframe::egui;
 use egui::epaint::{ClippedPrimitive, ImageData, Primitive};
 use std::collections::HashMap;
@@ -624,7 +624,7 @@ mod tests {
             app.scenes.collection(),
             app.scenes.profile(),
             Some(&capture),
-            None,
+            &scene_browser_frames(scene, &app.source_manager),
         )
         .expect("the scene has a picture layer")
     }
@@ -829,7 +829,6 @@ mod tests {
             app.compose_scene,
             &app.scenes,
             &app.source_manager,
-            &app.browser_source,
             None,
             RawFrame {
                 data: data.clone(),
@@ -916,7 +915,6 @@ mod tests {
             app.compose_scene,
             &app.scenes,
             &app.source_manager,
-            &app.browser_source,
             None,
             RawFrame {
                 data: data.clone(),

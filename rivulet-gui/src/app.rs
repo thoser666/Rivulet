@@ -1141,14 +1141,17 @@ struct ComposedOutput {
 /// list (`chat`), so the encoder composites the same pixels the Live picture
 /// shows; without one the layer keeps its layout tile.
 ///
+/// Every browser layer takes the newest frame of its own browser source
+/// (`Source::browser`), keyed by source id, so two browser layers never share
+/// one picture.
+///
 /// Free rather than a method so the capture loops can keep their receiver
-/// borrows while the frame is composed: it borrows only the scene, source and
-/// browser state it reads, never all of `self`.
+/// borrows while the frame is composed: it borrows only the scene and source
+/// state it reads, never all of `self`.
 fn compose_output_frame(
     enabled: bool,
     scenes: &rivulet_core::SceneManager,
     sources: &rivulet_core::SourceManager,
-    browser: &rivulet_core::BrowserSource,
     chat: Option<&rivulet_core::SnapshotFrame>,
     frame: RawFrame,
 ) -> ComposedOutput {
@@ -1163,16 +1166,14 @@ fn compose_output_frame(
         return unchanged(frame);
     };
     let capture = rivulet_core::SnapshotFrame::new(frame.width, frame.height, frame.data.clone());
-    let browser_frame = browser.latest_frame().and_then(|browser| {
-        rivulet_core::SnapshotFrame::new(browser.width, browser.height, browser.rgba.clone())
-    });
+    let browsers = scene_browser_frames(scene, sources);
     match rivulet_core::live_compositor::compose_scene_with_chat(
         scene,
         sources,
         scenes.collection(),
         scenes.profile(),
         capture.as_ref(),
-        browser_frame.as_ref(),
+        &browsers,
         chat,
     ) {
         Some(composed) => ComposedOutput {
@@ -1185,6 +1186,43 @@ fn compose_output_frame(
         },
         None => unchanged(frame),
     }
+}
+
+/// Newest frame of every visible browser source in `scene`, keyed by source
+/// id.
+///
+/// The compositor hands each browser layer the frame of its own source, so
+/// two browser layers never show the same page by accident. Hidden layers are
+/// skipped, so a hidden overlay never copies megabyte buffers.
+fn scene_browser_frames(
+    scene: &rivulet_core::Scene,
+    sources: &rivulet_core::SourceManager,
+) -> std::collections::HashMap<uuid::Uuid, rivulet_core::SnapshotFrame> {
+    let mut frames = std::collections::HashMap::new();
+    for binding in sources.scene_sources(scene.id) {
+        if !binding.visible {
+            continue;
+        }
+        let Some(source) = sources.get_source(binding.source_id) else {
+            continue;
+        };
+        if !source.visible || !matches!(source.kind, SourceKind::Browser) {
+            continue;
+        }
+        let Some(frame) = source
+            .browser
+            .as_ref()
+            .and_then(|browser| browser.latest_frame())
+        else {
+            continue;
+        };
+        if let Some(frame) =
+            rivulet_core::SnapshotFrame::new(frame.width, frame.height, frame.rgba.clone())
+        {
+            frames.insert(binding.source_id, frame);
+        }
+    }
+    frames
 }
 
 /// Default for [`RivuletApp::compose_scene`]: on, because a scene the user built
@@ -1339,6 +1377,66 @@ fn settings_group_hits(query: &str, group: SettingsGroup) -> bool {
         || SETTINGS_SECTIONS.iter().any(|(section_group, key)| {
             *section_group == group && settings_section_hits(query, key)
         })
+}
+
+/// Runtime of one browser source's native webview (issue #227).
+///
+/// The editable settings and the newest frame live on the source itself
+/// (`Source::browser`, persisted except for the frame); this holds what cannot
+/// be saved: the backend, the settings already pushed to it and the uploaded
+/// preview texture. One runtime exists per browser source that is on screen;
+/// dropping it closes that source's webview.
+#[derive(Default)]
+struct BrowserRuntime {
+    /// The platform webview backend, once spawned. The wry adapter only
+    /// exists on Windows; on other platforms this stays `None` and the panel
+    /// shows the pending preview. Kept platform-neutral so GUI tests can
+    /// inject the synthetic reference backend.
+    backend: Option<
+        Box<dyn rivulet_core::BrowserSourceBackend<Error = rivulet_core::BrowserSourceError>>,
+    >,
+    /// Set once spawning the native backend failed for this source, so the
+    /// tick does not retry (and spam status lines) on every frame.
+    backend_failed: bool,
+    /// Settings already pushed to the backend, so the tick forwards diffs.
+    applied: Option<rivulet_core::BrowserAppliedState>,
+    /// Uploaded preview of this source's latest [`rivulet_core::BrowserFrame`].
+    preview_texture: Option<egui::TextureHandle>,
+    /// Pixel size of the frame in `preview_texture`. The handle only reports
+    /// points, and the UV rect is computed in source pixels.
+    preview_size: (u32, u32),
+    /// Renderer frame number already on the GPU, so a page that has not
+    /// repainted is not uploaded again on every repaint.
+    preview_sequence: Option<u64>,
+}
+
+impl BrowserRuntime {
+    /// Ensure the native webview backend exists (issue #227).
+    ///
+    /// Spawns the wry/WebView2 adapter on Windows exactly once for this
+    /// source; a failed spawn is remembered so the tick never retries. On
+    /// other platforms nothing happens and the panel keeps showing the
+    /// pending preview.
+    fn ensure_backend(&mut self) {
+        if self.backend.is_some() || self.backend_failed {
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            match rivulet_browser::WryBrowserBackend::spawn() {
+                Ok(backend) => self.backend = Some(Box::new(backend)),
+                Err(error) => {
+                    tracing::warn!(%error, "native browser backend unavailable");
+                    self.backend_failed = true;
+                }
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            // Native adapter is Windows-only for now.
+            self.backend_failed = true;
+        }
+    }
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -2232,37 +2330,17 @@ pub struct RivuletApp {
     /// preference, not runtime state.
     #[serde(default = "scene_composition_default")]
     compose_scene: bool,
-    /// Browser source configuration for the active scene. The native webview
-    /// adapter is intentionally not stored in the app state yet; this config
-    /// is the portable contract used by the future WebView2/WebKit backend.
+    /// Browser template: settings for newly added browser sources and the
+    /// fallback for browser sources saved before settings were per source
+    /// (`Source::browser`). Persisted so an upgrade keeps the URL the user
+    /// configured.
     browser_source: rivulet_core::BrowserSource,
-    /// Live native webview backend driven by `browser_source` (issue #227).
-    /// The wry adapter only exists on Windows; on other platforms this stays
-    /// `None` and the panel shows the pending preview. Kept platform-neutral
-    /// so GUI sync tests can inject the synthetic reference backend.
+    /// Live webview runtimes of the browser sources that are on screen, keyed
+    /// by source id. Transient: each browser source owns its settings and
+    /// newest frame (`Source::browser`), while this map holds the backend,
+    /// the settings already pushed to it and the uploaded preview texture.
     #[serde(skip)]
-    browser_backend: Option<
-        Box<dyn rivulet_core::BrowserSourceBackend<Error = rivulet_core::BrowserSourceError>>,
-    >,
-    /// Set once spawning the native backend failed, so the tick does not
-    /// retry (and spam status lines) on every frame.
-    #[serde(skip)]
-    browser_backend_failed: bool,
-    /// Tracks which `browser_source` settings were already pushed to the
-    /// backend, so the tick only forwards diffs.
-    #[serde(skip)]
-    browser_applied: Option<rivulet_core::BrowserAppliedState>,
-    /// Uploaded preview of the latest [`rivulet_core::BrowserFrame`].
-    #[serde(skip)]
-    browser_preview_texture: Option<egui::TextureHandle>,
-    /// Pixel size of the frame in `browser_preview_texture`. The handle only
-    /// reports points, and the UV rect is computed in source pixels.
-    #[serde(skip)]
-    browser_preview_size: (u32, u32),
-    /// Renderer frame number already on the GPU, so a page that has not
-    /// repainted is not uploaded again on every repaint.
-    #[serde(skip)]
-    browser_preview_sequence: Option<u64>,
+    browser_runtimes: std::collections::HashMap<uuid::Uuid, BrowserRuntime>,
     /// Alert overlay import state (provider + token) for the browser source.
     /// The token is only ever used to build the widget URL; it is not logged.
     #[serde(skip)]
@@ -3052,12 +3130,7 @@ impl Default for RivuletApp {
             scenes: rivulet_core::SceneManager::new(),
             compose_scene: scene_composition_default(),
             browser_source: rivulet_core::BrowserSource::default(),
-            browser_backend: None,
-            browser_backend_failed: false,
-            browser_applied: None,
-            browser_preview_texture: None,
-            browser_preview_size: (0, 0),
-            browser_preview_sequence: None,
+            browser_runtimes: std::collections::HashMap::new(),
             alert_provider: rivulet_core::AlertProvider::default(),
             alert_token: String::new(),
             alert_custom_url: String::new(),
@@ -3796,7 +3869,6 @@ struct GameFeedInputs {
     compose: bool,
     scenes: rivulet_core::SceneManager,
     sources: rivulet_core::SourceManager,
-    browser: rivulet_core::BrowserSource,
     chat: Option<rivulet_core::SnapshotFrame>,
     /// Bumped on every publish so the worker knows when to take a copy.
     generation: u64,
@@ -4039,7 +4111,6 @@ impl GameCaptureFeed {
                         local.compose,
                         &local.scenes,
                         &local.sources,
-                        &local.browser,
                         local.chat.as_ref(),
                         RawFrame {
                             data: frame.data,
@@ -4099,7 +4170,6 @@ impl GameCaptureFeed {
         compose: bool,
         scenes: &rivulet_core::SceneManager,
         sources: &rivulet_core::SourceManager,
-        browser: &rivulet_core::BrowserSource,
         chat: Option<&rivulet_core::SnapshotFrame>,
     ) {
         if self
@@ -4113,7 +4183,6 @@ impl GameCaptureFeed {
             shared.compose = compose;
             shared.scenes = scenes.clone();
             shared.sources = sources.clone();
-            shared.browser = browser.clone();
             shared.chat = chat.cloned();
             shared.generation = shared.generation.wrapping_add(1);
         }
@@ -4526,7 +4595,6 @@ impl RivuletApp {
                 compose: self.compose_scene,
                 scenes: self.scenes.clone(),
                 sources: self.source_manager.clone(),
-                browser: self.browser_source.clone(),
                 chat: self.chat_overlay_frame.clone(),
                 generation: 0,
             },
@@ -5269,7 +5337,6 @@ impl RivuletApp {
                     self.compose_scene,
                     &self.scenes,
                     &self.source_manager,
-                    &self.browser_source,
                     self.chat_overlay_frame.as_ref(),
                     frame,
                 );
@@ -5290,7 +5357,6 @@ impl RivuletApp {
                     self.compose_scene,
                     &self.scenes,
                     &self.source_manager,
-                    &self.browser_source,
                     self.chat_overlay_frame.as_ref(),
                     RawFrame {
                         data: frame.data.clone(),
@@ -5315,7 +5381,6 @@ impl RivuletApp {
                     self.compose_scene,
                     &self.scenes,
                     &self.source_manager,
-                    &self.browser_source,
                     self.chat_overlay_frame.as_ref(),
                     RawFrame {
                         data: frame.data.clone(),
@@ -5419,7 +5484,6 @@ impl RivuletApp {
                     self.compose_scene,
                     &self.scenes,
                     &self.source_manager,
-                    &self.browser_source,
                     self.chat_overlay_frame.as_ref(),
                     frame,
                 );
@@ -6818,6 +6882,12 @@ impl RivuletApp {
             self.source_name_input.trim().to_string()
         };
         let mut source = rivulet_core::Source::new(name, kind.clone());
+        if matches!(kind, SourceKind::Browser) {
+            // A new browser source starts from the browser template.
+            let mut template = self.browser_source.clone();
+            template.clear_frame();
+            source.browser = Some(template);
+        }
         if let Some(device_id) = self.scene_device_id_for(kind) {
             self.scene_status = Some(self.tr_fmt(
                 "composition_device_attached",
@@ -7844,136 +7914,239 @@ impl RivuletApp {
         }
     }
 
-    /// Configure the S5b browser source from the Scenes view. Rendering is
-    /// delegated to a platform adapter; this panel owns the portable URL,
-    /// viewport, interaction, transparency, zoom, and CSS settings.
-    /// Ensure the native webview backend exists (issue #227).
+    /// Browser sources that need a live backend right now.
     ///
-    /// Spawns the wry/WebView2 adapter on Windows exactly once; a failed
-    /// spawn sets [`Self::browser_backend_failed`] so the tick never retries
-    /// (and never spams the status line). On other platforms nothing happens
-    /// and the panel keeps showing the pending preview.
-    fn ensure_browser_backend(&mut self) {
-        if self.browser_backend.is_some() || self.browser_backend_failed {
-            return;
-        }
-        #[cfg(target_os = "windows")]
-        {
-            match rivulet_browser::WryBrowserBackend::spawn() {
-                Ok(backend) => self.browser_backend = Some(Box::new(backend)),
-                Err(error) => {
-                    tracing::warn!("native browser backend unavailable: {error}");
-                    self.browser_backend_failed = true;
-                }
+    /// That is every visible browser layer of the scene the encoder composes
+    /// and of the scene the Live picture shows (the studio preview in studio
+    /// mode), plus the browser source the Scenes panel edits so its preview
+    /// stays current while the user changes URL or viewport. A hidden layer, a
+    /// deleted source and a source in a scene that is not on screen are not in
+    /// the list, so their runtime is dropped.
+    fn active_browser_sources(&self) -> Vec<uuid::Uuid> {
+        let mut ids = Vec::new();
+        if self.compose_scene {
+            if let Some(scene_id) = self.scenes.active() {
+                ids.extend(self.visible_browser_sources(scene_id));
+            }
+            if let Some(scene_id) = self.live_scene_id() {
+                ids.extend(self.visible_browser_sources(scene_id));
             }
         }
-        #[cfg(not(target_os = "windows"))]
-        {
-            // Native adapter is Windows-only for now.
-            self.browser_backend_failed = true;
-        }
-    }
-
-    /// Run one backend tick: push changed settings, drain queued input, and
-    /// poll the next RGBA frame into `browser_source`.
-    ///
-    /// Returns a status message when the backend reported an error; the
-    /// caller (the Scenes view panel) surfaces it via `scene_status`. The
-    /// poll is non-blocking — the wry backend only `try_recv`s a frame — so
-    /// this is safe to call every frame.
-    fn tick_browser_source(&mut self) -> Result<(), rivulet_core::BrowserSourceError> {
-        self.ensure_browser_backend();
-        let Some(backend) = self.browser_backend.as_deref_mut() else {
-            return Ok(());
-        };
-        rivulet_core::sync_browser_backend(
-            backend,
-            &self.browser_source,
-            &mut self.browser_applied,
-        )?;
-        for input in self.browser_source.take_input_events() {
-            backend.send_input(input)?;
-        }
-        if let Some(frame) = backend.poll_frame()? {
-            self.browser_source.submit_frame(frame)?;
-        }
-        Ok(())
-    }
-
-    /// Upload the latest browser frame to an egui texture (no-op when the
-    /// backend has not produced one yet or the texture is already current).
-    fn upload_browser_preview(&mut self, ctx: &egui::Context) {
-        let Some(frame) = self.browser_source.latest_frame() else {
-            return;
-        };
-        let size = (frame.width, frame.height);
-        // A page that has not repainted keeps its sequence: the texture is
-        // already current, and uploading it again would cost a GPU transfer on
-        // every repaint of the Live picture.
-        if self.browser_preview_texture.is_some()
-            && self.browser_preview_size == size
-            && self.browser_preview_sequence == Some(frame.sequence)
-        {
-            return;
-        }
-        let image = egui::ColorImage::from_rgba_unmultiplied(
-            [frame.width as usize, frame.height as usize],
-            &frame.rgba,
-        );
-        // Same contract as the capture preview: LINEAR here, bilinear in
-        // `SceneSnapshot`, so a scaled browser layer looks the same on air.
-        match &mut self.browser_preview_texture {
-            Some(texture) => texture.set(image, egui::TextureOptions::LINEAR),
-            None => {
-                self.browser_preview_texture =
-                    Some(ctx.load_texture("browser_preview", image, egui::TextureOptions::LINEAR));
+        if self.view == AppView::Scenes {
+            if let Some(id) = self.panel_browser_source_id() {
+                ids.push(id);
             }
         }
-        self.browser_preview_size = size;
-        self.browser_preview_sequence = Some(frame.sequence);
+        ids.sort_unstable();
+        ids.dedup();
+        ids
     }
 
-    /// Whether the scene the Live picture composes has a visible browser
-    /// layer.
-    ///
-    /// The webview backend ticks for exactly those scenes: a collection
-    /// without a browser layer never spawns one, and a browser layer keeps
-    /// receiving the frames the encoder would compose while the Live tab is
-    /// open.
-    fn live_scene_shows_browser(&self) -> bool {
-        if !self.compose_scene {
-            return false;
-        }
-        let Some(scene_id) = self.live_scene_id() else {
-            return false;
-        };
+    /// The visible browser sources bound to `scene_id`.
+    fn visible_browser_sources(&self, scene_id: uuid::Uuid) -> Vec<uuid::Uuid> {
         self.source_manager
             .scene_sources(scene_id)
             .into_iter()
             .filter(|binding| binding.visible)
             .filter_map(|binding| self.source_manager.get_source(binding.source_id))
-            .any(|source| matches!(source.kind, SourceKind::Browser))
+            .filter(|source| source.visible && matches!(source.kind, SourceKind::Browser))
+            .map(|source| source.id)
+            .collect()
+    }
+
+    /// The browser source the Scenes panel edits.
+    ///
+    /// The selected composition row when it is a browser source; otherwise the
+    /// first browser source of the active scene; otherwise the first browser
+    /// source in the collection. `None` when the collection has none.
+    fn panel_browser_source_id(&self) -> Option<uuid::Uuid> {
+        if let Some(id) = self.selected_composition_source {
+            if self
+                .source_manager
+                .get_source(id)
+                .is_some_and(|source| matches!(source.kind, SourceKind::Browser))
+            {
+                return Some(id);
+            }
+        }
+        let active = self.scenes.active().and_then(|scene_id| {
+            self.source_manager
+                .scene_sources(scene_id)
+                .into_iter()
+                .filter_map(|binding| self.source_manager.get_source(binding.source_id))
+                .find(|source| matches!(source.kind, SourceKind::Browser))
+                .map(|source| source.id)
+        });
+        active.or_else(|| {
+            self.source_manager
+                .sources()
+                .iter()
+                .find(|source| matches!(source.kind, SourceKind::Browser))
+                .map(|source| source.id)
+        })
+    }
+
+    /// Give a browser source its own settings if it still uses the legacy
+    /// global template.
+    ///
+    /// Browser sources created before settings were per source load with
+    /// `browser: None` and inherit [`Self::browser_source`], so their URL and
+    /// viewport do not change on upgrade. The first tick or panel edit copies
+    /// the template onto the source; from then on the source is independent.
+    fn seed_browser_settings(&mut self, source_id: uuid::Uuid) {
+        let needs_seed = self
+            .source_manager
+            .get_source(source_id)
+            .is_some_and(|source| {
+                matches!(source.kind, SourceKind::Browser) && source.browser.is_none()
+            });
+        if !needs_seed {
+            return;
+        }
+        let mut settings = self.browser_source.clone();
+        settings.clear_frame();
+        if let Some(source) = self.source_manager.get_source_mut(source_id) {
+            source.browser = Some(settings);
+        }
+    }
+
+    /// Run one backend tick for every active browser source.
+    ///
+    /// Drops the runtime (and with it the webview) of sources that are no
+    /// longer needed and clears their cached frame. Every remaining source
+    /// gets its own settings pushed, its queued input drained and its newest
+    /// RGBA frame polled into `Source::browser`. The first error is returned
+    /// after every source has ticked, so one failing webview does not stall
+    /// the others. The poll is non-blocking - the wry backend only `try_recv`s
+    /// a frame - so this is safe to call every frame.
+    fn tick_browser_sources(&mut self) -> Result<(), rivulet_core::BrowserSourceError> {
+        let active = self.active_browser_sources();
+        let stale: Vec<uuid::Uuid> = self
+            .browser_runtimes
+            .keys()
+            .copied()
+            .filter(|id| !active.contains(id))
+            .collect();
+        for id in stale {
+            self.browser_runtimes.remove(&id);
+            if let Some(source) = self.source_manager.get_source_mut(id) {
+                if let Some(browser) = source.browser.as_mut() {
+                    browser.clear_frame();
+                }
+            }
+        }
+        let mut first_error = None;
+        for id in active {
+            self.seed_browser_settings(id);
+            let runtime = self.browser_runtimes.entry(id).or_default();
+            runtime.ensure_backend();
+            let Some(source) = self.source_manager.get_source_mut(id) else {
+                continue;
+            };
+            let Some(browser) = source.browser.as_mut() else {
+                continue;
+            };
+            let Some(backend) = runtime.backend.as_deref_mut() else {
+                continue;
+            };
+            let outcome = (|| -> Result<(), rivulet_core::BrowserSourceError> {
+                rivulet_core::sync_browser_backend(backend, browser, &mut runtime.applied)?;
+                for input in browser.take_input_events() {
+                    backend.send_input(input)?;
+                }
+                if let Some(frame) = backend.poll_frame()? {
+                    browser.submit_frame(frame)?;
+                }
+                Ok(())
+            })();
+            if let Err(error) = outcome {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
+    /// Upload the newest browser frame of every active runtime to an egui
+    /// texture (no-op when a source has no frame yet or its texture is
+    /// already current).
+    fn upload_browser_previews(&mut self, ctx: &egui::Context) {
+        let sources = &self.source_manager;
+        for (id, runtime) in self.browser_runtimes.iter_mut() {
+            let Some(frame) = sources
+                .get_source(*id)
+                .and_then(|source| source.browser.as_ref())
+                .and_then(|browser| browser.latest_frame())
+            else {
+                continue;
+            };
+            let size = (frame.width, frame.height);
+            // A page that has not repainted keeps its sequence: the texture is
+            // already current, and uploading it again would cost a GPU transfer
+            // on every repaint of the Live picture.
+            if runtime.preview_texture.is_some()
+                && runtime.preview_size == size
+                && runtime.preview_sequence == Some(frame.sequence)
+            {
+                continue;
+            }
+            let image = egui::ColorImage::from_rgba_unmultiplied(
+                [frame.width as usize, frame.height as usize],
+                &frame.rgba,
+            );
+            // Same contract as the capture preview: LINEAR here, bilinear in
+            // `SceneSnapshot`, so a scaled browser layer looks the same on air.
+            let name = format!("browser_preview_{id}");
+            match &mut runtime.preview_texture {
+                Some(texture) => texture.set(image, egui::TextureOptions::LINEAR),
+                None => {
+                    runtime.preview_texture =
+                        Some(ctx.load_texture(name, image, egui::TextureOptions::LINEAR));
+                }
+            }
+            runtime.preview_size = size;
+            runtime.preview_sequence = Some(frame.sequence);
+        }
     }
 
     fn draw_browser_source_panel(&mut self, ui: &mut egui::Ui, colors: &theme::StatusColors) {
         ui.separator();
         ui.label(egui::RichText::new(self.tr("browser_source")).strong());
+        let Some(source_id) = self.panel_browser_source_id() else {
+            ui.colored_label(colors.hint, self.tr("browser_no_source"));
+            return;
+        };
+        self.seed_browser_settings(source_id);
+        if let Some(name) = self
+            .source_manager
+            .get_source(source_id)
+            .map(|source| source.name.clone())
+        {
+            ui.label(egui::RichText::new(name).weak());
+        }
+        let url_label = self.tr("browser_url");
+        let apply_url_label = self.tr("browser_apply_url");
+        let mut apply_url = false;
         ui.horizontal(|ui| {
-            ui.label(self.tr("browser_url"));
+            ui.label(url_label);
+            let Some(browser) = self
+                .source_manager
+                .get_source_mut(source_id)
+                .and_then(|source| source.browser.as_mut())
+            else {
+                return;
+            };
             ui.add(
-                egui::TextEdit::singleline(&mut self.browser_source.url)
+                egui::TextEdit::singleline(&mut browser.url)
                     .desired_width(320.0)
                     .hint_text("https://example.com"),
             );
-            if theme::accent_button(ui, self.tr("browser_apply_url")).clicked() {
-                let url = self.browser_source.url.clone();
-                if let Err(error) = self.browser_source.navigate(url) {
-                    self.scene_status = Some(error.to_string());
-                } else {
-                    self.scene_status = Some(self.tr("browser_url_applied").to_owned());
-                }
-            }
+            apply_url = theme::accent_button(ui, apply_url_label).clicked();
         });
+        if apply_url {
+            self.apply_browser_url(source_id);
+        }
         // Alert overlay import (Streamlabs / StreamElements widget URLs).
         ui.horizontal(|ui| {
             ui.label(self.tr("alert_overlay_title"));
@@ -8013,77 +8186,132 @@ impl RivuletApp {
             }
             ui.small(self.tr("alert_overlay_note"));
         });
+        let viewport_label = self.tr("browser_viewport");
+        let apply_viewport_label = self.tr("browser_apply_viewport");
+        let mut viewport_apply: Option<(u32, u32)> = None;
         ui.horizontal(|ui| {
-            ui.label(self.tr("browser_viewport"));
-            let mut width = self.browser_source.width as f32;
-            let mut height = self.browser_source.height as f32;
+            ui.label(viewport_label);
+            let Some(browser) = self
+                .source_manager
+                .get_source(source_id)
+                .and_then(|source| source.browser.as_ref())
+            else {
+                return;
+            };
+            let mut width = browser.width as f32;
+            let mut height = browser.height as f32;
             ui.add(egui::DragValue::new(&mut width).range(1.0..=8192.0));
             ui.label("×");
             ui.add(egui::DragValue::new(&mut height).range(1.0..=8192.0));
-            if theme::accent_button(ui, self.tr("browser_apply_viewport")).clicked() {
-                if let Err(error) = self
-                    .browser_source
-                    .set_viewport(width as u32, height as u32)
-                {
-                    self.scene_status = Some(error.to_string());
-                }
+            if theme::accent_button(ui, apply_viewport_label).clicked() {
+                viewport_apply = Some((width as u32, height as u32));
             }
         });
+        if let Some((width, height)) = viewport_apply {
+            let result = self
+                .source_manager
+                .get_source_mut(source_id)
+                .and_then(|source| source.browser.as_mut())
+                .map(|browser| browser.set_viewport(width, height));
+            if let Some(Err(error)) = result {
+                self.scene_status = Some(error.to_string());
+            }
+        }
+        let interaction_label = self.tr("browser_interaction").to_owned();
+        let transparent_label = self.tr("browser_transparent").to_owned();
+        let zoom_label = self.tr("browser_zoom");
         ui.horizontal(|ui| {
-            let interaction_label = self.tr("browser_interaction").to_owned();
-            let transparent_label = self.tr("browser_transparent").to_owned();
-            ui.checkbox(
-                &mut self.browser_source.interaction_enabled,
-                interaction_label,
-            );
-            ui.checkbox(&mut self.browser_source.transparent, transparent_label);
-            let mut zoom = self.browser_source.zoom_level;
+            let Some(browser) = self
+                .source_manager
+                .get_source_mut(source_id)
+                .and_then(|source| source.browser.as_mut())
+            else {
+                return;
+            };
+            ui.checkbox(&mut browser.interaction_enabled, interaction_label);
+            ui.checkbox(&mut browser.transparent, transparent_label);
+            let mut zoom = browser.zoom_level;
             if ui
-                .add(egui::Slider::new(&mut zoom, 0.25..=5.0).text(self.tr("browser_zoom")))
+                .add(egui::Slider::new(&mut zoom, 0.25..=5.0).text(zoom_label))
                 .changed()
             {
-                let _ = self.browser_source.set_zoom_level(zoom);
+                let _ = browser.set_zoom_level(zoom);
             }
         });
+        let css_label = self.tr("browser_css");
         ui.horizontal(|ui| {
-            ui.label(self.tr("browser_css"));
-            let css = self
-                .browser_source
-                .custom_css
-                .get_or_insert_with(String::new);
+            ui.label(css_label);
+            let Some(browser) = self
+                .source_manager
+                .get_source_mut(source_id)
+                .and_then(|source| source.browser.as_mut())
+            else {
+                return;
+            };
+            let css = browser.custom_css.get_or_insert_with(String::new);
             ui.add(egui::TextEdit::singleline(css).desired_width(360.0));
         });
         // Run one backend tick (settings sync, input drain, frame poll) and
         // refresh the preview texture before drawing it (issue #227).
-        if let Err(error) = self.tick_browser_source() {
+        if let Err(error) = self.tick_browser_sources() {
             self.scene_status = Some(error.to_string());
         }
-        self.upload_browser_preview(ui.ctx());
-        if let Some(frame) = self.browser_source.latest_frame() {
+        self.upload_browser_previews(ui.ctx());
+        let frame_info = self
+            .source_manager
+            .get_source(source_id)
+            .and_then(|source| source.browser.as_ref())
+            .and_then(|browser| browser.latest_frame())
+            .map(|frame| (frame.width, frame.height, frame.sequence));
+        if let Some((width, height, sequence)) = frame_info {
             ui.label(self.tr_fmt(
                 "browser_frame_ready",
-                &[
-                    frame.width.to_string(),
-                    frame.height.to_string(),
-                    frame.sequence.to_string(),
-                ],
+                &[width.to_string(), height.to_string(), sequence.to_string()],
             ));
         } else {
             ui.colored_label(colors.hint, self.tr("browser_preview_pending"));
         }
-        // Live preview of the browser surface at the configured viewport.
-        if let Some(texture) = &self.browser_preview_texture {
-            let (width, height) = (
-                self.browser_source.width as f32,
-                self.browser_source.height as f32,
-            );
+        // Live preview of this source's browser surface at its viewport.
+        let preview = self.browser_runtimes.get(&source_id).and_then(|runtime| {
+            runtime
+                .preview_texture
+                .as_ref()
+                .map(|texture| (texture.id(), runtime.preview_size))
+        });
+        if let Some((texture, (width, height))) = preview {
+            let (width, height) = (width as f32, height as f32);
             let available = ui.available_width();
             let scale = (available / width).min(1.0);
             let size = egui::vec2(width * scale, height * scale);
-            ui.image((texture.id(), size));
+            ui.image((texture, size));
         }
         if let Some(status) = &self.scene_status {
             ui.colored_label(colors.info, status);
+        }
+    }
+
+    /// Validate and apply the URL edited in the browser panel, reporting the
+    /// outcome through `scene_status` like the panel always did.
+    fn apply_browser_url(&mut self, source_id: uuid::Uuid) {
+        let Some(url) = self
+            .source_manager
+            .get_source(source_id)
+            .and_then(|source| source.browser.as_ref())
+            .map(|browser| browser.url.clone())
+        else {
+            return;
+        };
+        let result = self
+            .source_manager
+            .get_source_mut(source_id)
+            .and_then(|source| source.browser.as_mut())
+            .map(|browser| browser.navigate(url));
+        match result {
+            Some(Ok(())) => {
+                self.scene_status = Some(self.tr("browser_url_applied").to_owned());
+            }
+            Some(Err(error)) => self.scene_status = Some(error.to_string()),
+            None => {}
         }
     }
 
@@ -8102,11 +8330,24 @@ impl RivuletApp {
             Ok(url) => {
                 self.alert_token.clear();
                 self.alert_custom_url.clear();
-                self.browser_source.url = url.clone();
-                if let Err(error) = self.browser_source.navigate(url) {
-                    self.scene_status = Some(error.to_string());
+                // The browser source the panel edits when the collection has
+                // one; otherwise the template for newly added browser sources.
+                let result = if let Some(source_id) = self.panel_browser_source_id() {
+                    self.seed_browser_settings(source_id);
+                    self.source_manager
+                        .get_source_mut(source_id)
+                        .and_then(|source| source.browser.as_mut())
+                        .map(|browser| browser.navigate(url))
                 } else {
-                    self.scene_status = Some(self.tr("alert_imported").to_owned());
+                    self.browser_source.url = url.clone();
+                    Some(self.browser_source.navigate(url))
+                };
+                match result {
+                    Some(Ok(())) => {
+                        self.scene_status = Some(self.tr("alert_imported").to_owned());
+                    }
+                    Some(Err(error)) => self.scene_status = Some(error.to_string()),
+                    None => {}
                 }
             }
             Err(error) => {
@@ -8440,15 +8681,19 @@ impl RivuletApp {
     /// the compositor paints as the tile for the same reason.
     fn preview_layer_pixels(
         &self,
+        source_id: uuid::Uuid,
         kind: &SourceKind,
         crop: rivulet_core::Crop,
     ) -> Option<(&egui::TextureHandle, egui::Rect)> {
         let (texture, width, height) = match kind {
-            SourceKind::Browser => (
-                self.browser_preview_texture.as_ref()?,
-                self.browser_preview_size.0,
-                self.browser_preview_size.1,
-            ),
+            SourceKind::Browser => {
+                let runtime = self.browser_runtimes.get(&source_id)?;
+                (
+                    runtime.preview_texture.as_ref()?,
+                    runtime.preview_size.0,
+                    runtime.preview_size.1,
+                )
+            }
             SourceKind::Chat => (
                 self.chat_overlay_preview.texture.as_ref()?,
                 self.chat_overlay_preview.width,
@@ -8517,7 +8762,7 @@ impl RivuletApp {
                 continue;
             }
             let opacity = layer.transform.opacity.clamp(0.0, 1.0);
-            match self.preview_layer_pixels(&layer.kind, layer.crop) {
+            match self.preview_layer_pixels(layer.source_id, &layer.kind, layer.crop) {
                 Some((texture, uv)) => Self::paint_layer_texture(
                     &painter,
                     texture,
@@ -8731,7 +8976,7 @@ impl RivuletApp {
             has_source_preview,
             has_pending_frame,
             self.any_recording_active(),
-        ) || self.live_scene_shows_browser()
+        ) || !self.active_browser_sources().is_empty()
         {
             // Keep the live thumbnail moving even when the rest of the UI is idle.
             ctx.request_repaint_after(RECORDING_PREVIEW_INTERVAL);
@@ -8746,14 +8991,13 @@ impl RivuletApp {
         }
         self.drain_source_preview(ctx);
         // A browser layer in the Live picture is fed the frame the encoder
-        // composites, so the backend ticks here as well and not only while the
-        // Scenes browser panel is open.
-        if self.live_scene_shows_browser() {
-            if let Err(error) = self.tick_browser_source() {
-                self.scene_status = Some(error.to_string());
-            }
-            self.upload_browser_preview(ctx);
+        // composites, so every active browser source ticks here as well and
+        // not only while the Scenes browser panel is open. Hidden and deleted
+        // sources lose their runtime here.
+        if let Err(error) = self.tick_browser_sources() {
+            self.scene_status = Some(error.to_string());
         }
+        self.upload_browser_previews(ctx);
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         if self.is_recording_active() {
             self.stop_source_preview();
@@ -12715,7 +12959,6 @@ impl eframe::App for RivuletApp {
                             self.compose_scene,
                             &self.scenes,
                             &self.source_manager,
-                            &self.browser_source,
                             self.chat_overlay_frame.as_ref(),
                             frame,
                         );
@@ -12802,7 +13045,6 @@ impl eframe::App for RivuletApp {
                         self.compose_scene,
                         &self.scenes,
                         &self.source_manager,
-                        &self.browser_source,
                         self.chat_overlay_frame.as_ref(),
                         RawFrame {
                             data: frame.data.clone(),
@@ -12829,7 +13071,6 @@ impl eframe::App for RivuletApp {
                         self.compose_scene,
                         &self.scenes,
                         &self.source_manager,
-                        &self.browser_source,
                         self.chat_overlay_frame.as_ref(),
                     );
                     let (latest, at, error) = feed.take();
@@ -22297,48 +22538,85 @@ type = {{ kind = "ui_panel", entry_point = "plugin.wasm" }}
 
     // ── browser-source backend wiring (issue #227) ───────────────────
 
-    /// Build an app with a synthetic backend injected, so the tick drives
+    /// Build an app whose active scene shows one browser source with its own
+    /// settings and a synthetic backend in its runtime, so the tick drives
     /// real sync/input/poll logic without touching a native webview.
-    fn app_with_synthetic_browser_backend() -> RivuletApp {
-        RivuletApp {
-            browser_backend: Some(Box::new(rivulet_core::SyntheticBrowserBackend::default())),
-            ..RivuletApp::default()
+    fn app_with_synthetic_browser_backend() -> (RivuletApp, uuid::Uuid) {
+        let mut app = RivuletApp::default();
+        let scene = rivulet_core::Scene::new("Live".to_string());
+        let scene_id = scene.id;
+        app.scenes.add(scene);
+        app.scenes.switch_to(scene_id);
+        let id = app.source_manager.add_source(rivulet_core::Source::new(
+            "Overlay".to_string(),
+            rivulet_core::SourceKind::Browser,
+        ));
+        app.source_manager.bind_source(id, scene_id, None);
+        app.seed_browser_settings(id);
+        if let Some(browser) = app
+            .source_manager
+            .get_source_mut(id)
+            .and_then(|source| source.browser.as_mut())
+        {
+            browser.set_viewport(640, 480).expect("valid viewport");
         }
+        app.browser_runtimes.insert(
+            id,
+            BrowserRuntime {
+                backend: Some(Box::new(rivulet_core::SyntheticBrowserBackend::default())),
+                ..BrowserRuntime::default()
+            },
+        );
+        (app, id)
+    }
+
+    /// The browser settings of a source, or a panic naming the missing state.
+    fn browser_config(app: &RivuletApp, id: uuid::Uuid) -> &rivulet_core::BrowserSource {
+        app.source_manager
+            .get_source(id)
+            .expect("source exists")
+            .browser
+            .as_ref()
+            .expect("browser settings exist")
     }
 
     #[test]
     fn browser_tick_syncs_settings_polls_and_submits_a_frame() {
-        let mut app = app_with_synthetic_browser_backend();
-        let config = rivulet_core::BrowserSource::new("https://example.com", 640, 480)
-            .expect("valid source");
-        app.browser_source = config;
+        let (mut app, id) = app_with_synthetic_browser_backend();
 
-        app.tick_browser_source().expect("tick must not fail");
+        app.tick_browser_sources().expect("tick must not fail");
 
         // The synthetic backend paints a deterministic frame for the synced
-        // viewport; the tick must have submitted it back into `browser_source`.
-        let frame = app.browser_source.latest_frame().expect("a frame");
+        // viewport; the tick must have submitted it back into the source.
+        let frame = browser_config(&app, id).latest_frame().expect("a frame");
         assert_eq!((frame.width, frame.height), (640, 480));
-        // Applied state now tracks the source, so a second tick is a no-op.
-        assert_eq!(
-            app.browser_applied.as_ref().expect("applied state"),
-            &rivulet_core::BrowserAppliedState::from_source(&app.browser_source)
-        );
         let sequence = frame.sequence;
-        app.tick_browser_source().expect("tick must not fail");
+        // Applied state now tracks the source, so a second tick is a no-op.
+        let source = app
+            .source_manager
+            .get_source(id)
+            .and_then(|source| source.browser.as_ref())
+            .expect("browser settings");
+        assert_eq!(
+            app.browser_runtimes
+                .get(&id)
+                .and_then(|runtime| runtime.applied.as_ref())
+                .expect("applied state"),
+            &rivulet_core::BrowserAppliedState::from_source(source)
+        );
+        app.tick_browser_sources().expect("tick must not fail");
         // Idle backend (repaint flag cleared) → no new frame, same sequence.
         assert_eq!(
-            app.browser_source.latest_frame().map(|f| f.sequence),
+            browser_config(&app, id).latest_frame().map(|f| f.sequence),
             Some(sequence)
         );
     }
 
     #[test]
     fn browser_tick_forward_diffs_only_after_changes() {
-        let mut app = app_with_synthetic_browser_backend();
-        app.tick_browser_source().expect("initial sync");
-        let first = app
-            .browser_source
+        let (mut app, id) = app_with_synthetic_browser_backend();
+        app.tick_browser_sources().expect("initial sync");
+        let first = browser_config(&app, id)
             .latest_frame()
             .expect("frame")
             .rgba
@@ -22346,25 +22624,32 @@ type = {{ kind = "ui_panel", entry_point = "plugin.wasm" }}
 
         // Navigating invalidates the frame cache and repaints with a new,
         // URL-derived colour (the synthetic backend's deterministic fill).
-        app.browser_source
-            .navigate("https://other.example/page")
-            .expect("nav");
-        app.tick_browser_source().expect("tick");
-        let frame = app.browser_source.latest_frame().expect("frame");
+        if let Some(browser) = app
+            .source_manager
+            .get_source_mut(id)
+            .and_then(|source| source.browser.as_mut())
+        {
+            browser.navigate("https://other.example/page").expect("nav");
+        }
+        app.tick_browser_sources().expect("tick");
+        let frame = browser_config(&app, id).latest_frame().expect("frame");
         assert_ne!(frame.rgba, first, "navigation repaints new content");
-        assert_eq!(frame.width, app.browser_source.width);
+        assert_eq!(frame.width, 640);
     }
 
     #[test]
     fn browser_tick_drains_queued_input_to_backend() {
-        let mut app = app_with_synthetic_browser_backend();
+        let (mut app, id) = app_with_synthetic_browser_backend();
         assert!(app
-            .browser_source
+            .source_manager
+            .get_source_mut(id)
+            .and_then(|source| source.browser.as_mut())
+            .expect("browser settings")
             .enqueue_input(rivulet_core::BrowserInput::MouseMove { x: 12.0, y: 34.0 }));
 
-        app.tick_browser_source().expect("tick");
+        app.tick_browser_sources().expect("tick");
         assert_eq!(
-            app.browser_source.pending_input_count(),
+            browser_config(&app, id).pending_input_count(),
             0,
             "queued input must be forwarded to the backend"
         );
@@ -22372,41 +22657,276 @@ type = {{ kind = "ui_panel", entry_point = "plugin.wasm" }}
 
     #[test]
     fn browser_tick_skips_input_when_interaction_disabled() {
-        let mut app = app_with_synthetic_browser_backend();
-        app.browser_source.interaction_enabled = false;
-        assert!(!app
-            .browser_source
-            .enqueue_input(rivulet_core::BrowserInput::MouseMove { x: 1.0, y: 1.0 }));
-        assert_eq!(app.browser_source.pending_input_count(), 0);
+        let (mut app, id) = app_with_synthetic_browser_backend();
+        let browser = app
+            .source_manager
+            .get_source_mut(id)
+            .and_then(|source| source.browser.as_mut())
+            .expect("browser settings");
+        browser.interaction_enabled = false;
+        assert!(!browser.enqueue_input(rivulet_core::BrowserInput::MouseMove { x: 1.0, y: 1.0 }));
+        assert_eq!(browser.pending_input_count(), 0);
     }
 
     #[test]
     fn browser_tick_without_backend_is_a_noop() {
-        let mut app = RivuletApp {
-            browser_backend_failed: true,
-            ..RivuletApp::default()
-        };
-        app.tick_browser_source().expect("no backend, no error");
-        assert!(app.browser_source.latest_frame().is_none());
+        let (mut app, id) = app_with_synthetic_browser_backend();
+        app.browser_runtimes.insert(
+            id,
+            BrowserRuntime {
+                backend_failed: true,
+                ..BrowserRuntime::default()
+            },
+        );
+        app.tick_browser_sources().expect("no backend, no error");
+        assert!(browser_config(&app, id).latest_frame().is_none());
     }
 
     #[test]
     fn browser_backend_fields_are_not_persisted() {
-        let mut app = app_with_synthetic_browser_backend();
-        app.tick_browser_source().expect("tick");
+        let (mut app, id) = app_with_synthetic_browser_backend();
+        app.tick_browser_sources().expect("tick");
         let serialized = serde_json::to_value(&app).expect("app must serialize");
-        for key in [
-            "browser_backend",
-            "browser_applied",
-            "browser_preview_texture",
-            "browser_preview_size",
-            "browser_preview_sequence",
-        ] {
-            assert!(
-                serialized.get(key).is_none(),
-                "{key} must be #[serde(skip)] (transient backend state)"
+        assert!(
+            serialized.get("browser_runtimes").is_none(),
+            "browser_runtimes must be #[serde(skip)] (transient backend state)"
+        );
+        // The per-source settings are part of the collection and persist.
+        let persisted = serialized
+            .get("source_manager")
+            .and_then(|sources| sources.get("sources"))
+            .and_then(|sources| sources.as_array())
+            .and_then(|sources| {
+                sources
+                    .iter()
+                    .find(|source| source["id"] == serde_json::json!(id))
+            })
+            .expect("the browser source is serialized");
+        assert_eq!(persisted["browser"]["url"], "https://example.com");
+    }
+
+    #[test]
+    fn two_browser_sources_each_render_their_own_frame() {
+        // Two overlays side by side, each with its own URL and its own backend.
+        // Each layer must show its own frame in the composed picture and get
+        // its own preview texture in the Live picture.
+        let ctx = egui::Context::default();
+        let mut app = RivuletApp::default();
+        let scene = rivulet_core::Scene::new("Live".to_string());
+        let scene_id = scene.id;
+        app.scenes.add(scene);
+        app.scenes.switch_to(scene_id);
+        let mut ids = Vec::new();
+        for (index, url) in [
+            "https://overlay.example/alerts",
+            "https://overlay.example/chat",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = app.source_manager.add_source(rivulet_core::Source::new(
+                format!("Overlay {index}"),
+                rivulet_core::SourceKind::Browser,
+            ));
+            app.source_manager.bind_source(id, scene_id, None);
+            app.source_manager.set_transform(
+                id,
+                scene_id,
+                rivulet_core::Transform::new(
+                    index as f32 * 960.0,
+                    0.0,
+                    960.0,
+                    rivulet_core::LIVE_CANVAS_HEIGHT as f32,
+                ),
             );
+            let mut config = rivulet_core::BrowserSource::new(url, 320, 180).expect("valid source");
+            config.clear_frame();
+            app.source_manager
+                .get_source_mut(id)
+                .expect("source exists")
+                .browser = Some(config);
+            app.browser_runtimes.insert(
+                id,
+                BrowserRuntime {
+                    backend: Some(Box::new(rivulet_core::SyntheticBrowserBackend::default())),
+                    ..BrowserRuntime::default()
+                },
+            );
+            ids.push(id);
         }
+        app.tick_browser_sources().expect("tick");
+        let left_pixel = browser_config(&app, ids[0])
+            .latest_frame()
+            .expect("frame")
+            .rgba[..4]
+            .to_vec();
+        let right_pixel = browser_config(&app, ids[1])
+            .latest_frame()
+            .expect("frame")
+            .rgba[..4]
+            .to_vec();
+        assert_ne!(
+            left_pixel, right_pixel,
+            "different URLs paint different frames"
+        );
+
+        let capture = RawFrame {
+            data: [1u8, 2, 3, 4].repeat(4),
+            width: 2,
+            height: 2,
+        };
+        let composed = compose_output_frame(
+            app.compose_scene,
+            &app.scenes,
+            &app.source_manager,
+            None,
+            capture,
+        );
+        let at = |x: u32, y: u32| {
+            let offset = ((y * composed.output.width + x) * 4) as usize;
+            composed.output.data[offset..offset + 4].to_vec()
+        };
+        assert_eq!(
+            at(100, 100),
+            left_pixel,
+            "the left layer shows its own frame"
+        );
+        assert_eq!(
+            at(1100, 100),
+            right_pixel,
+            "the right layer shows its own frame"
+        );
+
+        app.upload_browser_previews(&ctx);
+        let left_texture = app
+            .preview_layer_pixels(
+                ids[0],
+                &rivulet_core::SourceKind::Browser,
+                rivulet_core::Crop::default(),
+            )
+            .expect("left preview texture")
+            .0
+            .id();
+        let right_texture = app
+            .preview_layer_pixels(
+                ids[1],
+                &rivulet_core::SourceKind::Browser,
+                rivulet_core::Crop::default(),
+            )
+            .expect("right preview texture")
+            .0
+            .id();
+        assert_ne!(
+            left_texture, right_texture,
+            "each source owns its preview texture"
+        );
+    }
+
+    #[test]
+    fn hiding_a_browser_source_drops_its_runtime_and_frame() {
+        let (mut app, id) = app_with_synthetic_browser_backend();
+        let scene_id = app.scenes.active().expect("active scene");
+        app.tick_browser_sources().expect("tick");
+        assert!(app.browser_runtimes.contains_key(&id));
+        assert!(browser_config(&app, id).latest_frame().is_some());
+        app.source_manager.set_visibility(id, scene_id, false);
+        app.tick_browser_sources().expect("tick");
+        assert!(
+            !app.browser_runtimes.contains_key(&id),
+            "a hidden browser layer closes its webview"
+        );
+        assert!(
+            browser_config(&app, id).latest_frame().is_none(),
+            "a hidden browser layer keeps no stale frame"
+        );
+    }
+
+    #[test]
+    fn legacy_browser_source_inherits_the_template_once() {
+        let mut app = RivuletApp::default();
+        app.browser_source =
+            rivulet_core::BrowserSource::new("https://legacy.example/overlay", 640, 360)
+                .expect("valid template");
+        let scene = rivulet_core::Scene::new("Live".to_string());
+        let scene_id = scene.id;
+        app.scenes.add(scene);
+        app.scenes.switch_to(scene_id);
+        let id = app.source_manager.add_source(rivulet_core::Source::new(
+            "Old overlay".to_string(),
+            rivulet_core::SourceKind::Browser,
+        ));
+        app.source_manager.bind_source(id, scene_id, None);
+        assert!(
+            app.source_manager
+                .get_source(id)
+                .expect("source")
+                .browser
+                .is_none(),
+            "a browser source saved before per-source settings has none"
+        );
+        app.browser_runtimes.insert(
+            id,
+            BrowserRuntime {
+                backend: Some(Box::new(rivulet_core::SyntheticBrowserBackend::default())),
+                ..BrowserRuntime::default()
+            },
+        );
+        app.tick_browser_sources().expect("tick");
+        let settings = browser_config(&app, id);
+        assert_eq!(settings.url, "https://legacy.example/overlay");
+        assert_eq!((settings.width, settings.height), (640, 360));
+        let frame = settings.latest_frame().expect("frame");
+        assert_eq!((frame.width, frame.height), (640, 360));
+
+        // Once seeded, the source keeps its settings when the template changes.
+        app.browser_source.url = "https://new-template.example".to_owned();
+        assert_eq!(
+            browser_config(&app, id).url,
+            "https://legacy.example/overlay"
+        );
+    }
+
+    #[test]
+    fn panel_and_alert_import_edit_the_browser_source_not_the_template() {
+        let (mut app, id) = app_with_synthetic_browser_backend();
+        app.selected_composition_source = Some(id);
+        assert_eq!(app.panel_browser_source_id(), Some(id));
+        app.alert_provider = rivulet_core::AlertProvider::Streamlabs;
+        app.alert_token = "tok-9".to_owned();
+        app.import_alert_overlay();
+        assert_eq!(
+            browser_config(&app, id).url,
+            "https://streamlabs.com/alert-box/v2/tok-9"
+        );
+        assert_eq!(
+            app.browser_source.url, "https://example.com",
+            "the template stays untouched when a browser source is on screen"
+        );
+    }
+
+    #[test]
+    fn a_new_browser_source_starts_from_the_template() {
+        let mut app = RivuletApp {
+            browser_source: rivulet_core::BrowserSource::new(
+                "https://template.example/widget",
+                800,
+                450,
+            )
+            .expect("valid template"),
+            ..RivuletApp::default()
+        };
+        let scene = rivulet_core::Scene::new("Live".to_string());
+        let scene_id = scene.id;
+        app.scenes.add(scene);
+        app.scenes.switch_to(scene_id);
+        let id = app.add_scene_source_from_dialog(scene_id, &rivulet_core::SourceKind::Browser);
+        let settings = browser_config(&app, id);
+        assert_eq!(settings.url, "https://template.example/widget");
+        assert_eq!((settings.width, settings.height), (800, 450));
+        assert!(
+            settings.latest_frame().is_none(),
+            "the template's frame is not copied"
+        );
     }
 
     // ── Live scene composition ──────────────────────────────────
@@ -22657,15 +23177,27 @@ type = {{ kind = "ui_panel", entry_point = "plugin.wasm" }}
             0, 0, 255, 255, // blue, bottom left
             255, 255, 255, 255, // white, bottom right
         ];
-        app.browser_source = rivulet_core::BrowserSource::new("https://example.com", 2, 2)
+        let mut browser = rivulet_core::BrowserSource::new("https://example.com", 2, 2)
             .expect("valid browser source");
-        app.browser_source
+        browser
             .submit_frame(
                 rivulet_core::BrowserFrame::new(2, 2, pixels.clone(), 1).expect("valid frame"),
             )
             .expect("submitting a frame must succeed");
-        app.upload_browser_preview(&ctx);
-        assert_eq!(app.browser_preview_size, (2, 2));
+        app.source_manager
+            .get_source_mut(source)
+            .expect("source exists")
+            .browser = Some(browser);
+        app.browser_runtimes
+            .insert(source, BrowserRuntime::default());
+        app.upload_browser_previews(&ctx);
+        assert_eq!(
+            app.browser_runtimes
+                .get(&source)
+                .expect("runtime")
+                .preview_size,
+            (2, 2)
+        );
 
         let canvas = egui::Rect::from_min_size(
             egui::pos2(0.0, 0.0),
@@ -22702,7 +23234,7 @@ type = {{ kind = "ui_panel", entry_point = "plugin.wasm" }}
                 .expect("the scene has the browser layer");
             let layer_rect = RivuletApp::scene_layer_rect(&layer.transform, canvas);
             let (_texture, uv) = app
-                .preview_layer_pixels(&layer.kind, layer.crop)
+                .preview_layer_pixels(source, &layer.kind, layer.crop)
                 .expect("the preview owns the browser frame");
             // Sample points across the layer: the middle of each visible source
             // column and row, so a shifted crop or a swapped UV corner changes
@@ -22768,7 +23300,6 @@ type = {{ kind = "ui_panel", entry_point = "plugin.wasm" }}
             app.compose_scene,
             &app.scenes,
             &app.source_manager,
-            &app.browser_source,
             None,
             frame,
         );
@@ -22805,7 +23336,6 @@ type = {{ kind = "ui_panel", entry_point = "plugin.wasm" }}
             app.compose_scene,
             &app.scenes,
             &app.source_manager,
-            &app.browser_source,
             None,
             raw(),
         );
@@ -22827,7 +23357,6 @@ type = {{ kind = "ui_panel", entry_point = "plugin.wasm" }}
             app.compose_scene,
             &app.scenes,
             &app.source_manager,
-            &app.browser_source,
             None,
             raw(),
         );

@@ -260,6 +260,48 @@ The remaining #227 scope is on the roadmap: the WebView2 composition
 controller route for direct texture sharing, and Linux/macOS adapters that run
 the same contract tests.
 
+### Per-source browser settings and frames
+
+Each browser source is its own page: two browser layers never share a picture.
+
+- **Settings on the source**: `Source::browser` (`Option<BrowserSource>`)
+  carries that source's URL, viewport, FPS, zoom, transparency, interaction
+  flag and custom CSS. It serializes with the collection and copies with
+  `SourceManager::duplicate_source` and paste. Sources saved before this
+  change have `browser: None` and inherit the persisted app template
+  (`RivuletApp::browser_source`) on their first tick or panel edit; a newly
+  added browser source starts from that template.
+- **Frames keyed by source id**: `compose_scene` and `compose_scene_with_chat`
+  take a `HashMap<Uuid, SnapshotFrame>` of newest browser frames, and every
+  `Browser` layer is filled from the entry for its own `source_id` (a missing
+  entry keeps the layout tile, never another layer's frame). The Live picture
+  looks up each browser layer's preview texture by source id for the same
+  reason.
+- **One runtime per visible source**: the GUI keeps
+  `browser_runtimes: HashMap<Uuid, BrowserRuntime>` with the backend, the
+  applied-settings diff state and the preview texture for each browser source
+  that is needed right now (visible browser layers of the composed scene and
+  of the Live/Studio preview scene, plus the source the Scenes panel edits).
+  Backends spawn lazily per source; hiding a layer or deleting the source
+  drops its runtime, which closes that WebView2, and clears its cached frame.
+- **Cheap snapshots**: `BrowserSource::latest_frame` is an `Arc<BrowserFrame>`,
+  so the capture worker's scene snapshot every 250 ms shares the frame buffer
+  instead of copying it.
+- **Panel**: the Scenes browser panel edits the selected browser source (else
+  the first browser source of the active scene, else the first in the
+  collection). Alert overlay import loads the built widget URL into that same
+  source, or into the template when the collection has no browser source.
+- **Tests**: `rivulet-core` covers serialization, legacy JSON without the
+  field, duplication and the two-overlay composition; `rivulet-gui` tests two
+  synthetic backends rendering into two layers, runtime teardown on hide,
+  template inheritance, panel/alert targeting and one preview texture per
+  source. The existing ignored desktop test `two_backends_capture_independently`
+  still proves two native backends in one process.
+
+> Note: the composed picture is still painted in z-order, so a full-canvas
+> opaque layer above a browser layer (for example a game-capture tile) covers
+> it. That is a scene layout matter, not a shared-frame issue.
+
 
 ## References
 

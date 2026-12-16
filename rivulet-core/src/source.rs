@@ -10,6 +10,7 @@
 //! pasting the same clipboard content twice yields identical scene state
 //! (scriptable, test-pinned).
 
+use crate::browser_source::BrowserSource;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -289,6 +290,12 @@ pub struct Source {
     /// choose later". Set via the scene device picker.
     #[serde(default)]
     pub device_id: String,
+    /// Settings of a [`SourceKind::Browser`] source: its own URL, viewport,
+    /// zoom and CSS. `None` on every other kind and on browser sources created
+    /// before settings were per source; those inherit the app's browser
+    /// template until their first tick.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser: Option<BrowserSource>,
 }
 
 impl Source {
@@ -304,6 +311,7 @@ impl Source {
             z_order: 0,
             chroma_key: ChromaKey::default(),
             device_id: String::new(),
+            browser: None,
         }
     }
 
@@ -1246,6 +1254,45 @@ mod tests {
         let json = serde_json::to_string(&with_device).expect("serialize source");
         let restored: Source = serde_json::from_str(&json).expect("deserialize source");
         assert_eq!(restored.device_id, "builtin-camera-0");
+    }
+
+    #[test]
+    fn browser_settings_are_per_source_and_serialized() {
+        let browser = BrowserSource::new("https://stream.example/chat", 640, 360).unwrap();
+        let mut source = Source::new("Chat".to_string(), SourceKind::Browser);
+        assert!(
+            source.browser.is_none(),
+            "a new source starts without settings"
+        );
+        source.browser = Some(browser);
+        let json = serde_json::to_string(&source).unwrap();
+        assert!(json.contains("https://stream.example/chat"));
+        let restored: Source = serde_json::from_str(&json).unwrap();
+        let restored_browser = restored.browser.as_ref().expect("browser settings survive");
+        assert_eq!(restored_browser.url, "https://stream.example/chat");
+        assert_eq!(
+            (restored_browser.width, restored_browser.height),
+            (640, 360)
+        );
+
+        // A source saved before settings were per source loads without them.
+        let mut legacy = serde_json::to_value(&source).unwrap();
+        legacy.as_object_mut().unwrap().remove("browser");
+        let legacy: Source = serde_json::from_value(legacy).unwrap();
+        assert!(legacy.browser.is_none());
+    }
+
+    #[test]
+    fn duplicate_source_copies_its_browser_settings() {
+        let mut manager = SourceManager::new();
+        let mut original = Source::new("Overlay".to_string(), SourceKind::Browser);
+        original.browser =
+            Some(BrowserSource::new("https://stream.example/alerts", 800, 600).unwrap());
+        let id = manager.add_source(original);
+        let copy = manager.duplicate_source(id, "Overlay copy").unwrap();
+        let settings = manager.get_source(copy).unwrap().browser.as_ref().unwrap();
+        assert_eq!(settings.url, "https://stream.example/alerts");
+        assert_eq!((settings.width, settings.height), (800, 600));
     }
 
     #[test]

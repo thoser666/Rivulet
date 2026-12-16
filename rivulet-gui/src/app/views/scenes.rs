@@ -378,12 +378,16 @@ impl RivuletApp {
             self.scenes.collection(),
             self.scenes.profile(),
         );
-        // Attach native browser pixels (if the browser source has produced a
-        // frame) so exported snapshots render real content for Browser layers.
-        snapshot.attach_frames(&|_source_id| {
-            self.browser_source.latest_frame().and_then(|frame| {
-                rivulet_core::SnapshotFrame::new(frame.width, frame.height, frame.rgba.clone())
-            })
+        // Attach native browser pixels per source, so exported snapshots render
+        // each browser layer from its own source's newest frame.
+        snapshot.attach_frames(&|source_id| {
+            let frame = self
+                .source_manager
+                .get_source(source_id)?
+                .browser
+                .as_ref()?
+                .latest_frame()?;
+            rivulet_core::SnapshotFrame::new(frame.width, frame.height, frame.rgba.clone())
         });
         let Some(path) = rfd::FileDialog::new()
             .add_filter("PNG image", &["png"])

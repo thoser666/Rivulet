@@ -1,5 +1,21 @@
 ## [Unreleased]
 
+- fix(browser): **each browser source now renders its own page.** Every browser
+  layer used to get the same picture: the app kept one `BrowserSource`, one
+  backend and one preview texture, and the compositor handed that frame to
+  every `SourceKind::Browser` layer. Browser settings now live on the source
+  itself (`Source::browser`: URL, viewport, FPS, zoom, transparency,
+  interaction, CSS); existing browser sources inherit the saved browser
+  template on their first tick, and a new browser source starts from it. The
+  Live picture and the encoder compose each layer from its own source's newest
+  frame, and the GUI runs one webview runtime per browser source that is on
+  screen; hiding or deleting a source closes its webview and clears its cached
+  frame. The newest frame is shared by `Arc`, so the capture worker's periodic
+  scene snapshot does not copy megabyte buffers. Tests: core serialization and
+  duplication of per-source settings, two browser layers with two different
+  frames in the compositor, and GUI tests for per-source backends, hidden
+  sources, legacy inheritance, panel/alert-import targeting and preview
+  textures.
 - fix(browser): **browser overlays finally render inside the app.** The native
   WebView2 backend created its own `winit` event loop on a worker thread, and
   winit allows one event loop per process; eframe already owns it on the main
