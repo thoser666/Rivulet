@@ -171,9 +171,8 @@ proves all remaining #215 risk items on Windows:
 
 - **Embedding:** a real WebView2 viewport is created with `wry` 0.57 on a
   dedicated webview thread that owns a small Win32 host window of its own
-  (`CreateWindowExW`, `WS_POPUP` without `WS_VISIBLE`, `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`:
-  no desktop window, no taskbar button, never activated). The thread pumps
-  that window with
+  (`CreateWindowExW` with `WS_POPUP` and no `WS_VISIBLE`: the window is never
+  shown, so nothing appears on the desktop). The thread pumps that window with
   `GetMessageW`/`TranslateMessage`/`DispatchMessageW`; `wry` builds the
   webview as a child of the host window via `build_as_child` and a
   `raw-window-handle` wrapper around the HWND. No `winit` event loop is

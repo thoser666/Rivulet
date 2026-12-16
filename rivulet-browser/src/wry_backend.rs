@@ -49,9 +49,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, GetWindow,
     GetWindowRect, LoadCursorW, PostMessageW, RegisterClassExW, SetWindowPos, TranslateMessage,
     CS_HREDRAW, CS_VREDRAW, GW_CHILD, IDC_ARROW, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
-    WM_APP, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    WINDOW_EX_STYLE, WM_APP, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WNDCLASSEXW, WS_POPUP,
 };
 use wry::raw_window_handle::{
     HandleError, HasWindowHandle, RawWindowHandle, Win32WindowHandle, WindowHandle,
@@ -119,10 +119,10 @@ unsafe extern "system" fn host_window_proc(
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
-/// Create the backend's own top-level host window. It is a small tool window
-/// that is never shown: no `WS_VISIBLE`, so nothing appears on the desktop.
-/// The webview child keeps its controller visible, so WebView2 still paints
-/// and `CapturePreview` still returns frames.
+/// Create the backend's own top-level host window. It is never shown: no
+/// `WS_VISIBLE`, so nothing appears on the desktop. The webview child keeps
+/// its controller visible, so WebView2 still paints and `CapturePreview`
+/// still returns frames.
 fn create_host_window(width: u32, height: u32) -> Result<HWND, String> {
     unsafe {
         let module = GetModuleHandleW(None).map_err(|error| error.to_string())?;
@@ -140,12 +140,12 @@ fn create_host_window(width: u32, height: u32) -> Result<HWND, String> {
         // registered; the name is fixed, so that is fine.
         RegisterClassExW(&class);
         CreateWindowExW(
-            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            WINDOW_EX_STYLE(0),
             HOST_CLASS_NAME,
             w!("Rivulet Browser"),
             WS_POPUP,
-            100,
-            100,
+            0,
+            0,
             width as i32,
             height as i32,
             None,
@@ -218,9 +218,9 @@ impl WebViewState {
     /// Child window of the webview container that receives the input
     /// messages: wry's `hwnd()` is the container window; the real WebView2
     /// surface is its first child (Chrome_WidgetWin).
-    fn webview_hwnd(&self) -> Option<HWND> {
+    fn webview_hwnd(&self) -> HWND {
         let container = WebViewExtWindows::hwnd(&self.webview);
-        Some(unsafe { GetWindow(container, GW_CHILD) }.unwrap_or(container))
+        unsafe { GetWindow(container, GW_CHILD) }.unwrap_or(container)
     }
 
     /// Apply one command. Returns `false` when the thread must stop.
@@ -246,9 +246,7 @@ impl WebViewState {
             }
             Command::SendInput(input) => {
                 if self.interaction_enabled {
-                    if let Some(hwnd) = self.webview_hwnd() {
-                        let _ = forward_browser_input(hwnd, &input);
-                    }
+                    let _ = forward_browser_input(self.webview_hwnd(), &input);
                 }
             }
             Command::Capture => {
@@ -316,36 +314,36 @@ fn run_webview_thread(
         capture_busy: Arc::new(AtomicBool::new(false)),
         frame_tx,
     };
-    if ready_tx.send(Ok(host.0 as isize)).is_err() {
-        // The caller stopped waiting; nobody can reach this webview anymore.
-        finish_webview_thread(state);
-        return;
+    // If the caller stopped waiting, nobody can reach this webview anymore;
+    // the teardown below still runs.
+    if ready_tx.send(Ok(host.0 as isize)).is_ok() {
+        pump_messages(&mut state, &cmd_rx);
     }
-    drop(ready_tx);
+    // Drop the webview before its parent window; it is `!Send` and must be
+    // dropped on the thread that created it.
+    let host = state.host;
+    drop(state);
+    unsafe {
+        let _ = DestroyWindow(host);
+    }
+}
+
+/// Pump Windows messages for the host window and apply queued commands after
+/// each message, until shutdown, a closed channel or a quit message.
+fn pump_messages(state: &mut WebViewState, cmd_rx: &mpsc::Receiver<Command>) {
     let mut message = MSG::default();
     loop {
         let received = unsafe { GetMessageW(&mut message, None, 0, 0) };
         if received.0 <= 0 {
-            break;
+            return;
         }
         unsafe {
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
-        if !drain_commands(&mut state, &cmd_rx) {
-            break;
+        if !drain_commands(state, cmd_rx) {
+            return;
         }
-    }
-    finish_webview_thread(state);
-}
-
-/// Tear down the webview before its parent window; the webview is `!Send` and
-/// must be dropped on the thread that created it.
-fn finish_webview_thread(state: WebViewState) {
-    let host = state.host;
-    drop(state);
-    unsafe {
-        let _ = DestroyWindow(host);
     }
 }
 
@@ -358,8 +356,6 @@ pub struct WryBrowserBackend {
     /// wake-up message is posted here.
     host: isize,
     commands: mpsc::Sender<Command>,
-    width: u32,
-    height: u32,
     sequence: u64,
     /// PNG frames come back over this channel; the GUI poll loop only ever
     /// does `try_recv`, so it never blocks on a slow webview thread.
@@ -383,8 +379,6 @@ impl WryBrowserBackend {
         Ok(Self {
             host,
             commands: command_tx,
-            width: SPIKE_WIDTH,
-            height: SPIKE_HEIGHT,
             sequence: 0,
             frame_rx,
         })
@@ -473,8 +467,6 @@ impl BrowserSourceBackend for WryBrowserBackend {
         if !(1..=8192).contains(&width) || !(1..=8192).contains(&height) {
             return Err(BrowserSourceError::InvalidDimensions { width, height });
         }
-        self.width = width;
-        self.height = height;
         self.send(Command::Resize { width, height })
     }
 

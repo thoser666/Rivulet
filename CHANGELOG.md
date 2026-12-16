@@ -4,10 +4,9 @@
   WebView2 backend created its own `winit` event loop on a worker thread, and
   winit allows one event loop per process; eframe already owns it on the main
   thread, so every spawn failed with `EventLoop can't be recreated` and the
-  backend never became available. The backend now hosts WebView2 in a small
-  Win32 tool window it creates itself (never shown on the desktop) and pumps
-  its messages with `GetMessageW` on the worker thread; no winit loop is
-  needed. The three startup failures that all surfaced as "invalid browser
+  backend never became available. The backend now hosts WebView2 in a hidden
+  Win32 window it creates itself (never shown on the desktop) and pumps its
+  messages with `GetMessageW` on the worker thread; no winit loop is needed. The three startup failures that all surfaced as "invalid browser
   viewport dimensions: 320x180" now have their own `BrowserSourceError`
   variants (`BackendUnavailable`, `BackendExited`, `BackendTimeout`), and an
   undecodable capture reports `FrameDecode`. Tests: `wait_ready` error
