@@ -15,18 +15,24 @@ rivulet-core = { path = "../rivulet-core" }
 # platform webview system packages (libwebkit2gtk-dev etc.).
 [target.'cfg(windows)'.dependencies]
 wry = "0.57"
-winit = "0.30"
 # Direct access to the WebView2 COM API (`ICoreWebView2::CapturePreview`).
 webview2-com = "0.39"
 windows = { version = "=0.62.2", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
+    "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_UI_WindowsAndMessaging",
 ] }
 # PNG decode for the captured frame (also a dev-dependency for the spike test).
 image = { version = "0.25.1", default-features = false, features = ["png"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+# The regression test recreates the app's condition: the process already has
+# a winit event loop (eframe owns one in the real GUI).
+winit = "0.30"
 
 [dev-dependencies]
 # PNG decoding for frame capture; locked to the same major version the GUI

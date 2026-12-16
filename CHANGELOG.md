@@ -1,5 +1,18 @@
 ## [Unreleased]
 
+- fix(browser): **browser overlays finally render inside the app.** The native
+  WebView2 backend created its own `winit` event loop on a worker thread, and
+  winit allows one event loop per process; eframe already owns it on the main
+  thread, so every spawn failed with `EventLoop can't be recreated` and the
+  backend never became available. The backend now hosts WebView2 in a small
+  Win32 tool window it creates itself (never shown on the desktop) and pumps
+  its messages with `GetMessageW` on the worker thread; no winit loop is
+  needed. The three startup failures that all surfaced as "invalid browser
+  viewport dimensions: 320x180" now have their own `BrowserSourceError`
+  variants (`BackendUnavailable`, `BackendExited`, `BackendTimeout`), and an
+  undecodable capture reports `FrameDecode`. Tests: `wait_ready` error
+  mapping, the spike capture, a backend spawned beside an existing winit event
+  loop, and two backends in one process.
 - feat(gui): **the record view says when a take has no audio, and how many
   frames the capture dropped.** A session whose sources all fail to open runs
   with the audio branch off, so the file and the stream carried no sound and

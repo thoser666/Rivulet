@@ -31,6 +31,14 @@ pub enum BrowserSourceError {
         /// Bytes actually supplied by the backend.
         actual: usize,
     },
+    /// The native backend could not create its host window or webview.
+    BackendUnavailable(String),
+    /// The native backend ended before it could answer a command.
+    BackendExited,
+    /// The native backend did not become ready in time.
+    BackendTimeout,
+    /// A frame from the native backend could not be decoded.
+    FrameDecode(String),
 }
 
 impl fmt::Display for BrowserSourceError {
@@ -45,6 +53,14 @@ impl fmt::Display for BrowserSourceError {
                 f,
                 "invalid browser frame buffer size: expected {expected} bytes, got {actual}"
             ),
+            Self::BackendUnavailable(reason) => {
+                write!(f, "browser backend could not start: {reason}")
+            }
+            Self::BackendExited => write!(f, "browser backend stopped"),
+            Self::BackendTimeout => write!(f, "browser backend did not become ready in time"),
+            Self::FrameDecode(reason) => {
+                write!(f, "browser frame could not be decoded: {reason}")
+            }
         }
     }
 }
@@ -902,5 +918,30 @@ mod tests {
         sync_browser_backend(&mut backend, &config, &mut applied).unwrap();
         let changed = sync_browser_backend(&mut backend, &config, &mut applied).unwrap();
         assert!(!changed);
+    }
+
+    #[test]
+    fn backend_failures_name_their_own_cause() {
+        let cases = [
+            (
+                BrowserSourceError::BackendUnavailable("host window: access denied".to_owned()),
+                "browser backend could not start: host window: access denied",
+            ),
+            (BrowserSourceError::BackendExited, "browser backend stopped"),
+            (
+                BrowserSourceError::BackendTimeout,
+                "browser backend did not become ready in time",
+            ),
+            (
+                BrowserSourceError::FrameDecode("not a PNG".to_owned()),
+                "browser frame could not be decoded: not a PNG",
+            ),
+        ];
+        for (error, expected) in cases {
+            assert_eq!(error.to_string(), expected);
+            // The backend failures used to reuse `InvalidDimensions { 320, 180 }`
+            // as a catch-all; none of them may talk about a viewport.
+            assert!(!error.to_string().contains("viewport"));
+        }
     }
 }

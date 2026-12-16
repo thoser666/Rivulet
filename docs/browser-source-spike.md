@@ -169,14 +169,37 @@ A platform adapter can complete S5b when it:
 A proof of concept in `rivulet-browser` (described in `rivulet-browser/src/wry_backend.rs`)
 proves all remaining #215 risk items on Windows:
 
-- **Embedding:** a real WebView2 viewport is created with `wry` 0.57 inside a
-  dedicated `winit` 0.30 event-loop thread. `EventLoop` and `WebView` are
-  `!Send`, so the loop + app are built in the thread and the GUI side only
-  holds an `EventLoopProxy` + HWND. `EventLoopBuilderExtWindows::with_any_thread`
-  is required because the loop does not live on the main thread.
+- **Embedding:** a real WebView2 viewport is created with `wry` 0.57 on a
+  dedicated webview thread that owns a small Win32 host window of its own
+  (`CreateWindowExW`, `WS_POPUP` without `WS_VISIBLE`, `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`:
+  no desktop window, no taskbar button, never activated). The thread pumps
+  that window with
+  `GetMessageW`/`TranslateMessage`/`DispatchMessageW`; `wry` builds the
+  webview as a child of the host window via `build_as_child` and a
+  `raw-window-handle` wrapper around the HWND. No `winit` event loop is
+  involved. Earlier the adapter created a second `winit` 0.30 `EventLoop` on
+  the thread; winit allows only one event loop per process and eframe already
+  owns a winit loop on the main thread, so `EventLoopBuilder` failed with
+  `EventLoop can't be recreated` and the backend never started inside the GUI.
+  A plain Win32 window has no such limit.
 - **Decoupled contract:** commands (`navigate`, `resize`, `zoom`, `evaluate`)
-  flow one way through the proxy; frames come back the other way through the
-  existing `BrowserSourceBackend` contract (`BrowserFrame::new(w, h, rgba, seq)`).
+  flow one way over a channel; each queued command posts a private `WM_APP`
+  message to the host window so the pump wakes and drains the channel. Frames
+  come back the other way through the existing `BrowserSourceBackend`
+  contract (`BrowserFrame::new(w, h, rgba, seq)`).
+- **Startup failures have their own error kinds:** `spawn` waits for the first
+  report of the webview thread. A reported creation failure (host window or
+  webview) is `BrowserSourceError::BackendUnavailable(reason)`, a thread that
+  ended before reporting is `BackendExited`, and no answer within 5 s is
+  `BackendTimeout`. A capture whose PNG cannot be decoded is `FrameDecode`.
+  Before this split all of them surfaced as
+  `InvalidDimensions { width: 320, height: 180 }` - the size of the spike
+  surface, not the user's viewport.
+- **Resize is DPI independent:** the resize command sets the WebView2
+  controller bounds and sizes the container and host windows in physical
+  pixels directly, instead of going through wry's logical `set_bounds`, so a
+  capture always has exactly the configured pixel size even on a scaled
+  display.
 - **Frame capture via `ICoreWebView2::CapturePreview`:** renders PNG into an
   `IStream` (`CreateStreamOnHGlobal`), read back with `Stat`→`cbSize`,
   `Seek(STREAM_SEEK_SET)` and `Read`, then decoded to RGBA on the calling
@@ -185,8 +208,13 @@ proves all remaining #215 risk items on Windows:
   window DC — the experiment is kept in the git history of the module.
 - **Verified end-to-end:** the `#[ignore]` spike test serves a pink
   (`#ca3b7f`) page from a local HTTP server and asserts the captured centre
-  pixel matches, with the correct 320×180 size, several runs in a row. Run
-  with `cargo test -p rivulet-browser -- --ignored`.
+  pixel matches, with the correct 320×180 size, several runs in a row. Two
+  more `#[ignore]` desktop tests pin the app condition: one creates a winit
+  event loop first and then spawns the backend (it must still capture - the
+  regression that broke the GUI), the other runs two backends in one process
+  and checks each captures its own page. The non-ignored test
+  `wait_ready_names_each_startup_failure` pins the three startup error kinds.
+  Run the desktop tests with `cargo test -p rivulet-browser -- --ignored`.
 
 Issue #227 turns the POC into the first production-adapter slice:
 
