@@ -1,5 +1,15 @@
 ## [Unreleased]
 
+- feat(gui): **the scene layer list now reads like OBS.** The source list in
+  the Scenes view shows the front layer in the top row (matching paint order,
+  where higher `z_order` is drawn later). Dragging a row onto the upper or
+  lower half of another row places it directly in front of or behind that
+  layer, and the properties panel has clear "Send to back", "Send backward",
+  "Bring forward" and "Bring to front" buttons beside the order menu. New
+  EN/DE key `composition_layers_hint`; the drag hint and the step labels now
+  say forward/backward instead of raise/lower. Tests check that the displayed
+  rows are the reverse of `scene_sources` and that the top row's layer is the
+  pixel the compositor paints on top.
 - fix(browser): **each browser source now renders its own page.** Every browser
   layer used to get the same picture: the app kept one `BrowserSource`, one
   backend and one preview texture, and the compositor handed that frame to

@@ -12132,6 +12132,14 @@ fn scene_to_stream_tutorial_connects_scene_authoring_to_the_output() {
         ("scenes_add", "Szene hinzufügen"),
         ("composition_add_source", "Quelle hinzufügen"),
         ("composition_layers", "Ebenen"),
+        (
+            "composition_layers_hint",
+            "Die oberste Zeile ist die vordere Ebene.",
+        ),
+        ("composition_menu_back", "Ganz nach hinten"),
+        ("composition_lower", "Nach hinten"),
+        ("composition_raise", "Nach vorne"),
+        ("composition_menu_front", "Ganz nach vorn"),
         ("composition_delete_source", "Quelle löschen"),
         ("scenes_save_snapshot", "Szenen-Snapshot speichern"),
         (

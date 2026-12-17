@@ -1241,6 +1241,16 @@ enum CompositionMenuAction {
     Copy,
 }
 
+/// Where a dragged layer lands relative to the row it is dropped on in the
+/// front-to-back layer list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LayerDropPlacement {
+    /// Directly in front of the target (the row above it in the list).
+    InFront,
+    /// Directly behind the target (the row below it in the list).
+    Behind,
+}
+
 fn scene_composition_default() -> bool {
     true
 }
@@ -2486,9 +2496,10 @@ pub struct RivuletApp {
     #[serde(skip)]
     composition_drag: Option<uuid::Uuid>,
     /// Row under the pointer while `composition_drag` is set, kept for the
-    /// frame in which egui reports the release before the hover.
+    /// frame in which egui reports the release before the hover. The placement
+    /// is the half of the row the pointer was over.
     #[serde(skip)]
-    composition_drop_hover: Option<uuid::Uuid>,
+    composition_drop_hover: Option<(uuid::Uuid, LayerDropPlacement)>,
     /// Source whose filter window is open (`None` = closed).
     #[serde(skip)]
     composition_filters_for: Option<uuid::Uuid>,
@@ -7244,14 +7255,7 @@ impl RivuletApp {
             }
         });
 
-        let entries: Vec<(
-            uuid::Uuid,
-            String,
-            rivulet_core::SourceKind,
-            bool,
-            bool,
-            i32,
-        )> = self
+        let mut entries: Vec<(uuid::Uuid, String, rivulet_core::SourceKind, bool, bool)> = self
             .source_manager
             .scene_sources(scene_id)
             .into_iter()
@@ -7265,23 +7269,32 @@ impl RivuletApp {
                             source.kind.clone(),
                             binding.visible,
                             binding.locked,
-                            binding.z_order,
                         )
                     })
             })
             .collect();
+        // `scene_sources` is back-to-front (ascending z, the paint order). OBS
+        // shows the front layer on top, so the list reads in reverse.
+        entries.reverse();
         if entries.is_empty() {
             ui.colored_label(colors.hint, self.tr("composition_empty"));
             return;
         }
 
         let mut drag_started: Option<uuid::Uuid> = None;
-        let mut drop_hover: Option<uuid::Uuid> = None;
+        let mut drop_hover: Option<(uuid::Uuid, LayerDropPlacement)> = None;
         let mut menu_action: Option<(CompositionMenuAction, uuid::Uuid)> = None;
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
-                ui.label(self.tr("composition_layers"));
-                for (id, name, kind, visible, locked, z_order) in &entries {
+                ui.horizontal(|ui| {
+                    ui.label(self.tr("composition_layers"));
+                    ui.label(
+                        egui::RichText::new(self.tr("composition_layers_hint"))
+                            .small()
+                            .color(colors.hint),
+                    );
+                });
+                for (id, name, kind, visible, locked) in &entries {
                     let selected = self.selected_composition_source == Some(*id);
                     let state = match (*visible, *locked) {
                         (true, true) => String::new(),
@@ -7300,7 +7313,7 @@ impl RivuletApp {
                         let response = ui.add(
                             egui::Button::selectable(
                                 selected,
-                                format!("{} · {} · z{}", name, kind.label(), z_order),
+                                format!("{} · {}", name, kind.label()),
                             )
                             .sense(egui::Sense::click_and_drag()),
                         );
@@ -7369,17 +7382,30 @@ impl RivuletApp {
                         });
                         ui.small(state);
                     });
-                    // Drop feedback while dragging: the row under the pointer
-                    // is outlined, and the order only changes on release.
+                    // Drop feedback while dragging: the half of the row under
+                    // the pointer decides whether the layer lands in front of
+                    // or behind it. A line shows where it will go; the order
+                    // only changes on release.
                     if self.composition_drag.is_some()
                         && ui.rect_contains_pointer(row.response.rect)
                     {
-                        drop_hover = Some(*id);
-                        ui.painter().rect_stroke(
-                            row.response.rect.expand(1.0),
-                            3.0,
+                        let rect = row.response.rect;
+                        let pointer_y = ui
+                            .input(|input| input.pointer.interact_pos())
+                            .map_or(rect.center().y, |pointer| pointer.y);
+                        let placement = if pointer_y < rect.center().y {
+                            LayerDropPlacement::InFront
+                        } else {
+                            LayerDropPlacement::Behind
+                        };
+                        drop_hover = Some((*id, placement));
+                        let y = match placement {
+                            LayerDropPlacement::InFront => rect.top(),
+                            LayerDropPlacement::Behind => rect.bottom(),
+                        };
+                        ui.painter().line_segment(
+                            [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
                             egui::Stroke::new(2.0, colors.success),
-                            egui::StrokeKind::Inside,
                         );
                     }
                 }
@@ -7516,12 +7542,26 @@ impl RivuletApp {
                             .set_transform(source_id, scene_id, transform);
                         self.source_manager.set_crop(source_id, scene_id, crop);
                     }
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if theme::accent_button(ui, self.tr("composition_menu_back")).clicked() {
+                            self.apply_composition_menu(
+                                CompositionMenuAction::ToBack,
+                                source_id,
+                                scene_id,
+                            );
+                        }
                         if theme::accent_button(ui, self.tr("composition_lower")).clicked() {
                             self.step_composition_source(source_id, scene_id, -1);
                         }
                         if theme::accent_button(ui, self.tr("composition_raise")).clicked() {
                             self.step_composition_source(source_id, scene_id, 1);
+                        }
+                        if theme::accent_button(ui, self.tr("composition_menu_front")).clicked() {
+                            self.apply_composition_menu(
+                                CompositionMenuAction::ToFront,
+                                source_id,
+                                scene_id,
+                            );
                         }
                         if theme::accent_button(ui, self.tr("composition_copy")).clicked() {
                             self.copy_selected_composition_source();
@@ -7569,8 +7609,8 @@ impl RivuletApp {
                 let target = drop_hover.or(self.composition_drop_hover);
                 self.composition_drag = None;
                 self.composition_drop_hover = None;
-                if let Some(target) = target {
-                    self.move_composition_source_before(dragged, scene_id, target);
+                if let Some((target, placement)) = target {
+                    self.move_composition_source_relative(dragged, scene_id, target, placement);
                 }
             } else {
                 self.composition_drop_hover = drop_hover;
@@ -7591,13 +7631,7 @@ impl RivuletApp {
         scene_id: uuid::Uuid,
     ) {
         self.selected_composition_source = Some(source_id);
-        let locked = self
-            .source_manager
-            .scene_sources(scene_id)
-            .into_iter()
-            .find(|binding| binding.source_id == source_id)
-            .map(|binding| binding.locked)
-            .unwrap_or(false);
+        let locked = self.composition_source_locked(source_id, scene_id);
         match action {
             CompositionMenuAction::Filters => self.composition_filters_for = Some(source_id),
             CompositionMenuAction::Properties => self.composition_filters_for = None,
@@ -7640,34 +7674,70 @@ impl RivuletApp {
         }
     }
 
-    /// Move a dragged layer in front of `target` and say so. A locked layer
-    /// keeps its place, like the Lower/Raise buttons do.
-    fn move_composition_source_before(
+    /// Move a dragged layer in front of or behind the row it was dropped on,
+    /// and say so. A locked layer keeps its place, like the order buttons do.
+    fn move_composition_source_relative(
         &mut self,
         dragged: uuid::Uuid,
         scene_id: uuid::Uuid,
         target: uuid::Uuid,
+        placement: LayerDropPlacement,
     ) {
         if dragged == target {
             return;
         }
-        let locked = self
+        let ids: Vec<uuid::Uuid> = self
             .source_manager
             .scene_sources(scene_id)
             .into_iter()
-            .find(|binding| binding.source_id == dragged)
-            .map(|binding| binding.locked)
-            .unwrap_or(false);
-        if locked {
+            .map(|binding| binding.source_id)
+            .collect();
+        let Some(drag_pos) = ids.iter().position(|id| *id == dragged) else {
+            return;
+        };
+        let Some(target_pos) = ids.iter().position(|id| *id == target) else {
+            return;
+        };
+        if self.composition_source_locked(dragged, scene_id) {
             self.scene_status = Some(self.tr("composition_source_locked").to_owned());
             return;
         }
+        let before = match placement {
+            LayerDropPlacement::InFront => {
+                if drag_pos == target_pos + 1 {
+                    return;
+                }
+                // In the back-to-front list, directly in front of the target
+                // means directly before the item that follows it.
+                ids.iter()
+                    .skip(target_pos + 1)
+                    .find(|id| **id != dragged)
+                    .copied()
+            }
+            LayerDropPlacement::Behind => {
+                if drag_pos + 1 == target_pos {
+                    return;
+                }
+                Some(target)
+            }
+        };
         if self
             .source_manager
-            .move_source_before(dragged, scene_id, Some(target))
+            .move_source_before(dragged, scene_id, before)
         {
             self.scene_status = Some(self.tr("composition_order_changed").to_owned());
         }
+    }
+
+    /// Whether the scene item is locked in this scene; a missing binding is
+    /// not locked.
+    fn composition_source_locked(&self, source_id: uuid::Uuid, scene_id: uuid::Uuid) -> bool {
+        self.source_manager
+            .scene_sources(scene_id)
+            .into_iter()
+            .find(|binding| binding.source_id == source_id)
+            .map(|binding| binding.locked)
+            .unwrap_or(false)
     }
 
     /// The filter window the source list's right-click menu opens. It reuses
@@ -10944,14 +11014,7 @@ impl RivuletApp {
     /// single `z_order`, so two layers can never share a z value and a tie can
     /// never turn the step into a no-op. A locked layer keeps its place.
     fn step_composition_source(&mut self, source_id: uuid::Uuid, scene_id: uuid::Uuid, steps: i32) {
-        let locked = self
-            .source_manager
-            .scene_sources(scene_id)
-            .into_iter()
-            .find(|binding| binding.source_id == source_id)
-            .map(|binding| binding.locked)
-            .unwrap_or(false);
-        if locked {
+        if self.composition_source_locked(source_id, scene_id) {
             self.scene_status = Some(self.tr("composition_source_locked").to_owned());
             return;
         }
@@ -24115,13 +24178,70 @@ mod composition_menu_tests {
     }
 
     #[test]
-    fn a_dragged_layer_lands_in_front_of_the_row_it_drops_on() {
+    fn a_dragged_layer_lands_in_front_of_or_behind_the_drop_target() {
         let (mut app, scene, [back, middle, front]) = app_with_layers();
-        app.move_composition_source_before(front, scene, back);
-        assert_eq!(order(&app, scene), vec![front, back, middle]);
+        app.move_composition_source_relative(back, scene, middle, LayerDropPlacement::InFront);
+        assert_eq!(order(&app, scene), vec![middle, back, front]);
         assert!(
             app.scene_status.is_some(),
             "a drop must say that the order changed"
+        );
+
+        let (mut app, scene, [back, middle, front]) = app_with_layers();
+        app.move_composition_source_relative(front, scene, middle, LayerDropPlacement::Behind);
+        assert_eq!(order(&app, scene), vec![back, front, middle]);
+    }
+
+    fn composed_center(app: &RivuletApp, scene_id: uuid::Uuid) -> [u8; 3] {
+        let scene = app.scenes.get(scene_id).expect("scene");
+        let composed = rivulet_core::compose_scene(
+            scene,
+            &app.source_manager,
+            "collection",
+            "profile",
+            None,
+            &std::collections::HashMap::new(),
+        )
+        .expect("visible layers compose");
+        let offset = ((composed.height / 2 * composed.width + composed.width / 2) * 4) as usize;
+        [
+            composed.rgba[offset],
+            composed.rgba[offset + 1],
+            composed.rgba[offset + 2],
+        ]
+    }
+
+    #[test]
+    fn the_top_row_is_the_layer_the_compositor_paints_on_top() {
+        let mut app = RivuletApp::default();
+        let scene_id = app.scenes.add(rivulet_core::Scene::new("Main".to_string()));
+        app.scenes.switch_to(scene_id);
+        let canvas = rivulet_core::Transform::new(0.0, 0.0, 1920.0, 1080.0);
+        let back = app.source_manager.add_source(
+            rivulet_core::Source::new("Back".to_string(), rivulet_core::SourceKind::Color)
+                .with_transform(canvas.clone()),
+        );
+        let middle = app.source_manager.add_source(
+            rivulet_core::Source::new("Middle".to_string(), rivulet_core::SourceKind::Image)
+                .with_transform(canvas.clone()),
+        );
+        let front = app.source_manager.add_source(
+            rivulet_core::Source::new("Front".to_string(), rivulet_core::SourceKind::Text)
+                .with_transform(canvas),
+        );
+        for id in [back, middle, front] {
+            app.source_manager.bind_source(id, scene_id, None);
+        }
+        assert_eq!(
+            composed_center(&app, scene_id),
+            rivulet_core::layer_tile_color(&rivulet_core::SourceKind::Text),
+            "the top row (Front) must be painted over the others"
+        );
+        app.move_composition_source_relative(back, scene_id, front, LayerDropPlacement::InFront);
+        assert_eq!(
+            composed_center(&app, scene_id),
+            rivulet_core::layer_tile_color(&rivulet_core::SourceKind::Color),
+            "Back is now in front of Front and must win in the composed picture"
         );
     }
 
@@ -24153,7 +24273,7 @@ mod composition_menu_tests {
         let (mut app, scene, [back, middle, _front]) = app_with_layers();
         app.source_manager.set_locked(middle, scene, true);
         app.apply_composition_menu(CompositionMenuAction::ToFront, middle, scene);
-        app.move_composition_source_before(middle, scene, back);
+        app.move_composition_source_relative(middle, scene, back, LayerDropPlacement::InFront);
         assert_eq!(
             order(&app, scene),
             vec![back, middle, order(&app, scene)[2]]
@@ -24207,13 +24327,20 @@ mod composition_menu_tests {
         harness.run();
         harness.root().get_by_label_contains("Order").click();
         harness.run();
-        harness.root().get_by_label("Bring to front").click();
+        // The properties panel has the same button; the context menu is the
+        // node drawn last, in the popup layer.
+        harness
+            .root()
+            .get_all_by_label("Bring to front")
+            .last()
+            .expect("context menu entry")
+            .click();
         harness.run();
         assert_eq!(order(harness.state(), scene), vec![middle, front, back]);
     }
 
     #[test]
-    fn dragging_a_layer_onto_another_reorders_it() {
+    fn dragging_a_layer_onto_the_upper_half_of_a_row_puts_it_in_front() {
         use egui_kittest::kittest::Queryable;
 
         let (app, scene, [back, middle, front]) = app_with_layers();
@@ -24223,11 +24350,37 @@ mod composition_menu_tests {
             .get_by_label_contains("Front ·")
             .rect()
             .center();
-        let to = harness
+        let back_rect = harness.root().get_by_label_contains("Back ·").rect();
+        let to = egui::pos2(back_rect.center().x, back_rect.top() + 2.0);
+        harness.drag_at(from);
+        harness.run();
+        harness.hover_at(from + egui::vec2(0.0, 6.0));
+        harness.run();
+        harness.hover_at(to);
+        harness.run();
+        harness.drop_at(to);
+        harness.run();
+        harness.run();
+        assert_eq!(order(harness.state(), scene), vec![back, front, middle]);
+        assert!(
+            harness.state().scene_status.is_some(),
+            "a drop must say that the order changed"
+        );
+    }
+
+    #[test]
+    fn dragging_a_layer_onto_the_lower_half_of_a_row_puts_it_behind() {
+        use egui_kittest::kittest::Queryable;
+
+        let (app, scene, [back, middle, front]) = app_with_layers();
+        let mut harness = composition_harness(app);
+        let from = harness
             .root()
-            .get_by_label_contains("Back ·")
+            .get_by_label_contains("Front ·")
             .rect()
             .center();
+        let back_rect = harness.root().get_by_label_contains("Back ·").rect();
+        let to = egui::pos2(back_rect.center().x, back_rect.bottom() - 2.0);
         harness.drag_at(from);
         harness.run();
         harness.hover_at(from + egui::vec2(0.0, 6.0));
@@ -24238,6 +24391,52 @@ mod composition_menu_tests {
         harness.run();
         harness.run();
         assert_eq!(order(harness.state(), scene), vec![front, back, middle]);
+    }
+
+    #[test]
+    fn the_layer_list_shows_the_front_layer_in_the_top_row() {
+        use egui_kittest::kittest::Queryable;
+
+        let (app, scene, [back, middle, front]) = app_with_layers();
+        let mut harness = composition_harness(app);
+        let front_rect = harness.root().get_by_label_contains("Front · Text").rect();
+        let middle_rect = harness
+            .root()
+            .get_by_label_contains("Middle · Image")
+            .rect();
+        let back_rect = harness.root().get_by_label_contains("Back · Color").rect();
+        assert!(
+            front_rect.top() < middle_rect.top() && middle_rect.top() < back_rect.top(),
+            "top row must be the front layer, then middle, then back"
+        );
+        assert_eq!(order(harness.state(), scene), vec![back, middle, front]);
+
+        // The order buttons change both the list and the paint order.
+        harness.root().get_by_label_contains("Back · Color").click();
+        harness.run();
+        harness.root().get_by_label("Bring forward").click();
+        harness.run();
+        harness.run();
+        assert_eq!(order(harness.state(), scene), vec![middle, back, front]);
+        let front_rect = harness.root().get_by_label_contains("Front ·").rect();
+        let back_rect = harness.root().get_by_label_contains("Back ·").rect();
+        let middle_rect = harness.root().get_by_label_contains("Middle ·").rect();
+        assert!(
+            front_rect.top() < back_rect.top() && back_rect.top() < middle_rect.top(),
+            "after Bring forward, Back must sit directly below Front"
+        );
+
+        // Bring to front moves it to the top row.
+        harness.root().get_by_label("Bring to front").click();
+        harness.run();
+        harness.run();
+        assert_eq!(order(harness.state(), scene), vec![middle, front, back]);
+        let back_rect = harness.root().get_by_label_contains("Back ·").rect();
+        let front_rect = harness.root().get_by_label_contains("Front ·").rect();
+        assert!(
+            back_rect.top() < front_rect.top(),
+            "Back must be the top row after Bring to front"
+        );
     }
 
     #[test]
