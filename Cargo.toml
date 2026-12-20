@@ -49,7 +49,7 @@ base64 = "0.22"
 # feature still stays off for the reason above. The list below is wasmtime 51's
 # default feature set WITHOUT `cache` - every other default stays enabled, so
 # plugin runtime behaviour is unchanged.
-wasmtime = { version = "51.0.1", default-features = false, features = [
+wasmtime = { version = "51.0.2", default-features = false, features = [
     "anyhow",
     "async",
     "backtrace",
@@ -76,7 +76,7 @@ wasmtime = { version = "51.0.1", default-features = false, features = [
     "compile-time-builtins",
     "wit-parser",
 ] }
-wasmtime-wasi = "51.0.1"
+wasmtime-wasi = "51.0.2"
 
 [profile.release]
 # Release build settings. Debug info is deliberately PRESERVED (no `strip`, no

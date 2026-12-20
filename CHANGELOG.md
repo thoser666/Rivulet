@@ -1,5 +1,18 @@
 ## [Unreleased]
 
+- fix(deps): **wasmtime 51.0.2 clears three December RustSec advisories.**
+  RustSec published `RUSTSEC-2026-0691`, `-0692` and `-0693` against wasmtime
+  51.0.1 on 2026-12-17 (a nested Wasm entry on an async fiber can abort the
+  host, Winch table operations can corrupt host memory, and GC on another
+  thread can panic the host). The workspace now requires and resolves
+  `wasmtime`/`wasmtime-wasi` 51.0.2 in both lockfiles, the Flatpak offline
+  crate pin is regenerated, and the pinning guard encodes the `>= 51.0.2`
+  band.
+- ci(deps): **action pins move to CodeQL v4.39.7, action-gh-release v3.1.0
+  and SignPath v3.3.** Upstream released these while the branch was in review,
+  and the blocking `Stale Action Pins (gate)` rejects same-major updates it
+  has not taken. The workflow pins, generated pin table, pinning tests and
+  SignPath self-test move together.
 - feat(gui): **the scene layer list now reads like OBS.** The source list in
   the Scenes view shows the front layer in the top row (matching paint order,
   where higher `z_order` is drawn later). Dragging a row onto the upper or
