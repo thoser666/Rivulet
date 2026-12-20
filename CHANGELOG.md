@@ -7,7 +7,9 @@
   thread can panic the host). The workspace now requires and resolves
   `wasmtime`/`wasmtime-wasi` 51.0.2 in both lockfiles, the Flatpak offline
   crate pin is regenerated, and the pinning guard encodes the `>= 51.0.2`
-  band.
+  band. A yanked `owned_ttf_parser` 0.25.1 also moves to 0.25.3 in the
+  workspace lockfile and Flatpak crate pin, because `Cargo Deny` fails on
+  yanked crates.
 - ci(deps): **action pins move to CodeQL v4.39.7, action-gh-release v3.1.0
   and SignPath v3.3.** Upstream released these while the branch was in review,
   and the blocking `Stale Action Pins (gate)` rejects same-major updates it
