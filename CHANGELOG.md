@@ -1,5 +1,16 @@
 ## [Unreleased]
 
+- fix(ci): **the weekly OBS report no longer misclassifies non-candidates.**
+  Candidate extraction now reads only top-level release-note bullets, so
+  section headings such as `33.0 New Features` and indented `+` sub-bullets no
+  longer count as feature notes. Removal and deprecation bullets stay out of
+  the candidate path even when they contain an addition word (for example
+  `Removed support for Qt 6.4-6.9`); the informational removals section still
+  lists them. Audio-monitoring notes such as `Added hotkeys for controlling
+  audio monitoring of a source` are linked to tracking issue #486 under
+  `### Tracked by existing issues` instead of being listed as already
+  represented, and the candidate sync skips them so it files no duplicate
+  issue. Self-test, pinning guard and `docs/obs-upstream-check.md` updated.
 - ci(obs): **the weekly vision sweep no longer counts its own OBS candidate
   threads as community wishes.** Every candidate issue carries `feature` and
   `obs-upstream`, so the wish triage picked the open ones up again through the
@@ -49,7 +60,6 @@
   `obs_upstream_candidate_issues_are_deduplicated_by_title` pins both payloads
   so a body-only PATCH cannot come back; `docs/obs-upstream-check.md` records
   the rule.
-
 - fix(deps): **wasmtime 51.0.2 clears three December RustSec advisories.**
   RustSec published `RUSTSEC-2026-0691`, `-0692` and `-0693` against wasmtime
   51.0.1 on 2026-12-17 (a nested Wasm entry on an async fiber can abort the

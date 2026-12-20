@@ -57,17 +57,48 @@ TRAILING_AUTHOR = re.compile(r"\s*\[[^\[\]]*\]\s*$")
 # duplicate when the release note is read in the other one.
 PR_REFERENCE = re.compile(r"\s*(?:\(\[#\d+\]\([^)]*\)\)|\(#\d+\))\s*", re.IGNORECASE)
 FEATURE_WORDS = re.compile(r"\b(add|added|introduce|introduced|support|supports|new|feature|implemented)\b", re.I)
+# Release-note bullets only: section headings (e.g. "33.0 New Features"), plain
+# paragraphs, checksum lines and indented `+` sub-bullets must never become
+# candidates. `is_removal_note` strips the trailing author/PR decoration later.
+RELEASE_BULLET = re.compile(r"^[-*+]\s+(.+?)\s*$")
 # Upstream also takes behaviour away: "Removed …", "Deprecated …", "Dropped
-# support for …", "… is no longer available". Those lines contain none of the
-# feature words, so the feature-note filter dropped them and a removal that can
-# break Rivulet's OBS import (or a documented workflow) never reached the
-# weekly report. They are reported on their own and deliberately do not become
-# candidates: there is nothing to adopt.
-REMOVAL_WORDS = re.compile(
-    r"\b(remov(?:e|ed|es|ing|al)|deprecat(?:e|ed|es|ing|ion)|drop(?:ped|s|ping)"
-    r"|retir(?:e|ed|es|ing)|discontinu(?:e|ed|es)|no longer)\b",
+# support for …", "… is no longer available". Those lines are reported in
+# their own informational section and are deliberately excluded from the
+# candidate path: there is nothing to adopt.
+REMOVAL_TERMS = (
+    r"remov(?:e|ed|es|ing|al)|deprecat(?:e|ed|es|ing|ion)"
+    r"|drop(?:ped|s|ping)?|retir(?:e|ed|es|ing)"
+    r"|discontinu(?:e|ed|es|ing|ation)|no longer"
+)
+REMOVAL_WORDS = re.compile(rf"\b(?:{REMOVAL_TERMS})\b", re.I)
+# A line such as "Removed support for Qt" contains the feature word "support"
+# but has no feature to adopt, so removal and deprecation leads are excluded
+# from candidates on purpose. A line that starts with an addition verb ("Added
+# a guard when a source was removed") stays a candidate.
+REMOVAL_LEAD = re.compile(rf"^(?:{REMOVAL_TERMS})\b", re.I)
+PASSIVE_REMOVAL = re.compile(
+    r"\b(?:has|have|had|is|are|was|were|been)\s+(?:been\s+)?"
+    r"(?:removed|deprecated|dropped|retired|discontinued)\b"
+    r"|\bno longer\s+(?:supported|available|works?|included|shipped)\b",
     re.I,
 )
+ADDITION_LEAD = re.compile(
+    r"^(?:add(?:s|ed|ing)?|introduc(?:e|es|ed|ing)|support(?:s|ed|ing)"
+    r"|implement(?:s|ed|ing)?|new)\b",
+    re.I,
+)
+# Upstream notes that already belong to an open Rivulet tracking issue. They
+# are not catalog-covered ("Already represented") and must not file a second
+# issue; the report links them to the existing thread instead. Audio-monitoring
+# hotkeys are part of the Advanced Audio Properties scope in issue #486.
+TRACKED_ISSUES = (
+    {
+        "issue": 486,
+        "title": "Advanced Audio Properties",
+        "terms": ("audio monitoring",),
+    },
+)
+ISSUE_URL = "https://github.com/thoser666/Rivulet/issues/{number}"
 # Issue labels that mark a request as an open product wish (triage only).
 # "enhancement"/"epic" deliberately are NOT wishes: in this repository they
 # mean roadmap-tracked milestone work, which the sweep lists separately
@@ -322,8 +353,8 @@ def sync_candidate_issues(
     updated: list[int] = []
     kept_closed: list[int] = []
     for line in candidate_lines(release.get("body", "")):
-        covered, _ = classify([line], load_catalog())
-        if covered:
+        covered, _, tracked = classify([line], load_catalog())
+        if covered or tracked:
             continue
         decision, matches = vision_fit(line, vision)
         body = candidate_issue_body(tag, line, decision, matches)
@@ -402,16 +433,41 @@ def is_roadmap_tracked(issue: dict) -> bool:
 
 
 def note_lines(body: str) -> list[str]:
-    """Release-note bullets, deduplicated and kept in upstream order.
+    """Top-level Markdown release-note bullets, deduplicated in upstream order.
 
     Shared by both extractors below, so feature notes and removal/deprecation
-    notes read exactly the same set of lines and only the word filter differs.
+    notes read the same set of bullets: headings, paragraphs, checksum lines
+    and indented `+` sub-bullets are deliberately ignored.
     """
-    return list(dict.fromkeys(line.strip(" -*\t") for line in body.splitlines() if line.strip(" -*\t")))
+    bullets = []
+    for raw in body.splitlines():
+        match = RELEASE_BULLET.match(raw.rstrip())
+        if match:
+            bullets.append(match.group(1).strip())
+    return list(dict.fromkeys(bullets))
+
+
+def is_removal_note(line: str) -> bool:
+    """True for pure removal/deprecation bullets, even when they say "support".
+
+    A line that starts with an addition verb ("Added … when a source was
+    removed") stays a candidate; a removal verb at the start or a passive
+    removal/deprecation without an addition lead does not.
+    """
+    core = TRAILING_AUTHOR.sub("", PR_REFERENCE.sub(" ", line).strip()).strip()
+    if REMOVAL_LEAD.match(core):
+        return True
+    if ADDITION_LEAD.match(core):
+        return False
+    return bool(PASSIVE_REMOVAL.search(core))
 
 
 def candidate_lines(body: str) -> list[str]:
-    return [line for line in note_lines(body) if FEATURE_WORDS.search(line)]
+    return [
+        line
+        for line in note_lines(body)
+        if FEATURE_WORDS.search(line) and not is_removal_note(line)
+    ]
 
 
 def removal_lines(body: str) -> list[str]:
@@ -424,14 +480,36 @@ def removal_lines(body: str) -> list[str]:
     return [line for line in note_lines(body) if REMOVAL_WORDS.search(line)]
 
 
-def classify(lines: list[str], catalog: list[dict]) -> tuple[list[str], list[str]]:
-    covered, review = [], []
+def tracked_issue(line: str) -> dict | None:
+    """The existing Rivulet issue that owns this upstream note, if any."""
+    text = line.lower()
+    for entry in TRACKED_ISSUES:
+        if any(re.search(rf"\b{re.escape(term.lower())}\b", text) for term in entry["terms"]):
+            return entry
+    return None
+
+
+def issue_link(entry: dict) -> str:
+    return f"[#{entry['issue']} {entry['title']}]({ISSUE_URL.format(number=entry['issue'])})"
+
+
+def classify(lines: list[str], catalog: list[dict]) -> tuple[list[str], list[str], list[tuple[str, dict]]]:
+    """Split candidates into (covered, review, tracked).
+
+    A tracked note belongs to an existing issue, so it is neither listed as
+    "already represented" nor sent through catalog keyword matching.
+    """
+    covered, review, tracked = [], [], []
     for line in lines:
+        entry = tracked_issue(line)
+        if entry is not None:
+            tracked.append((line, entry))
+            continue
         if any(alias.lower() in line.lower() for item in catalog for alias in [item.get("id", ""), *item.get("aliases", [])]):
             covered.append(line)
         else:
             review.append(line)
-    return covered, review
+    return covered, review, tracked
 
 
 def vision_fit(line: str, vision: dict) -> tuple[str, list[str]]:
@@ -448,6 +526,8 @@ def vision_fit(line: str, vision: dict) -> tuple[str, list[str]]:
 def strong_fit_rows(lines: list[str], vision: dict) -> list[tuple[str, list[str]]]:
     rows = []
     for line in lines:
+        if tracked_issue(line) is not None:
+            continue
         label, matches = vision_fit(line, vision)
         if label == "strong-fit":
             rows.append((line, matches))
@@ -563,8 +643,8 @@ def review_checklist(release: dict, issues: list[dict] | None) -> str:
     vision = load_vision()
     items = []
     for line in candidate_lines(release.get("body", "")):
-        covered, _ = classify([line], load_catalog())
-        if covered:
+        covered, _, tracked = classify([line], load_catalog())
+        if covered or tracked:
             continue
         label, matches = vision_fit(line, vision)
         items.append(f"- [ ] OBS: {line.replace('|', '\\|')} — {label} ({', '.join(matches) or 'none'})")
@@ -627,7 +707,7 @@ def report(release: dict, fixture: bool = False) -> str:
     vision = load_vision()
     lines = candidate_lines(release.get("body", ""))
     removals = removal_lines(release.get("body", ""))
-    covered, review = classify(lines, load_catalog())
+    covered, review, tracked = classify(lines, load_catalog())
     previous = previous_tag_from(STATE)
     result = [f"## OBS upstream check — {release.get('tag_name', 'unknown')}", "", f"Source: {'fixture' if fixture else 'GitHub API'}", f"Previous checked release: {previous or 'none'}", f"Feature-note candidates: {len(lines)}", f"Removal/deprecation notes: {len(removals)}", ""]
     if review:
@@ -636,12 +716,16 @@ def report(release: dict, fixture: bool = False) -> str:
             label, matches = vision_fit(line, vision)
             result.append(f"| {line.replace('|', '\\|')} | **{label}** | {', '.join(matches) or 'none'} |")
         result.append("")
+    if tracked:
+        result += ["### Tracked by existing issues", ""]
+        for line, entry in tracked:
+            result.append(f"- {line} — tracked in {issue_link(entry)}")
+        result.append("")
     if removals:
         result += [
             "### Removals and deprecations",
             "",
-            "Upstream removed or deprecated the behaviour named below. These notes carry no "
-            "addition wording, so the feature filter does not surface them; they are not "
+            "Upstream removed or deprecated the behaviour named below. These notes are not "
             "product candidates (no issue, no checklist row), but a removal or deprecation can "
             "break Rivulet's OBS import or a documented workflow — check before the next release.",
             "",
@@ -662,6 +746,78 @@ def self_test() -> None:
     assert strong_fit_rows(candidate_lines(fixture["body"]), vision)
     label, matches = vision_fit("New deterministic WebGPU stream API", vision)
     assert label == "strong-fit" and {"deterministic", "modern-rendering", "streamer-value"}.issubset(matches)
+
+    # Candidate extraction: headings and indented `+` sub-bullets are not
+    # standalone candidates, removal/deprecation notes stay out even when they
+    # contain "support" or "new", and audio-monitoring notes belong to #486
+    # instead of being marked "already represented".
+    release_body = (
+        "33.0 New Features\n"
+        "-----------------\n"
+        "* Added a new automated GPU capture [dev]\n"
+        "* Removed support for Qt 6.4-6.9 [RytoEX] ([#13969](https://github.com/obsproject/obs-studio/pull/13969))\n"
+        "* Deprecated APIs for audio source monitoring_type [Warchamp7] ([#13599](https://github.com/obsproject/obs-studio/pull/13599))\n"
+        "  + This is replaced by a new monitoring_enabled boolean\n"
+        "* Added hotkeys for controlling audio monitoring of a source [Warchamp7] ([#13599](https://github.com/obsproject/obs-studio/pull/13599))\n"
+        "* Added a guard when a source was removed [dev]\n"
+    )
+    hotkey_line = (
+        "Added hotkeys for controlling audio monitoring of a source [Warchamp7] "
+        "([#13599](https://github.com/obsproject/obs-studio/pull/13599))"
+    )
+    assert note_lines(
+        "33.0 New Features\n"
+        "- Added a dashed bullet\n"
+        "* Added a star bullet\n"
+        "+ Added a plus bullet\n"
+        "  + indented sub-bullet\n"
+        "-----------------\n"
+    ) == ["Added a dashed bullet", "Added a star bullet", "Added a plus bullet"]
+    assert is_removal_note("Removed support for Qt 6.4-6.9 [RytoEX]")
+    assert is_removal_note("Dropped support for FFmpeg 6.x and 7.x")
+    assert is_removal_note("Support for FFmpeg 6.x has been removed")
+    assert is_removal_note("Support for Qt 5 is no longer available")
+    assert not is_removal_note("Added a guard when a source was removed [dev]")
+    assert not is_removal_note("Supports multitrack video")
+    extracted = candidate_lines(release_body)
+    assert extracted == [
+        "Added a new automated GPU capture [dev]",
+        hotkey_line,
+        "Added a guard when a source was removed [dev]",
+    ], "only top-level addition bullets may be candidates"
+    assert "Removed support for Qt 6.4-6.9" not in extracted
+    assert not any("Deprecated" in line or "monitoring_enabled" in line for line in extracted)
+    # Removal/deprecation bullets remain visible in their own informational
+    # section even when they contain an addition word such as "support".
+    release_removals = removal_lines(release_body)
+    assert "Removed support for Qt 6.4-6.9 [RytoEX] ([#13969](https://github.com/obsproject/obs-studio/pull/13969))" in release_removals
+    assert "Deprecated APIs for audio source monitoring_type [Warchamp7] ([#13599](https://github.com/obsproject/obs-studio/pull/13599))" in release_removals
+    assert not any("monitoring_enabled" in line for line in release_removals)
+    # A tracked note is linked to its issue instead of being scored as a
+    # standalone strong-fit candidate.
+    strong_tracked = "Added deterministic audio monitoring for sources"
+    assert vision_fit(strong_tracked, vision)[0] == "strong-fit"
+    assert strong_fit_rows([strong_tracked], vision) == []
+    covered, review, tracked = classify(extracted, load_catalog())
+    assert hotkey_line not in covered, "audio-monitoring hotkeys must not be already represented"
+    assert [line for line, _ in tracked] == [hotkey_line]
+    assert tracked[0][1]["issue"] == 486
+    assert "Added a new automated GPU capture [dev]" in review
+    release_report = report({"tag_name": "33.0.0", "body": release_body}, fixture=True)
+    assert "Feature-note candidates: 3" in release_report
+    assert "33.0 New Features" not in release_report
+    assert "### Removals and deprecations" in release_report
+    assert "- Removed support for Qt 6.4-6.9" in release_report
+    assert "monitoring_enabled" not in release_report
+    assert "### Tracked by existing issues" in release_report
+    assert (
+        "tracked in [#486 Advanced Audio Properties]"
+        "(https://github.com/thoser666/Rivulet/issues/486)" in release_report
+    )
+    assert "### Already represented" not in release_report, (
+        "the audio-monitoring hotkey note must not be listed as already represented"
+    )
+
     # State round-trip: persist a checked release, then the delta tracking
     # must report it as the previous tag on the next run, and a corrupt or
     # missing state file must degrade to "none" instead of crashing.
@@ -724,6 +880,22 @@ def self_test() -> None:
     assert "Scene collections" not in checklist, "covered wishes are not checklist rows"
     assert "Crash when streaming" not in checklist, "bug reports are not checklist rows"
     assert "Wish: [#5" not in checklist, "OBS candidate threads get no second `Wish:` box"
+    non_candidate_release = {
+        "tag_name": "33.0.1",
+        "body": (
+            "33.0 New Features\n"
+            "* Removed support for Qt 6.4-6.9 [RytoEX]\n"
+            "* Added hotkeys for controlling audio monitoring of a source [Warchamp7]\n"
+        ),
+    }
+    tracked_checklist = review_checklist(non_candidate_release, [])
+    assert "audio monitoring" not in tracked_checklist, (
+        "a note tracked by issue #486 is not a second checklist row"
+    )
+    assert "Removed support" not in tracked_checklist
+    assert removal_lines(non_candidate_release["body"]) == [
+        "Removed support for Qt 6.4-6.9 [RytoEX]"
+    ], "headings and tracked notes are not removal notes"
     # Candidate-issue dedupe: an existing open issue for the same upstream
     # title is updated in place, only unseen titles create an issue, and a
     # second sweep over the same release notes must not file anything again.
@@ -816,6 +988,15 @@ def self_test() -> None:
     )
     assert (created_closed, updated_closed, kept_closed) == ([], [], [13])
     assert calls == [], "a closed canonical thread is neither reopened, updated, nor refiled"
+
+    # Tracked notes, headings, and removal/deprecation bullets never file a new
+    # issue: the tracked audio-monitoring note already belongs to #486.
+    calls.clear()
+    non_candidate_created, non_candidate_updated, non_candidate_closed = sync_candidate_issues(
+        non_candidate_release, [], "x/y", request=fake_request
+    )
+    assert (non_candidate_created, non_candidate_updated, non_candidate_closed) == ([], [], [])
+    assert calls == [], "tracked notes, headings and removals must not create issues"
 
     # Only strong-fit/review candidates file a new issue; a not-aligned note
     # stays in the report instead of growing the tracker.
