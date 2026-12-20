@@ -6,6 +6,33 @@ or deprecate behaviour. Candidates are compared
 with the versioned catalog in `scripts/obs-features.json` and classified against
 Rivulet's product vision in `scripts/vision-criteria.json`.
 
+## Candidate extraction
+
+Only top-level Markdown bullets (`*`, `-`, or `+`, with no indentation) that
+contain an addition word (`Added`, `New`, `Support`, `Implemented`, …) count as
+feature-note candidates. Section headings such as `33.0 New Features`, plain
+paragraphs, checksum lines, and indented `+` sub-bullets are ignored, so they
+never inflate the candidate count or appear in the review table, checklist, or
+candidate issues.
+
+Removal and deprecation bullets are excluded from the candidate path as well,
+even when they contain an addition word: `Removed support for Qt 6.4-6.9` or
+`Removed support for FFmpeg 6.x and 7.x` has no feature to adopt, so it is not
+a candidate. The informational **Removals and deprecations** section still
+lists them. A line that starts with an addition verb (for example `Added a
+guard when a source was removed`) stays a candidate.
+
+### Notes tracked by existing issues
+
+Some upstream notes belong to an existing open Rivulet issue instead of being
+new candidates. `TRACKED_ISSUES` in the checker currently links audio
+monitoring notes, including `Added hotkeys for controlling audio monitoring of
+a source`, to [#486 Advanced Audio Properties](https://github.com/thoser666/Rivulet/issues/486).
+These notes appear under `### Tracked by existing issues` with the issue link,
+are never listed under `### Already represented`, and do not file a second
+candidate issue. The weekly checklist already carries issue #486 as a wish, so
+the upstream note gets no duplicate checkbox.
+
 ## Vision decisions
 
 The report assigns each new candidate one of three advisory decisions:
@@ -35,8 +62,10 @@ with their own `Removal/deprecation notes:` count next to
 
 They are informational, not candidates: a removal has nothing to adopt, so it
 files no issue, gets no `- [ ] OBS:` checklist row and never enters the
-vision scoring. A note that both removes and adds (for example a
-replaced API) matches both filters and appears in both places.
+vision scoring. A note that leads with an addition and also mentions a removal
+(for example `Added a guard when a source was removed`) matches both filters
+and appears in both places; a bullet that leads with a removal verb is
+excluded from the candidate path.
 
 ## Automation
 
@@ -99,7 +128,8 @@ New issues are reserved for candidates that carry a product decision:
 `strong-fit` and `review`. A `not-aligned` note never grows the tracker; it
 stays in the weekly report (and its checklist row) for the maintainer who
 asked why OBS parity does not justify the change. Already-represented
-candidates are skipped the same way. Each new issue carries the `feature` and
+candidates and notes tracked by an existing issue (such as #486) are skipped
+the same way. Each new issue carries the `feature` and
 `obs-upstream` labels, so a sweep thread is distinguishable from the
 `weekly-vision-review` issue and from a plain community wish. The workflow
 creates `obs-upstream` itself (idempotently, via `gh label create --force`) and

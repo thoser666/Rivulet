@@ -5449,6 +5449,48 @@ fn obs_upstream_report_flags_removals_and_deprecations() {
 }
 
 #[test]
+fn obs_upstream_report_skips_non_candidates_and_links_audio_monitoring() {
+    // Weekly-report triage fixes: headings and indented `+` sub-bullets are not
+    // standalone feature notes, pure removal/deprecation bullets stay out even
+    // when they say "support" (e.g. "Removed support for Qt 6.4-6.9"), and
+    // audio-monitoring hotkeys belong to open issue #486 rather than the
+    // "Already represented" bucket.
+    let script = read("scripts/check-obs-upstream.py");
+    assert!(
+        script.contains("RELEASE_BULLET") && script.contains("def note_lines("),
+        "candidate extraction must parse top-level release-note bullets only"
+    );
+    assert!(
+        script.contains("REMOVAL_TERMS")
+            && script.contains("REMOVAL_LEAD")
+            && script.contains("PASSIVE_REMOVAL")
+            && script.contains("ADDITION_LEAD")
+            && script.contains("def is_removal_note("),
+        "pure removal/deprecation bullets must be excluded from candidates"
+    );
+    assert!(
+        script.contains("TRACKED_ISSUES")
+            && script.contains("\"terms\": (\"audio monitoring\",)")
+            && script.contains("\"issue\": 486")
+            && script.contains("### Tracked by existing issues"),
+        "audio-monitoring notes must link to existing issue #486, not Already represented"
+    );
+    assert!(
+        script.contains("if covered or tracked:"),
+        "tracked notes must not file a candidate issue or add a duplicate checklist row"
+    );
+    let docs = read("docs/obs-upstream-check.md");
+    assert!(
+        docs.contains("## Candidate extraction")
+            && docs.contains("top-level Markdown bullets")
+            && docs.contains("Removed support for Qt 6.4-6.9")
+            && docs.contains("TRACKED_ISSUES")
+            && docs.contains("#486"),
+        "checker docs must describe candidate filtering and the #486 tracking link"
+    );
+}
+
+#[test]
 fn ndi_output_is_wired_into_the_engine_and_gui() {
     // M5 #77: the NDI contract must actually publish — the engine embeds the
     // `ndisink` feed into every session pipeline and the GUI exposes the
