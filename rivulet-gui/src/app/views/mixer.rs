@@ -9,8 +9,16 @@ impl RivuletApp {
     /// Push the current [`AudioSource`] list into the engine (idempotent --
     /// called on every mixer edit and before every session start).
     pub(crate) fn sync_audio_routing(&mut self) {
+        // Meter state belongs to a source that is still in the mixer: a source
+        // the user removed must not leave its slot behind, so the meter cannot
+        // grow with every added and removed source.
+        self.source_levels
+            .retain(|id, _| self.audio_sources.iter().any(|source| source.id == *id));
         if self.audio_mixer_needs_sync {
-            self.engine.set_audio_sources(self.audio_sources.clone());
+            // Only the sources that started go into the engine: a device source
+            // whose endpoint is gone must not claim an audio branch, or the
+            // muxer writes a track without a sample description.
+            self.engine.set_audio_sources(self.engine_audio_sources());
             self.audio_mixer_needs_sync = false;
         }
         // Per-track bus model (issue #242): push bus/send-track edits into
@@ -561,10 +569,16 @@ impl RivuletApp {
             });
             ui.horizontal(|ui| {
                 ui.label(self.tr("filter_gain"));
+                let system_gain_label = self.tr("filter_track_system");
+                let mic_gain_label = self.tr("filter_track_microphone");
                 ui.add(
-                    egui::Slider::new(&mut self.system_filters.gain_db, -30.0..=30.0).text("Sys"),
+                    egui::Slider::new(&mut self.system_filters.gain_db, -30.0..=30.0)
+                        .text(system_gain_label),
                 );
-                ui.add(egui::Slider::new(&mut self.mic_filters.gain_db, -30.0..=30.0).text("Mic"));
+                ui.add(
+                    egui::Slider::new(&mut self.mic_filters.gain_db, -30.0..=30.0)
+                        .text(mic_gain_label),
+                );
             });
             egui::CollapsingHeader::new(self.tr("filter_eq"))
                 .default_open(false)

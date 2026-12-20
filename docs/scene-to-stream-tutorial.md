@@ -65,8 +65,12 @@ Im Szenen-Tab, im Bereich der aktiven Szene:
 Eine Szene ist eine Fläche von **1920×1080** — das ist der Koordinatenraum, in dem
 Position und Größe gelten, unabhängig von der Auflösung deines Monitors.
 
-- **Nach oben** / **Nach unten** verschieben die ausgewählte Ebene in der
-  Reihenfolge.
+- Die Ebenenliste liest sich wie in OBS:
+  Die oberste Zeile ist die vordere Ebene. Sie liegt im Bild ganz oben.
+- **Ganz nach hinten**, **Nach hinten**, **Nach vorne** und **Ganz nach vorn**
+  verschieben die ausgewählte Ebene in der Reihenfolge. Du kannst eine Zeile
+  auch auf eine andere ziehen: Die obere Hälfte der Zielzeile legt sie direkt
+  davor, die untere Hälfte direkt dahinter.
 - **Position** und **Größe** legen fest, wo die Ebene liegt und wie groß sie ist.
 - **Beschnitt** schneidet Ränder der Ebene weg.
 - **Deckkraft** blendet die Ebene ein und aus, **Sichtbar** schaltet sie ganz ab.

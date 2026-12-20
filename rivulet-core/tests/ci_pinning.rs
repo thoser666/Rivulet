@@ -113,24 +113,24 @@ const PINNED_ACTIONS: &[(&str, &str)] = &[
         "stable",
     ),
     (
-        "softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60",
-        "v3.0.5",
+        "softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3",
+        "v3.1.0",
     ),
     (
-        "github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3",
-        "v4.39.6",
+        "github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c",
+        "v4.39.7",
     ),
     (
-        "github/codeql-action/autobuild@819595899d1cfe1cc8699600736abce75d59edb3",
-        "v4.39.6",
+        "github/codeql-action/autobuild@536ab0cf61cdc964bbc218ac93b5274e7c297b2c",
+        "v4.39.7",
     ),
     (
-        "github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3",
-        "v4.39.6",
+        "github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c",
+        "v4.39.7",
     ),
     (
-        "github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3",
-        "v4.39.6",
+        "github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c",
+        "v4.39.7",
     ),
     (
         "actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec",
@@ -1247,7 +1247,7 @@ fn m6_audio_routing_phase2_gui_surface_is_pinned() {
         "fn draw_audio_source_filter_panel",
         "fn draw_audio_filter_fields",
         "fn audio_routing_badges",
-        "self.engine.set_audio_sources(self.audio_sources.clone())",
+        "self.engine.set_audio_sources(self.engine_audio_sources())",
         "audio_mixer_needs_sync",
         "audio_mixer_filter_source",
     ] {
@@ -1790,9 +1790,10 @@ fn wasmtime_cache_feature_stays_disabled_so_the_zstd_advisories_stay_gone() {
 }
 
 /// The patched bands moved again with the December advisories
-/// (`RUSTSEC-2026-0633` and the rest of the Wasmtime 49 set): the 49 line has no
-/// patched release, and the bands are `>= 50.0.4, < 51.0.0` and `>= 51.0.1`. A
-/// plain minimum comparison would accept 51.0.0, which is still vulnerable,
+/// (`RUSTSEC-2026-0633` and the rest of the Wasmtime 49 set, then
+/// `RUSTSEC-2026-0691` through `-0693`): the 49 line has no patched release,
+/// and the bands are `>= 50.0.4, < 51.0.0` and `>= 51.0.2`. A plain minimum
+/// comparison would accept 51.0.0 and 51.0.1, which are still vulnerable,
 /// which is why the release line is part of the check.
 fn wasmtime_version_is_patched(version: &str) -> bool {
     let mut parts = version.split('.').map(|part| part.parse::<u64>().ok());
@@ -1803,7 +1804,7 @@ fn wasmtime_version_is_patched(version: &str) -> bool {
     match major {
         0..=49 => false,
         50 => (minor, patch) >= (0, 4),
-        51 => (minor, patch) >= (0, 1),
+        51 => (minor, patch) >= (0, 2),
         _ => true,
     }
 }
@@ -1817,8 +1818,9 @@ fn wasmtime_stays_on_a_patched_release_for_the_2026_advisories() {
     // `Security` check failed on every commit until the workspace moved to the
     // patched release, then 49.0.7. On 2026-12-04/05 RustSec published fourteen
     // more against 49.0.7 and left the 49 line without a patched release, so the
-    // workspace moved to 51.0.1 (bands `>= 50.0.4` and `>= 51.0.1`). The
-    // manifest requirement is raised too, but a caret range cannot express which
+    // workspace moved to 51.0.1 (bands `>= 50.0.4` and `>= 51.0.1`), and on
+    // 2026-12-17 three advisories against 51.0.1 moved the 51 line to 51.0.2.
+    // The manifest requirement is raised too, but a caret range cannot express which
     // releases are excluded, so this
     // guard still pins the patched bands for the advised pair in both lockfiles
     // (the workspace one and the fuzz one, which is a separate workspace and
@@ -1839,15 +1841,15 @@ fn wasmtime_stays_on_a_patched_release_for_the_2026_advisories() {
                 wasmtime_version_is_patched(version),
                 "{lockfile} locks {crate_name} {version}, which is outside the patched \
                  bands for the 2026 advisories (`>= 50.0.4, < 51.0.0` \
-                 or `>= 51.0.1`); bump it instead of ignoring the advisories"
+                 or `>= 51.0.2`); bump it instead of ignoring the advisories"
             );
         }
     }
 
     // The band logic is exercised directly as well, so a future refactor cannot
-    // quietly turn it back into a plain minimum: 51.0.0 sits above the patched
-    // 50 line and still carries the December advisories, and the 49 line has no
-    // patched release at all.
+    // quietly turn it back into a plain minimum: 51.0.0 and 51.0.1 sit above
+    // the patched 50 line and still carry the December advisories, and the 49
+    // line has no patched release at all.
     for (version, patched) in [
         ("49.0.4", false),
         ("49.0.5", false),
@@ -1858,7 +1860,8 @@ fn wasmtime_stays_on_a_patched_release_for_the_2026_advisories() {
         ("50.0.4", true),
         ("50.9.9", true),
         ("51.0.0", false),
-        ("51.0.1", true),
+        ("51.0.1", false),
+        ("51.0.2", true),
         ("52.0.0", true),
     ] {
         assert_eq!(
@@ -1880,6 +1883,9 @@ fn wasmtime_stays_on_a_patched_release_for_the_2026_advisories() {
         "RUSTSEC-2026-0566",
         "RUSTSEC-2026-0573",
         "RUSTSEC-2026-0587",
+        "RUSTSEC-2026-0691",
+        "RUSTSEC-2026-0692",
+        "RUSTSEC-2026-0693",
         "wasmtime_stays_on_a_patched_release_for_the_2026_advisories",
     ] {
         assert!(
@@ -3256,7 +3262,7 @@ fn code_signing_automation_is_wired_up() {
         );
     }
     assert!(
-        build.contains("signpath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b"),
+        build.contains("signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb"),
         "build-package.yml must pin the SignPath action to the reviewed SHA"
     );
     assert!(
@@ -3292,7 +3298,7 @@ fn code_signing_automation_is_wired_up() {
 
     let signpath_check = read("scripts/test-signpath-config.py");
     assert!(
-        signpath_check.contains("a2c5b60d9c75f073142b653c354b632eedce097b")
+        signpath_check.contains("f6fab66967157cd0cb21458b70a4dcf0d0c273eb")
             && signpath_check.contains("signpath_enabled")
             && signpath_check.contains("--self-test"),
         "test-signpath-config.py must pin the action SHA and offer --self-test"
@@ -5284,6 +5290,20 @@ fn obs_upstream_candidate_issues_are_deduplicated_by_title() {
         script.contains("request(\"PATCH\"") && script.contains("request(\"POST\""),
         "an existing issue is updated (PATCH); only unseen titles are created (POST)"
     );
+    // A repo-wide label deletion strips `obs-upstream` from every thread. The
+    // update path used to PATCH only the body, so those open candidate threads
+    // stayed unlabelled forever; the update has to reconcile the labels too,
+    // merged with the thread's own labels because a PATCH replaces the set.
+    assert!(
+        script.contains("candidate_labels(existing)")
+            && script.contains("def candidate_labels(")
+            && script.contains("\"labels\": list(CANDIDATE_LABELS)"),
+        "both the update and the creation must carry the candidate labels"
+    );
+    assert!(
+        !script.contains("{\"body\": body})"),
+        "the update must not fall back to a body-only PATCH that drops the labels"
+    );
     assert!(
         script.contains("def fetch_tracked_issues(") && script.contains("state=\"all\""),
         "the dedupe must read closed issues too, so a decided thread cannot come back"
@@ -5338,6 +5358,13 @@ fn obs_upstream_weekly_check_also_reviews_rivulet_open_issues() {
             && workflow.contains("community-wish-candidates.md"),
         "the common report must carry the issue section and the community doc artifact"
     );
+    // `gh label create --force` rewrites the label, so a step without
+    // `--color` repaints it (#0E8A16) on every weekly run; the colour has to
+    // be part of the command to keep it stable.
+    assert!(
+        workflow.contains("gh label create \"$LABEL\"") && workflow.contains("--color \"BFD4F2\""),
+        "the weekly review label must keep its fixed colour on every --force update"
+    );
     assert!(
         workflow.contains("weekly-vision-review")
             && workflow.contains("gh issue create")
@@ -5362,6 +5389,15 @@ fn obs_upstream_weekly_check_also_reviews_rivulet_open_issues() {
             && script.contains("### Roadmap-tracked"),
         "enhancement/epic milestone work must be excluded from the wish review"
     );
+    // Candidate issues carry `feature` next to `obs-upstream`, so the wish
+    // sweep must exclude them by the dedicated label — otherwise every open
+    // OBS thread is reported (and checked off) twice in the same week.
+    assert!(
+        script.contains("CANDIDATE_LABEL = \"obs-upstream\"")
+            && script.contains("CANDIDATE_LABELS = (\"feature\", CANDIDATE_LABEL)")
+            && script.contains("if CANDIDATE_LABEL in labels:"),
+        "obs-upstream candidate threads must not be re-triaged as community wishes"
+    );
     let doc = read("docs/community-wish-candidates.md");
     assert!(
         doc.contains("<!-- COMMUNITY-WISH-CANDIDATES:START -->")
@@ -5369,6 +5405,88 @@ fn obs_upstream_weekly_check_also_reviews_rivulet_open_issues() {
             && doc.contains("Review policy")
             && doc.contains("Label taxonomy"),
         "the community doc must keep both generation markers and the review/label policy"
+    );
+}
+
+#[test]
+fn obs_upstream_report_flags_removals_and_deprecations() {
+    // Saving the behaviour of upstream removals: a "Removed …" / "Deprecated
+    // …" line carries none of the feature words, so the candidate filter
+    // dropped it and the weekly report stayed silent about the one kind of
+    // upstream change that can actually break Rivulet's OBS import. The notes
+    // are now extracted separately and listed in their own section, but stay
+    // out of the candidate path: a removal has nothing to adopt, so it files
+    // no issue and gets no checklist row.
+    let script = read("scripts/check-obs-upstream.py");
+    assert!(
+        script.contains("REMOVAL_WORDS") && script.contains("def removal_lines("),
+        "the checker must extract removal/deprecation notes from the release body"
+    );
+    assert!(
+        script.contains("### Removals and deprecations")
+            && script.contains("Removal/deprecation notes: {len(removals)}"),
+        "the report must carry a removals section and its own count next to the feature count"
+    );
+    assert!(
+        script.contains("removals = removal_lines(release.get(\"body\", \"\"))"),
+        "report() must read the removal notes"
+    );
+    // Both the issue sync and the checklist iterate candidate_lines: keeping
+    // that the only candidate source is what guarantees a removal never grows
+    // the tracker or the weekly review queue.
+    assert!(
+        script.contains("for line in candidate_lines(release.get(\"body\", \"\")):")
+            && !script.contains("for line in removal_lines("),
+        "only feature notes may become candidates, get issues, or get checklist rows"
+    );
+    let docs = read("docs/obs-upstream-check.md");
+    assert!(
+        docs.contains("Removals and deprecations")
+            && docs.contains("files no issue")
+            && docs.contains("REMOVAL_WORDS"),
+        "the checker docs must describe the removals section and its informational scope"
+    );
+}
+
+#[test]
+fn obs_upstream_report_skips_non_candidates_and_links_audio_monitoring() {
+    // Weekly-report triage fixes: headings and indented `+` sub-bullets are not
+    // standalone feature notes, pure removal/deprecation bullets stay out even
+    // when they say "support" (e.g. "Removed support for Qt 6.4-6.9"), and
+    // audio-monitoring hotkeys belong to open issue #486 rather than the
+    // "Already represented" bucket.
+    let script = read("scripts/check-obs-upstream.py");
+    assert!(
+        script.contains("RELEASE_BULLET") && script.contains("def note_lines("),
+        "candidate extraction must parse top-level release-note bullets only"
+    );
+    assert!(
+        script.contains("REMOVAL_TERMS")
+            && script.contains("REMOVAL_LEAD")
+            && script.contains("PASSIVE_REMOVAL")
+            && script.contains("ADDITION_LEAD")
+            && script.contains("def is_removal_note("),
+        "pure removal/deprecation bullets must be excluded from candidates"
+    );
+    assert!(
+        script.contains("TRACKED_ISSUES")
+            && script.contains("\"terms\": (\"audio monitoring\",)")
+            && script.contains("\"issue\": 486")
+            && script.contains("### Tracked by existing issues"),
+        "audio-monitoring notes must link to existing issue #486, not Already represented"
+    );
+    assert!(
+        script.contains("if covered or tracked:"),
+        "tracked notes must not file a candidate issue or add a duplicate checklist row"
+    );
+    let docs = read("docs/obs-upstream-check.md");
+    assert!(
+        docs.contains("## Candidate extraction")
+            && docs.contains("top-level Markdown bullets")
+            && docs.contains("Removed support for Qt 6.4-6.9")
+            && docs.contains("TRACKED_ISSUES")
+            && docs.contains("#486"),
+        "checker docs must describe candidate filtering and the #486 tracking link"
     );
 }
 
@@ -12092,11 +12210,18 @@ fn live_scene_composition_reaches_the_output() {
             continue;
         }
         pushes += 1;
-        let start = index.saturating_sub(20);
+        let start = index.saturating_sub(30);
+        // Composition happens right here for the UI-thread drains, or on the
+        // capture worker, whose frame the UI only hands to the encoder to start
+        // the pipeline.
+        let composed_nearby = lines[start..index]
+            .iter()
+            .any(|line| line.contains("compose_output_frame("));
+        let from_capture_worker = lines[start..index]
+            .iter()
+            .any(|line| line.contains("game_feed.as_mut()"));
         assert!(
-            lines[start..index]
-                .iter()
-                .any(|line| line.contains("compose_output_frame(")),
+            composed_nearby || from_capture_worker,
             "a capture frame reaches the encoder without composition at app.rs:{}",
             index + 1
         );
@@ -12166,6 +12291,14 @@ fn scene_to_stream_tutorial_connects_scene_authoring_to_the_output() {
         ("scenes_add", "Szene hinzufügen"),
         ("composition_add_source", "Quelle hinzufügen"),
         ("composition_layers", "Ebenen"),
+        (
+            "composition_layers_hint",
+            "Die oberste Zeile ist die vordere Ebene.",
+        ),
+        ("composition_menu_back", "Ganz nach hinten"),
+        ("composition_lower", "Nach hinten"),
+        ("composition_raise", "Nach vorne"),
+        ("composition_menu_front", "Ganz nach vorn"),
         ("composition_delete_source", "Quelle löschen"),
         ("scenes_save_snapshot", "Szenen-Snapshot speichern"),
         (

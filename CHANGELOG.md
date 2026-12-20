@@ -9,6 +9,307 @@
   replaced. GUI camera recording passes the selected preset's output rate.
   Providers that expose no usable rates keep the previous behaviour. Tests,
   `docs/camera-capture.md` and pinning guard updated.
+- fix(ci): **the weekly OBS report no longer misclassifies non-candidates.**
+  Candidate extraction now reads only top-level release-note bullets, so
+  section headings such as `33.0 New Features` and indented `+` sub-bullets no
+  longer count as feature notes. Removal and deprecation bullets stay out of
+  the candidate path even when they contain an addition word (for example
+  `Removed support for Qt 6.4-6.9`); the informational removals section still
+  lists them. Audio-monitoring notes such as `Added hotkeys for controlling
+  audio monitoring of a source` are linked to tracking issue #486 under
+  `### Tracked by existing issues` instead of being listed as already
+  represented, and the candidate sync skips them so it files no duplicate
+  issue. Self-test, pinning guard and `docs/obs-upstream-check.md` updated.
+- ci(obs): **the weekly vision sweep no longer counts its own OBS candidate
+  threads as community wishes.** Every candidate issue carries `feature` and
+  `obs-upstream`, so the wish triage picked the open ones up again through the
+  `feature` label: each open OBS thread was listed a second time under
+  `## Rivulet open issues`, `Feature-request candidates` read 14 instead of 9,
+  and the weekly review checklist carried an `OBS:` box *and* a `Wish:` box
+  for one upstream change. `analyze_issues` now skips issues labelled
+  `obs-upstream` before the wish buckets, so the release-note section stays
+  the only place a candidate is reviewed; `CANDIDATE_LABELS` is derived from
+  the new `CANDIDATE_LABEL`, so the exclusion cannot drift from the label the
+  sync writes. The self-test feeds an `obs-upstream` thread through the triage
+  (report and checklist) and
+  `obs_upstream_weekly_check_also_reviews_rivulet_open_issues` pins the
+  exclusion; `docs/obs-upstream-check.md` and
+  `docs/community-wish-candidates.md` document the rule.
+- ci(obs): **the weekly OBS sweep now reports upstream removals and
+  deprecations.** The feature-note filter matches only addition wording
+  (`add`, `new`, `support`, `introduce`, `implemented`), so every line that
+  takes behaviour away — `Removed …`, `Deprecated …`, `Dropped support for …`,
+  `… is no longer available` — was dropped before the report saw it, although
+  a removal is the upstream change most likely to break the OBS import or a
+  documented workflow. A separate `REMOVAL_WORDS` filter now extracts those
+  lines into a **Removals and deprecations** section with its own
+  `Removal/deprecation notes:` count. The notes stay informational: no
+  candidate issue, no checklist row, no vision scoring. The self-test feeds a
+  release with two removal notes through the report (and asserts the sync
+  files nothing for them), and
+  `obs_upstream_report_flags_removals_and_deprecations` pins the extractor,
+  the section and the candidate path; `docs/obs-upstream-check.md` records the
+  rule.
+- ci(obs): **the weekly review label keeps its colour.** The workflow creates
+  `weekly-vision-review` idempotently with `gh label create --force`, but the
+  command passed no `--color`, so every weekly run rewrote the label with gh's
+  default green (`#0E8A16`) — the colour silently changed and had to be reset
+  by hand. The step now passes `BFD4F2`, and
+  `obs_upstream_weekly_check_also_reviews_rivulet_open_issues` pins the colour
+  argument so a later edit cannot drop it again.
+- ci(obs): **the candidate sweep re-labels the threads it updates, not only the
+  ones it files.** A repo-wide label deletion strips `obs-upstream` from every
+  issue, and the sync's update path sent a body-only PATCH — so the open
+  candidate threads stayed unlabelled while newly filed ones kept their labels,
+  and the workflow's idempotent `gh label create --force` did not help. The
+  update now sends the labels too, merged with the thread's existing labels
+  because a PATCH replaces the whole set: a maintainer's own triage label (for
+  example `blocked`) survives instead of being replaced by the candidate pair.
+  The self-test asserts the update payload and the merge, and
+  `obs_upstream_candidate_issues_are_deduplicated_by_title` pins both payloads
+  so a body-only PATCH cannot come back; `docs/obs-upstream-check.md` records
+  the rule.
+- fix(deps): **wasmtime 51.0.2 clears three December RustSec advisories.**
+  RustSec published `RUSTSEC-2026-0691`, `-0692` and `-0693` against wasmtime
+  51.0.1 on 2026-12-17 (a nested Wasm entry on an async fiber can abort the
+  host, Winch table operations can corrupt host memory, and GC on another
+  thread can panic the host). The workspace now requires and resolves
+  `wasmtime`/`wasmtime-wasi` 51.0.2 in both lockfiles, the Flatpak offline
+  crate pin is regenerated, and the pinning guard encodes the `>= 51.0.2`
+  band. A yanked `owned_ttf_parser` 0.25.1 also moves to 0.25.3 in the
+  workspace lockfile and Flatpak crate pin, because `Cargo Deny` fails on
+  yanked crates.
+- ci(deps): **action pins move to CodeQL v4.39.7, action-gh-release v3.1.0
+  and SignPath v3.3.** Upstream released these while the branch was in review,
+  and the blocking `Stale Action Pins (gate)` rejects same-major updates it
+  has not taken. The workflow pins, generated pin table, pinning tests and
+  SignPath self-test move together.
+- feat(gui): **the scene layer list now reads like OBS.** The source list in
+  the Scenes view shows the front layer in the top row (matching paint order,
+  where higher `z_order` is drawn later). Dragging a row onto the upper or
+  lower half of another row places it directly in front of or behind that
+  layer, and the properties panel has clear "Send to back", "Send backward",
+  "Bring forward" and "Bring to front" buttons beside the order menu. New
+  EN/DE key `composition_layers_hint`; the drag hint and the step labels now
+  say forward/backward instead of raise/lower. Tests check that the displayed
+  rows are the reverse of `scene_sources` and that the top row's layer is the
+  pixel the compositor paints on top.
+- fix(browser): **each browser source now renders its own page.** Every browser
+  layer used to get the same picture: the app kept one `BrowserSource`, one
+  backend and one preview texture, and the compositor handed that frame to
+  every `SourceKind::Browser` layer. Browser settings now live on the source
+  itself (`Source::browser`: URL, viewport, FPS, zoom, transparency,
+  interaction, CSS); existing browser sources inherit the saved browser
+  template on their first tick, and a new browser source starts from it. The
+  Live picture and the encoder compose each layer from its own source's newest
+  frame, and the GUI runs one webview runtime per browser source that is on
+  screen; hiding or deleting a source closes its webview and clears its cached
+  frame. The newest frame is shared by `Arc`, so the capture worker's periodic
+  scene snapshot does not copy megabyte buffers. Tests: core serialization and
+  duplication of per-source settings, two browser layers with two different
+  frames in the compositor, and GUI tests for per-source backends, hidden
+  sources, legacy inheritance, panel/alert-import targeting and preview
+  textures.
+- fix(browser): **browser overlays finally render inside the app.** The native
+  WebView2 backend created its own `winit` event loop on a worker thread, and
+  winit allows one event loop per process; eframe already owns it on the main
+  thread, so every spawn failed with `EventLoop can't be recreated` and the
+  backend never became available. The backend now hosts WebView2 in a hidden
+  Win32 window it creates itself (never shown on the desktop) and pumps its
+  messages with `GetMessageW` on the worker thread; no winit loop is needed. The three startup failures that all surfaced as "invalid browser
+  viewport dimensions: 320x180" now have their own `BrowserSourceError`
+  variants (`BackendUnavailable`, `BackendExited`, `BackendTimeout`), and an
+  undecodable capture reports `FrameDecode`. Tests: `wait_ready` error
+  mapping, the spike capture, a backend spawned beside an existing winit event
+  loop, and two backends in one process.
+- feat(gui): **the record view says when a take has no audio, and how many
+  frames the capture dropped.** A session whose sources all fail to open runs
+  with the audio branch off, so the file and the stream carried no sound and
+  the user learned it only from the read-back after the stop; the view now says
+  it before the take (`record_no_audio_source`). The capture slot's drop
+  counter is shown while the take runs and as a note after the stop
+  (`record_dropped_note`, EN and DE), so a file that plays slower than the game
+  names its own cause.
+- perf(core): **a fully transparent texel no longer enters the blend.** The
+  row-wise walk sampled the four texels of a pixel and blended even when all of
+  them were transparent, which is most of a browser overlay. The result is
+  unchanged - a blend with alpha zero leaves the destination as it was.
+- feat(gui): **a routed audio source shows its level while it runs.** The
+  Mixer rows and the inline strips had no meter outside Linux, so a source that
+  delivered only zeros looked the same as a working one. Every routed source's
+  capture thread now keeps the peak of its newest frame, the UI swaps that peak
+  to zero when it draws and decays the shown level, so the bar falls smoothly
+  instead of blinking between two quiet frames. The Linux master VU and the
+  per-source bars share one peak helper. New i18n key `audio_source_level`
+  (EN/DE) and tests for the peak and the decay.
+- feat(gui): **a stopped recording is read back, so an unreadable file cannot
+  look saved.** The record status said "Recording saved." whatever the file
+  held. New `rivulet_core::check_recording` opens the finished file with the
+  GStreamer discoverer and reports its video and audio stream count and
+  duration; a missing, empty or unreadable file comes back as a reason. The GUI
+  remembers the output path before the stop clears it, runs the check on a
+  worker thread after the teardown, and the status then names what the file
+  holds: "video and audio", "video only", "no video track", or the parser's
+  reason (`recording_check_ok`, `recording_check_video_only`,
+  `recording_check_no_video`, `recording_check_failed`, EN and DE). A
+  container that declares no duration, or a duration of zero, gets its own
+  sentence instead of a made-up "0.0s" (`recording_check_ok_no_duration`,
+  `recording_check_video_only_no_duration`, EN and DE).
+- perf(core): **a scene with layers over its game capture no longer pays the
+  per-pixel walk for the capture itself.** The fast separable scale reached
+  only a scene whose single visible layer was one full-canvas capture; a
+  five-layer scene rasterized every layer per canvas pixel instead, which
+  measured 130-160 ms per frame. A five-layer 1080p scene (1440p game capture,
+  webcam, chat and two text layers) composed in 72.9 ms per frame before this
+  change and in 19.5 ms after it, in a release build. `SceneSnapshot` now paints
+  the bottom-most
+  picture layer with that scale when it is one uncropped, unrotated,
+  full-opacity capture without a transparent pixel across the whole canvas,
+  and the layers above it blend over that picture. A half-transparent capture
+  keeps the per-pixel walk, which blends it over the canvas background. Capture layers of one scene also share a single
+  `Arc<SnapshotFrame>` instead of copying the live frame per layer, and a
+  full-opacity tile fills its rectangle row by row. The result is pinned
+  against the pixel walk by
+  `a_full_canvas_capture_at_the_bottom_matches_the_pixel_walk`.
+- fix(gui): **a mixer source whose audio device is gone no longer breaks the
+  recording.** A saved device source can outlive its endpoint; the capture then
+  failed after the start, its audio branch stayed without a single frame, and
+  the muxer wrote an audio track with no sample description — the MP4 or the
+  ingest was unreadable (`Invalid mdhd time scale 0`). The start now probes the
+  endpoint, keeps a dead source out of the session (it stays in the mixer and is
+  retried next time), and leaves the audio branch off when no source is left.
+- fix(gui): **a stream from a monitor, a window or a camera now sends picture.**
+  Only a game capture opened its feed, so a stream of another source stayed
+  empty. The stream start now picks the source by the recording's order (the
+  scene's game window, then the Record view's window, monitor, game and camera
+  picks) and runs it through the same worker, slot and drop count as a
+  recording of that source.
+- fix(gui): **a Windows recording and a stream now carry sound.** Windows has
+  no `capture_system`/`capture_mic` switch like Linux; its audio comes from the
+  WASAPI captures of the routed mixer sources. Only the Linux and macOS start
+  paths enabled the engine's audio branch, so on Windows those captures ran and
+  every frame was dropped: the MP4 and the ingest had a video track and nothing
+  else. Every recording and stream start now enables audio and starts the
+  routed sources right away.
+- feat(gui): **the game capture runs at the preset's frame rate.** Windows
+  Graphics Capture delivered every frame the window produced, so a 144 Hz game
+  with a 60 fps preset filled the hand-over with frames the encoder could not
+  use. The capture now keeps the preset's frame interval, and the hand-over
+  slot holds two frames instead of one, so a worker that finishes a frame late
+  no longer drops the next one. The stop log counts the drops that remain.
+- fix(gui): **a stream started without a recording now sends picture.** The
+  engine builds its streaming pipeline from the first video frame, and the only
+  producer was the recording path: a stream-only session connected nowhere, the
+  UI said "Streaming", and the ingest received nothing. The stream start now
+  opens the capture feed by the recording's rule, the scene's capture source
+  first and the Record view's game pick as the fallback, and reuses a feed that
+  already runs. The stream stop ends the feed again, unless a recording still
+  needs it.
+- feat(gui): **a stopped game capture recording logs where its frame time
+  went.** The capture worker now measures the capture wait, the composition and
+  the encoder push per frame, and the stop log line reports them as
+  milliseconds per frame next to the achieved frame rate, and counts the
+  capture frames the hand-over slot dropped, so a worker that falls behind the
+  game shows up in the line. A low frame rate is then explainable from the log
+  instead of guesswork, and a paused recording counts its skipped frames
+  separately.
+- fix(gui): **the mixer gain sliders and the Stream and Settings buttons follow
+  the design guide.** The two gain sliders carried the hard-coded English track
+  labels "Sys" and "Mic"; they now come from `filter_track_system` and
+  `filter_track_microphone` in both locales. The Stream and Settings views drew
+  their ordinary buttons with a bare `ui.button(...)`; they now use
+  `theme::accent_button`, so hover, press and focus show the same accent stroke
+  as in the other views. `ui_smoke` also scans `Slider::text` for hard-coded
+  text, which is how the slider labels slipped through.
+- perf(core): **a recording of a single full-frame game capture no longer pays
+  for scene composition.** Such a scene has nothing to compose: the picture is
+  the capture itself. `live_compositor` now detects it
+  (`is_full_frame_capture_scene`) and scales the capture straight onto the live
+  canvas with a separable bilinear pass, instead of walking the layer rasterizer
+  per pixel and copying the frame twice for the layout snapshot. A 1920x1080
+  capture is copied row for row, so it reaches the encoder unchanged. In a
+  release build on a desktop CPU the 2560x1440 -> 1920x1080 rasterizer alone
+  drops from ~72 ms to ~13 ms per frame; composition no longer holds the feed
+  below the capture rate.
+- fix(gui): **a game capture recording keeps running while the game covers the
+  window, and it finalizes.** The capture channel was drained inside the UI
+  loop: one tick composed and pushed a 2560x1440 frame, and when that took
+  longer than the frame interval the producer refilled the slot before the loop
+  saw it empty, so the loop never ended and the whole window stopped ticking.
+  The recording could not be stopped, the file came out without its index, and
+  the app could die on an allocation failure. A capture worker now owns the
+  frames: it composes with its own scene snapshot and pushes into the encoder
+  through the new `rivulet_core::VideoFramePump`, while the UI only picks up the
+  newest preview frame. The queue between capture and worker holds one frame
+  and drops a frame that does not fit.
+- fix(gui): **stopping a game capture recording resets the app.** The stop
+  cleared the window-capture flag but left the game-capture flag, the frame
+  channel and the capture handle in place, so the UI kept reporting a recording
+  that no longer ran and the finished session was never cleaned up.
+- fix(gui): **a running recording keeps the UI ticking.** The first frame of a
+  recording can arrive after the click that started it, and the capture thread
+  fills a channel that only the UI loop drains. Without a repaint request the
+  UI slept and the recording stalled before its first frame; a running session
+  now asks for the next frame itself.
+- fix(gui): **a recording films the window the scene names.** The Live picture
+  already captured the scene's game window, but a recording still took the
+  Record view's pick, so the file could show a different window than the
+  preview. Both now follow one rule: the scene's capture source first, the
+  Record view's pick as the fallback. A window the scene names is captured with
+  Windows Graphics Capture on that window; the Vulkan layer stays for the
+  Record view's fullscreen game-capture mode (`docs/scene-management.md`).
+- fix(gui): **a game capture source can be bound to its window and shows the
+  game.** An imported OBS game capture carries no window, so the Live picture
+  painted its layout tile and stopped there. The source properties now offer
+  the same device list as the add dialog (*Device*, empty = pick later) and
+  write it through the new `SourceManager::set_device_id`. The Live picture
+  starts a capture for the capture layer the scene names — the selected layer
+  first, then paint order, never a hidden one — instead of only for the Record
+  view's pick, and the running game windows are refreshed while the app idles
+  so the list is there in the Scenes view too. A launcher entry or a camera
+  path names no window and keeps the layout tile
+  (`docs/scene-management.md`).
+- feat(gui): **the scene dock and a new multi-view show what a scene looks
+  like.** Every dock row now carries a small layout picture, and the Scenes
+  view checkbox *Show multi-view scene grid* opens a window with every
+  switchable scene as a 16:9 tile. Both draw `rivulet_core::SceneTile`, the
+  visible non-audio layers normalized to the program canvas in the same tile
+  colours as the composed fallback, so there is no cache and no stale picture.
+  A click previews in Studio Mode and a double click takes; without Studio Mode
+  a click switches the scene (`docs/scene-management.md`).
+- feat(gui): **a switch to a scene that is not ready asks first.** A scene with
+  no source, with every source hidden, or with a capture source that has no
+  device chosen is marked with a warning badge in the dock and *Not ready* on
+  its multi-view tile. The hover text names each problem, and a switch in
+  normal mode opens a short question with *Switch anyway* and *Cancel* instead
+  of showing black by accident. New `SceneTile`, `SceneProblem`, `TileLayer`
+  and `TileRect` in `rivulet-core`.
+- feat(gui): **the OBS collection file can be read again after the import.**
+  Rivulet keeps the path, the names and the report of the last import, and
+  *Check the OBS file* in the scenes view reads that file again and lists what
+  changed in OBS: scenes and sources added or gone, a renamed collection, and
+  differences the import did not report or no longer reports. A rename shows up
+  as one removed and one added name, never as a guess. Nothing is applied -
+  *Import again* hands the file to the usual Replace/Merge dialog. New
+  `ObsImport::record` and `ObsImportRecord::diff` in `rivulet-core`
+  (`docs/scene-management.md`).
+- fix(gui): **the headings in the OBS dialogs are readable.** A bold label
+  takes egui's `widgets.active` text colour, which this theme pins to the light
+  text of a pressed accent button (ui-006), so the headings of the import
+  report, the first-start step and the new re-read report came out near-white
+  on a light panel. New `theme::strong_label` names the body colour and keeps
+  the weight; the three OBS dialogs use it.
+- fix(gui): **the Replace/Merge choice in the OBS import is visible.** The
+  palette fills an inactive radio with the panel color and egui draws no
+  inactive border, so the option that was not selected looked like plain text
+  next to the selected dot. `theme::radio_value` pins a visible ring stroke on
+  the indicator in the inactive, hovered and active state (~4:1 against both
+  panel fills, WCAG 1.4.11), the import modal uses it, and a kittest asserts
+  that both states draw the ring.
+- fix(gui): **the statistics dock no longer opens over the navigation rail.**
+  egui's cascade put the first open at the top left, on top of the view
+  entries. It now opens at the bottom right of the work area; a position the
+  user drags it to is remembered (`docs/statistics.md`).
 - ci(deps): **`github/codeql-action` moves to v4.39.6.** Upstream published
   v4.39.6 while the branch was in review, and the blocking
   `Stale Action Pins (gate)` fails a PR on any same-major release it has not

@@ -1,9 +1,37 @@
 # OBS upstream feature and vision check
 
 `check-obs-upstream.py` checks the latest OBS Studio GitHub release and extracts
-release-note lines that look like feature additions. Candidates are compared
+release-note lines that look like feature additions, plus the lines that remove
+or deprecate behaviour. Candidates are compared
 with the versioned catalog in `scripts/obs-features.json` and classified against
 Rivulet's product vision in `scripts/vision-criteria.json`.
+
+## Candidate extraction
+
+Only top-level Markdown bullets (`*`, `-`, or `+`, with no indentation) that
+contain an addition word (`Added`, `New`, `Support`, `Implemented`, …) count as
+feature-note candidates. Section headings such as `33.0 New Features`, plain
+paragraphs, checksum lines, and indented `+` sub-bullets are ignored, so they
+never inflate the candidate count or appear in the review table, checklist, or
+candidate issues.
+
+Removal and deprecation bullets are excluded from the candidate path as well,
+even when they contain an addition word: `Removed support for Qt 6.4-6.9` or
+`Removed support for FFmpeg 6.x and 7.x` has no feature to adopt, so it is not
+a candidate. The informational **Removals and deprecations** section still
+lists them. A line that starts with an addition verb (for example `Added a
+guard when a source was removed`) stays a candidate.
+
+### Notes tracked by existing issues
+
+Some upstream notes belong to an existing open Rivulet issue instead of being
+new candidates. `TRACKED_ISSUES` in the checker currently links audio
+monitoring notes, including `Added hotkeys for controlling audio monitoring of
+a source`, to [#486 Advanced Audio Properties](https://github.com/thoser666/Rivulet/issues/486).
+These notes appear under `### Tracked by existing issues` with the issue link,
+are never listed under `### Already represented`, and do not file a second
+candidate issue. The weekly checklist already carries issue #486 as a wish, so
+the upstream note gets no duplicate checkbox.
 
 ## Vision decisions
 
@@ -19,6 +47,25 @@ The current pillars are deterministic/automatable workflows, an embeddable Rust
 engine, modern efficient rendering, cross-platform parity, privacy and user
 control, and direct streamer value. Keyword matching is deliberately a first
 triage only; maintainers make the final product decision.
+
+## Removals and deprecations
+
+The feature filter ("add", "new", "support", "introduce", "implemented" …)
+silently dropped every line that takes behaviour away — `Removed …`,
+`Deprecated …`, `Dropped support for …`, `… is no longer available` — although
+a removal is the upstream change most likely to break Rivulet: the OBS import,
+a documented workflow or a plugin-facing surface can depend on exactly what
+disappeared. The report therefore extracts those lines with a separate
+`REMOVAL_WORDS` filter and lists them under **Removals and deprecations**,
+with their own `Removal/deprecation notes:` count next to
+`Feature-note candidates:`.
+
+They are informational, not candidates: a removal has nothing to adopt, so it
+files no issue, gets no `- [ ] OBS:` checklist row and never enters the
+vision scoring. A note that leads with an addition and also mentions a removal
+(for example `Added a guard when a source was removed`) matches both filters
+and appears in both places; a bullet that leads with a removal verb is
+excluded from the candidate path.
 
 ## Automation
 
@@ -57,6 +104,16 @@ issue carries are created, and a second sweep over the same release notes
 reports them all as `updated`. Comments and labels on an existing thread
 therefore stay attached to the same upstream change.
 
+The update reconciles the labels as well as the body. Deleting or renaming
+`obs-upstream` repo-wide strips it from every issue, and a body-only PATCH
+never put it back, so the open candidate threads stayed unlabelled while newly
+filed ones were labelled correctly. An update now sends the thread's existing
+labels plus the missing `feature`/`obs-upstream` pair — a PATCH replaces the
+whole label set, so a maintainer's own triage label (for example `blocked`)
+survives instead of being dropped by a payload that names only the candidate
+labels. The step is idempotent: a second sweep over the same release notes
+sends the same set again.
+
 Closed threads are part of the key on purpose: once maintainers closed a
 candidate, reopening it would undo that decision and refiling it would put the
 same upstream change back into the queue every week. A closed match is
@@ -71,7 +128,8 @@ New issues are reserved for candidates that carry a product decision:
 `strong-fit` and `review`. A `not-aligned` note never grows the tracker; it
 stays in the weekly report (and its checklist row) for the maintainer who
 asked why OBS parity does not justify the change. Already-represented
-candidates are skipped the same way. Each new issue carries the `feature` and
+candidates and notes tracked by an existing issue (such as #486) are skipped
+the same way. Each new issue carries the `feature` and
 `obs-upstream` labels, so a sweep thread is distinguishable from the
 `weekly-vision-review` issue and from a plain community wish. The workflow
 creates `obs-upstream` itself (idempotently, via `gh label create --force`) and
@@ -85,7 +143,12 @@ The same run also fetches this repository's open issues and classifies feature
 wishes against the same `scripts/vision-criteria.json` — one common review
 report with two sections (OBS release notes and the issue sweep). Bug reports
 and PRs are excluded; `feature`/`idea`/`wish`-labelled issues and unlabelled
-titles that read like additions are triaged. `enhancement`/`epic` marks
+titles that read like additions are triaged. Threads created by the OBS sweep
+itself (`obs-upstream`) are excluded as well: they carry `feature` too, but
+they are release-note candidates that the report already reviews in its OBS
+section, so triaging them again listed every open OBS thread a second time
+under `## Rivulet open issues`, inflated the feature-request count, and put a
+second `Wish:` checkbox for one upstream change into the review checklist. `enhancement`/`epic` marks
 roadmap-tracked milestone work: those issues are listed in a dedicated
 "Roadmap-tracked" section and excluded from the wish review, so the weekly
 report shows real community wishes instead of the repo's own milestone backlog.
