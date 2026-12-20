@@ -197,10 +197,10 @@ impl RivuletApp {
                         "update_version_skipped",
                         std::slice::from_ref(&info.version),
                     ));
-                    if ui.button(self.tr("update_show_skipped_version")).clicked() {
+                    if theme::accent_button(ui, self.tr("update_show_skipped_version")).clicked() {
                         self.update_skipped_version = None;
                     }
-                } else if ui.button(self.tr("update_skip_version")).clicked() {
+                } else if theme::accent_button(ui, self.tr("update_skip_version")).clicked() {
                     self.update_skipped_version = Some(info.version.clone());
                 }
             }
@@ -386,7 +386,7 @@ impl RivuletApp {
                     .hint_text(hint)
                     .desired_width(220.0),
             );
-            if !self.settings_filter.is_empty() && ui.button(clear).clicked() {
+            if !self.settings_filter.is_empty() && theme::accent_button(ui, clear).clicked() {
                 self.settings_filter.clear();
             }
         });
@@ -613,7 +613,7 @@ impl RivuletApp {
     pub(crate) fn draw_plugins_section(&mut self, ui: &mut egui::Ui) {
         let colors = theme::StatusColors::for_ui(ui);
         self.settings_section_header(ui, "plugins_section", self.tr("plugins_section"));
-        if ui.button(self.tr("plugins_scan")).clicked() {
+        if theme::accent_button(ui, self.tr("plugins_scan")).clicked() {
             self.rescan_plugins();
         }
         ui.small(self.tr("plugins_install_root_hint"));
@@ -670,7 +670,7 @@ impl RivuletApp {
                 };
                 ui.label(caps_label);
                 ui.horizontal(|ui| {
-                    if ui.button(self.tr("plugins_review")).clicked() {
+                    if theme::accent_button(ui, self.tr("plugins_review")).clicked() {
                         self.open_plugin_review(plugin.id());
                     }
                     let review_done = self
@@ -682,12 +682,16 @@ impl RivuletApp {
                         .is_some_and(|r| r.enabled);
                     if !review_done {
                         ui.small(self.tr("plugins_enable_blocked_hint"));
-                    } else if enabled_now && ui.button(self.tr("plugins_disable")).clicked() {
+                    } else if enabled_now
+                        && theme::accent_button(ui, self.tr("plugins_disable")).clicked()
+                    {
                         self.set_plugin_enabled(plugin.id(), false);
-                    } else if !enabled_now && ui.button(self.tr("plugins_enable")).clicked() {
+                    } else if !enabled_now
+                        && theme::accent_button(ui, self.tr("plugins_enable")).clicked()
+                    {
                         self.set_plugin_enabled(plugin.id(), true);
                     }
-                    if ui.button(self.tr("plugins_forget")).clicked() {
+                    if theme::accent_button(ui, self.tr("plugins_forget")).clicked() {
                         self.plugin_approvals.forget(plugin.id());
                     }
                 });
@@ -762,19 +766,19 @@ impl RivuletApp {
                 }
                 ui.separator();
                 ui.horizontal(|ui| {
-                    if ui.button(self.tr("plugins_dialog_approve_all")).clicked() {
+                    if theme::accent_button(ui, self.tr("plugins_dialog_approve_all")).clicked() {
                         for cap in caps.requested() {
                             let sensitive = matches!(cap, "secrets" | "capture" | "chat");
                             self.plugin_review_draft
                                 .insert((*cap).to_owned(), !sensitive);
                         }
                     }
-                    if ui.button(self.tr("plugins_dialog_deny_all")).clicked() {
+                    if theme::accent_button(ui, self.tr("plugins_dialog_deny_all")).clicked() {
                         for cap in caps.requested() {
                             self.plugin_review_draft.insert((*cap).to_owned(), false);
                         }
                     }
-                    if ui.button(self.tr("plugins_dialog_done")).clicked() {
+                    if theme::accent_button(ui, self.tr("plugins_dialog_done")).clicked() {
                         done = true;
                     }
                 });
@@ -1130,7 +1134,9 @@ impl RivuletApp {
                     Some(self.tr("remote_companion_stopped").to_owned())
                 };
             }
-            if self.remote_companion_url.is_some() && ui.button(companion_open_page).clicked() {
+            if self.remote_companion_url.is_some()
+                && theme::accent_button(ui, companion_open_page).clicked()
+            {
                 self.open_remote_companion_page();
             }
             ui.small(self.tr("remote_companion_hint"));
@@ -1451,7 +1457,7 @@ impl RivuletApp {
                             }
                         });
                 }
-                if ui.button(midi_add).clicked() {
+                if theme::accent_button(ui, midi_add).clicked() {
                     let action = match self.midi_new_action.as_str() {
                         "ToggleStream" => rivulet_core::MidiAction::ToggleStream,
                         "ToggleMute" => rivulet_core::MidiAction::ToggleMute,
@@ -1676,7 +1682,7 @@ impl RivuletApp {
                     .lost_focus()
                     && ui.input(|i| i.key_pressed(egui::Key::Enter));
             });
-            if ui.button(discord_client_id_apply).clicked() {
+            if theme::accent_button(ui, discord_client_id_apply).clicked() {
                 apply_client_id = true;
             }
             // Optional artwork asset: the key of an image uploaded
@@ -1690,7 +1696,7 @@ impl RivuletApp {
                         .hint_text(discord_large_image_hint)
                         .desired_width(180.0),
                 );
-                if ui.button(self.tr("discord_client_id_apply")).clicked() {
+                if theme::accent_button(ui, self.tr("discord_client_id_apply")).clicked() {
                     // Force a rebuild so the new artwork applies
                     // without restarting the app, and validate the
                     // resulting payload immediately (overlong
@@ -1750,7 +1756,7 @@ impl RivuletApp {
             let crash_button = self.tr("crash_report_button");
             let crash_note = self.tr("crash_report_note");
             self.settings_section_header(ui, "crash_report_section", crash_section);
-            if ui.button(crash_button).clicked() {
+            if theme::accent_button(ui, crash_button).clicked() {
                 self.request_crash_report();
             }
             ui.small(crash_note);

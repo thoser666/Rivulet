@@ -31,13 +31,13 @@ below is generated from the workflows by `scripts/generate-action-pins.py`
 | `actions/download-artifact` | `v8.0.2` | `9000827ccba6bdab643e8b6fd33ac0654aef8333` | ci.yml, release.yml, reproducible-build.yml |
 | `actions/upload-artifact` | `v7.0.2` | `cf430e030ddbb5b0abf93d22962f4752f3646cd9` | build-package.yml, ci.yml, fuzz-deep.yml, obs-upstream.yml, reproducible-build.yml, scorecard.yml, weekly-promotion.yml |
 | `dtolnay/rust-toolchain` | `stable` | `89b12181fb390509a0842a86cc55eeb8eb928c1d` | build-package.yml, ci.yml, fuzz-deep.yml, nightly.yml, reproducible-build.yml, security.yml |
-| `github/codeql-action/analyze` | `v4.39.6` | `819595899d1cfe1cc8699600736abce75d59edb3` | security.yml |
-| `github/codeql-action/autobuild` | `v4.39.6` | `819595899d1cfe1cc8699600736abce75d59edb3` | security.yml |
-| `github/codeql-action/init` | `v4.39.6` | `819595899d1cfe1cc8699600736abce75d59edb3` | security.yml |
-| `github/codeql-action/upload-sarif` | `v4.39.6` | `819595899d1cfe1cc8699600736abce75d59edb3` | scorecard.yml |
+| `github/codeql-action/analyze` | `v4.39.7` | `536ab0cf61cdc964bbc218ac93b5274e7c297b2c` | security.yml |
+| `github/codeql-action/autobuild` | `v4.39.7` | `536ab0cf61cdc964bbc218ac93b5274e7c297b2c` | security.yml |
+| `github/codeql-action/init` | `v4.39.7` | `536ab0cf61cdc964bbc218ac93b5274e7c297b2c` | security.yml |
+| `github/codeql-action/upload-sarif` | `v4.39.7` | `536ab0cf61cdc964bbc218ac93b5274e7c297b2c` | scorecard.yml |
 | `ossf/scorecard-action` | `v2.6.0` | `23f22cd43608bae7a1f1fa2603d7314dee9538a5` | scorecard.yml |
-| `signpath/github-action-submit-signing-request` | `v3.2` | `a2c5b60d9c75f073142b653c354b632eedce097b` | build-package.yml |
-| `softprops/action-gh-release` | `v3.0.5` | `88b783939ccdbabad21b9a37510aed7fad5f2e60` | ci.yml, release.yml |
+| `signpath/github-action-submit-signing-request` | `v3.3` | `f6fab66967157cd0cb21458b70a4dcf0d0c273eb` | build-package.yml |
+| `softprops/action-gh-release` | `v3.1.0` | `b8fc24e13ab96efed5a0dd7ec0e96411a26065e3` | ci.yml, release.yml |
 <!-- action-pins-table:end -->
 
 > `dtolnay/rust-toolchain` is pinned to the `stable` **branch** (not a release

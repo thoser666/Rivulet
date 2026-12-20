@@ -34,7 +34,7 @@ SIGNPATH_SECRETS = [
 ]
 
 SIGNPATH_ACTION = "signpath/github-action-submit-signing-request"
-SIGNPATH_PIN = "a2c5b60d9c75f073142b653c354b632eedce097b"
+SIGNPATH_PIN = "f6fab66967157cd0cb21458b70a4dcf0d0c273eb"
 
 # Pattern for a full SignPath submit step: id, action@pin, and all inputs.
 SUBMIT_RE = re.compile(
