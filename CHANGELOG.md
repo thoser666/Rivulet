@@ -1,5 +1,14 @@
 ## [Unreleased]
 
+- feat(capture): **new camera devices now fall back to a supported frame rate
+  (#260).** GStreamer device caps feed `CameraDevice::supported_frame_rates`,
+  and `CameraConfig::effective_fps()` keeps a requested rate only when the
+  device lists it. A zero or unsupported rate picks the highest supported rate
+  at or below `output_fps` (default 30 fps), or the lowest supported rate above
+  it when none fits, and the capture pipeline logs when a requested rate was
+  replaced. GUI camera recording passes the selected preset's output rate.
+  Providers that expose no usable rates keep the previous behaviour. Tests,
+  `docs/camera-capture.md` and pinning guard updated.
 - fix(ci): **the weekly OBS report no longer misclassifies non-candidates.**
   Candidate extraction now reads only top-level release-note bullets, so
   section headings such as `33.0 New Features` and indented `+` sub-bullets no

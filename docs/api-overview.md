@@ -65,7 +65,7 @@ re-export that disappeared.
 | `autoclip` | Chat-driven auto-clip: save replay-buffer highlights when chat activity | 4 | yes |
 | `benchmark` | G5 – Performance verification: frame-time benchmarking and overhead budget checking. | 6 | yes |
 | `browser_source` | (no module documentation) | 14 | yes |
-| `camera` | Camera enumeration and capture across platforms (issue #318). | 12 | yes |
+| `camera` | Camera enumeration and capture across platforms (issue #318). | 14 | yes |
 | `capture_backend` | (no module documentation) | 10 | no |
 | `capture_channel` | Shared-memory capture channel reader for receiving frames from the | 5 | no |
 | `chat` | Unified multi-platform chat facade for the streamer-facing chat dock. | 6 | yes |

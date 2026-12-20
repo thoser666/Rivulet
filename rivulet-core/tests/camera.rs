@@ -4,8 +4,13 @@
 /// camera enumeration).
 ///
 /// Guarantees:
-/// - `CameraConfig::default()` is the documented "match the source" zero
-///   config: width/height/fps 0 add no caps to the pipeline.
+/// - `CameraConfig::default()` is the documented "no constraints" zero config:
+///   width/height 0 add no size caps, and fps 0 selects a supported fallback
+///   when the device reports rates.
+/// - `fallback_frame_rate()` and `CameraConfig::effective_fps()` implement
+///   issue #260: new devices and unsupported requests use the highest
+///   supported rate at or below `output_fps` (default 30), or the lowest
+///   supported rate above it.
 /// - `CameraDevice` and `CameraFrame` are plain data with stable equality.
 /// - The provider chains are pinned per platform: Linux v4l2 → PipeWire,
 ///   Windows Media Foundation → Kernel Streaming → DirectShow, macOS
@@ -28,9 +33,9 @@
 ///
 /// Everything here runs headless: no camera is opened for real.
 use rivulet_core::camera::{
-    device_property_for, list_cameras, list_cameras_with, platform_camera_providers,
-    start_camera_capture, CameraConfig, CameraDevice, LINUX_CAMERA_PROVIDERS,
-    MACOS_CAMERA_PROVIDERS, WINDOWS_CAMERA_PROVIDERS,
+    device_property_for, fallback_frame_rate, list_cameras, list_cameras_with,
+    platform_camera_providers, start_camera_capture, CameraConfig, CameraDevice,
+    LINUX_CAMERA_PROVIDERS, MACOS_CAMERA_PROVIDERS, WINDOWS_CAMERA_PROVIDERS,
 };
 use std::collections::HashSet;
 use std::sync::mpsc;
@@ -43,6 +48,7 @@ fn ghost_device() -> CameraDevice {
         name: String::from("ghost-camera"),
         element_factory: String::from("rivulet_no_such_element"),
         device_path: String::from("ghost-device"),
+        supported_frame_rates: Vec::new(),
     }
 }
 
@@ -52,6 +58,7 @@ fn stub_device(name: &str, path: &str) -> CameraDevice {
         name: name.to_string(),
         element_factory: String::from("v4l2src"),
         device_path: path.to_string(),
+        supported_frame_rates: vec![30, 60],
     }
 }
 
@@ -60,7 +67,91 @@ fn config_default_is_the_zero_match_the_source_contract() {
     let config = CameraConfig::default();
     assert_eq!(config.width, 0, "0 must mean: keep the source's width");
     assert_eq!(config.height, 0, "0 must mean: keep the source's height");
-    assert_eq!(config.fps, 0, "0 must mean: keep the source's frame rate");
+    assert_eq!(
+        config.fps, 0,
+        "0 must mean: choose a supported fallback when the device reports rates"
+    );
+    assert_eq!(
+        config.output_fps, 0,
+        "0 must mean: aim the fallback at the default 30 fps output"
+    );
+}
+
+#[test]
+fn fallback_frame_rate_prefers_output_rate_then_lowest_above() {
+    assert_eq!(
+        fallback_frame_rate(&[15, 30, 60], 30),
+        Some(30),
+        "30 fps output picks 30, not the higher 60"
+    );
+    assert_eq!(
+        fallback_frame_rate(&[15, 30, 60], 45),
+        Some(30),
+        "the highest supported rate at or below the output rate wins"
+    );
+    assert_eq!(
+        fallback_frame_rate(&[24, 60], 20),
+        Some(24),
+        "when every rate is above the output rate, the lowest one wins"
+    );
+    assert_eq!(
+        fallback_frame_rate(&[24, 60], 0),
+        Some(24),
+        "zero output rate means the default 30 fps target"
+    );
+    assert_eq!(fallback_frame_rate(&[], 30), None, "no rates, no fallback");
+}
+
+#[test]
+fn camera_config_uses_fallback_for_new_and_unsupported_rates() {
+    let new_device = CameraConfig::default();
+    assert_eq!(
+        new_device.effective_fps(&[24, 30, 60]),
+        30,
+        "a new capture device picks a supported fallback immediately"
+    );
+    assert_eq!(
+        new_device.effective_fps(&[24, 60]),
+        24,
+        "a new device with no rate at or below 30 picks the lowest above"
+    );
+
+    let config = CameraConfig {
+        fps: 60,
+        ..Default::default()
+    };
+    assert_eq!(
+        config.effective_fps(&[24, 30, 60]),
+        60,
+        "a requested rate the device supports is kept"
+    );
+    assert_eq!(
+        config.effective_fps(&[24, 30]),
+        30,
+        "an unsupported requested rate falls back instead of failing negotiation"
+    );
+
+    let mut unsupported = CameraConfig {
+        fps: 120,
+        ..Default::default()
+    };
+    assert_eq!(unsupported.effective_fps(&[24, 30, 60]), 30);
+    unsupported.output_fps = 60;
+    assert_eq!(
+        unsupported.effective_fps(&[24, 30, 60]),
+        60,
+        "the configured output rate drives the fallback"
+    );
+    assert_eq!(
+        unsupported.effective_fps(&[]),
+        120,
+        "without reported rates an explicit request is passed through"
+    );
+    assert_eq!(
+        new_device.effective_fps(&[]),
+        0,
+        "without reported rates a zero request still lets the device choose"
+    );
 }
 
 #[test]
@@ -69,16 +160,25 @@ fn device_and_frame_are_plain_data_with_stable_equality() {
         name: String::from("Integrated Camera"),
         element_factory: String::from("v4l2src"),
         device_path: String::from("/dev/video0"),
+        supported_frame_rates: vec![30, 60],
     };
     let same = device.clone();
-    assert_eq!(device, same, "equality compares all three fields");
+    assert_eq!(device, same, "equality compares all fields");
     let other = CameraDevice {
         device_path: String::from("/dev/video1"),
         ..device.clone()
     };
     assert_ne!(
         device, other,
-        "two cameras differ exactly when their device paths differ"
+        "two cameras differ when their device paths differ"
+    );
+    let other_rates = CameraDevice {
+        supported_frame_rates: vec![30],
+        ..device.clone()
+    };
+    assert_ne!(
+        device, other_rates,
+        "two cameras differ when their supported frame rates differ"
     );
 
     let frame = rivulet_core::camera::CameraFrame {
@@ -266,6 +366,7 @@ fn a_bad_device_disconnects_instead_of_wedging_the_thread() {
         width: 320,
         height: 240,
         fps: 30,
+        ..Default::default()
     };
     let (rx, handle) = start_camera_capture(&ghost_device(), &config);
 

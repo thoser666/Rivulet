@@ -11314,6 +11314,47 @@ fn camera_provider_chains_cover_every_platform_and_are_documented() {
     );
 }
 
+#[test]
+fn camera_fallback_frame_rate_is_pinned_and_documented() {
+    // Issue #260: new capture devices and unsupported requested rates must use
+    // a supported fallback frame rate instead of failing negotiation. The
+    // rule, its caps source, the GUI output-rate hand-off, docs and changelog
+    // move together.
+    let camera = read("rivulet-core/src/camera.rs");
+    assert!(
+        camera.contains("pub supported_frame_rates: Vec<u32>")
+            && camera.contains("pub fn fallback_frame_rate(")
+            && camera.contains("pub fn effective_fps(")
+            && camera.contains("frame_rates_from_caps(device.caps())"),
+        "camera.rs must read supported rates from device caps and resolve a fallback"
+    );
+    assert!(
+        camera
+            .contains("Requested camera frame rate is not supported by the device; using fallback"),
+        "a replaced requested frame rate must be logged"
+    );
+    let gui = read("rivulet-gui/src/app.rs");
+    assert!(
+        gui.contains("output_fps: self.selected_preset.effective_fps(30)"),
+        "camera recording must pass the selected output rate to the fallback rule"
+    );
+    let docs = read("docs/camera-capture.md");
+    assert!(
+        docs.contains("Fallback frame rate for new devices (#260)")
+            && docs.contains("highest supported")
+            && docs.contains("rate at or below")
+            && docs.contains("lowest supported rate")
+            && docs.contains("fallback_frame_rate"),
+        "docs/camera-capture.md must explain the fallback rule and its API"
+    );
+    let changelog = read("CHANGELOG.md");
+    assert!(
+        changelog.contains("new camera devices now fall back to a supported frame rate")
+            && changelog.contains("#260"),
+        "the changelog must record the camera fallback change"
+    );
+}
+
 /// M9 #363: the resource-efficiency gate must measure the real binary and gate
 /// it against committed numbers, not validate a fixture that says `0.0`.
 ///

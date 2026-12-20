@@ -1,7 +1,9 @@
 # Camera capture
 
 How Rivulet finds and opens cameras, and what is supported on each platform.
-Tracked by issue [#318](https://github.com/thoser666/Rivulet/issues/318).
+Tracked by issue [#318](https://github.com/thoser666/Rivulet/issues/318);
+fallback frame rates follow OBS parity issue
+[#260](https://github.com/thoser666/Rivulet/issues/260).
 
 ## Entry points
 
@@ -11,8 +13,12 @@ Tracked by issue [#318](https://github.com/thoser666/Rivulet/issues/318).
   🔄 refresh click; a 🔄 is never required to see devices that were already
   plugged in when the app started.
 - `rivulet_core::camera::start_camera_capture()` — opens one device and
-  yields `CameraFrame`s over a channel (RGBA), with `CameraConfig` width /
-  height / fps `0` meaning "keep the source's values".
+  yields `CameraFrame`s over a channel (RGBA). `CameraConfig` width / height
+  `0` keeps the source's size; `fps` `0` chooses a supported fallback when the
+  device reports rates (otherwise the device chooses its own).
+- `rivulet_core::camera::fallback_frame_rate()` — the fallback rule for a
+  supported-rate list and an output target (`CameraConfig::output_fps`, with
+  `0` meaning 30 fps).
 
 ## Platform support status
 
@@ -57,6 +63,20 @@ builds the pipeline from. If a listed camera fails to open, run
   `camera_none` string ("No camera found." / "Keine Kamera gefunden.") for
   cameras instead of a silent empty combo, so "no camera attached" is
   distinguishable from "platform not supported".
+- **Fallback frame rate for new devices (#260).** Enumeration records the
+  integer rates reported by the device's GStreamer caps in
+  `CameraDevice::supported_frame_rates` (fixed fractions, lists and expanded
+  ranges, capped at 1000 fps). `CameraConfig::effective_fps()` keeps a requested rate
+  the device lists; a zero or unsupported rate chooses the highest supported
+  rate at or below `output_fps` (default 30 fps), or the lowest supported rate
+  above it when none fits. The capture pipeline uses that rate, so a new
+  device starts working immediately, and logs a warning when an explicitly
+  requested rate was replaced. If a provider exposes no usable rates, `fps` is
+  passed through unchanged (`0` leaves it to the device). Pinned by
+  `tests/camera.rs::fallback_frame_rate_prefers_output_rate_then_lowest_above`,
+  `tests/camera.rs::camera_config_uses_fallback_for_new_and_unsupported_rates`,
+  the unit test `camera::tests::frame_rates_from_caps` and
+  `ci_pinning::camera_fallback_frame_rate_is_pinned_and_documented`.
 
 ## Tests
 
@@ -70,9 +90,15 @@ builds the pipeline from. If a listed camera fails to open, run
 - `device_property_mapping_is_pinned` pins the element/property table above.
 - `list_cameras_stays_inside_the_platform_consumer_set` runs the real
   `list_cameras()` and keeps its result inside the platform's element set.
+- Unit test `camera::tests::frame_rates_from_caps_handles_fixed_fractions_and_ranges`
+  checks fixed fractions, integer ranges, fractional rates and absent caps.
+- `fallback_frame_rate_prefers_output_rate_then_lowest_above` and
+  `camera_config_uses_fallback_for_new_and_unsupported_rates` pin the #260
+  fallback rule and the zero/unsupported/new-device paths.
 - Guard: `ci_pinning::camera_provider_chains_cover_every_platform_and_are_documented`
   keeps code and this page in sync — extending a provider chain without
-  documenting it here fails CI.
+  documenting it here fails CI; `ci_pinning::camera_fallback_frame_rate_is_pinned_and_documented`
+  does the same for the fallback rule and the GUI output-rate hand-off.
 
 ## Troubleshooting
 
