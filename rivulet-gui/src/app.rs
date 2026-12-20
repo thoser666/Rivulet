@@ -2021,9 +2021,6 @@ pub struct RivuletApp {
     audio_status: Option<String>,
     #[cfg(target_os = "linux")]
     #[serde(skip)]
-    audio_warning: Option<String>,
-    #[cfg(target_os = "linux")]
-    #[serde(skip)]
     audio_peak: Arc<AtomicU32>,
     #[cfg(target_os = "linux")]
     capture_system: bool,
@@ -2145,9 +2142,6 @@ pub struct RivuletApp {
     #[cfg(target_os = "macos")]
     #[serde(skip)]
     audio_preview: bool,
-    #[cfg(target_os = "macos")]
-    #[serde(skip)]
-    audio_warning: Option<String>,
     #[cfg(target_os = "macos")]
     #[serde(skip)]
     audio_system_rx: Option<std_mpsc::Receiver<AudioFrame>>,
@@ -3014,8 +3008,6 @@ impl Default for RivuletApp {
             #[cfg(target_os = "linux")]
             audio_status: None,
             #[cfg(target_os = "linux")]
-            audio_warning: None,
-            #[cfg(target_os = "linux")]
             audio_peak: Arc::new(AtomicU32::new(0)),
             #[cfg(target_os = "linux")]
             capture_system: true,
@@ -3084,8 +3076,6 @@ impl Default for RivuletApp {
             audio: None,
             #[cfg(target_os = "macos")]
             audio_preview: false,
-            #[cfg(target_os = "macos")]
-            audio_warning: None,
             #[cfg(target_os = "macos")]
             audio_system_rx: None,
             #[cfg(target_os = "macos")]
@@ -4255,6 +4245,15 @@ impl Drop for GameCaptureFeed {
     }
 }
 
+impl RivuletApp {
+    /// The sources the engine runs with: a source whose device did not open
+    /// stays in the mixer but out of the pipeline.
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    fn engine_audio_sources(&self) -> Vec<rivulet_core::AudioSource> {
+        session_audio_sources(&self.audio_sources, &self.device_audio_failed)
+    }
+}
+
 // --- Windows logic implementation ---
 #[cfg(target_os = "windows")]
 impl RivuletApp {
@@ -4789,13 +4788,6 @@ impl RivuletApp {
         // word of the session is not cut off.
         self.sync_app_audio_captures();
         self.sync_device_audio_captures();
-    }
-
-    /// The sources the engine runs with: a source whose device did not open
-    /// stays in the mixer but out of the pipeline.
-    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
-    fn engine_audio_sources(&self) -> Vec<rivulet_core::AudioSource> {
-        session_audio_sources(&self.audio_sources, &self.device_audio_failed)
     }
 
     /// Fix this session's audio sources before the session starts.
@@ -9183,12 +9175,11 @@ impl RivuletApp {
                     .monitors
                     .iter()
                     .position(|monitor| {
-                        monitor
-                            .index()
-                            .map(|value| value.to_string())
-                            .ok()
-                            .as_deref()
-                            == Some(index)
+                        #[cfg(target_os = "windows")]
+                        let current = monitor.index().map(|value| value.to_string()).ok();
+                        #[cfg(target_os = "linux")]
+                        let current = monitor.id().map(|value| value.to_string()).ok();
+                        current.as_deref() == Some(index)
                     })
                     .or_else(|| {
                         index
@@ -13085,48 +13076,51 @@ impl eframe::App for RivuletApp {
                     self.last_frame_at = Some(Instant::now());
                 }
             }
-            // Game capture runs on its own thread: pick up the newest preview
-            // frame and hand over the encoder handle once the pipeline is up.
-            let (latest, feed_at, feed_error, needs_pump) = match self.game_feed.as_mut() {
-                Some(feed) => {
-                    feed.set_paused(paused);
-                    feed.publish_inputs(
-                        self.compose_scene,
-                        &self.scenes,
-                        &self.source_manager,
-                        self.chat_overlay_frame.as_ref(),
-                    );
-                    let (latest, at, error) = feed.take();
-                    (latest, at, error, feed.needs_pump())
+            #[cfg(target_os = "windows")]
+            {
+                // Game capture runs on its own thread: pick up the newest preview
+                // frame and hand over the encoder handle once the pipeline is up.
+                let (latest, feed_at, feed_error, needs_pump) = match self.game_feed.as_mut() {
+                    Some(feed) => {
+                        feed.set_paused(paused);
+                        feed.publish_inputs(
+                            self.compose_scene,
+                            &self.scenes,
+                            &self.source_manager,
+                            self.chat_overlay_frame.as_ref(),
+                        );
+                        let (latest, at, error) = feed.take();
+                        (latest, at, error, feed.needs_pump())
+                    }
+                    None => (None, None, None, false),
+                };
+                if let Some(at) = feed_at {
+                    self.last_frame_at = Some(at);
                 }
-                None => (None, None, None, false),
-            };
-            if let Some(at) = feed_at {
-                self.last_frame_at = Some(at);
-            }
-            if let Some((output, capture)) = latest {
-                if needs_pump {
-                    // The first frame still starts the pipeline on this thread;
-                    // from then on the worker owns every push.
-                    self.engine
-                        .process_raw_frame(&output.data, output.width, output.height);
-                    if let Some(pump) = self.engine.video_frame_pump() {
-                        if let Some(feed) = &mut self.game_feed {
-                            feed.install_pump(pump);
+                if let Some((output, capture)) = latest {
+                    if needs_pump {
+                        // The first frame still starts the pipeline on this thread;
+                        // from then on the worker owns every push.
+                        self.engine
+                            .process_raw_frame(&output.data, output.width, output.height);
+                        if let Some(pump) = self.engine.video_frame_pump() {
+                            if let Some(feed) = &mut self.game_feed {
+                                feed.install_pump(pump);
+                            }
                         }
                     }
+                    self.pending_capture_frame = capture;
+                    self.pending_preview_frame = Some(output);
                 }
-                self.pending_capture_frame = capture;
-                self.pending_preview_frame = Some(output);
-            }
-            if let Some(err) = feed_error {
-                self.last_error = Some(err);
-                if self.stream_feed && !self.is_recording_active() {
-                    // The stream has no other frame source: end it with the
-                    // capture instead of leaving an empty pipeline online.
-                    self.stop_streaming_session();
-                } else {
-                    self.stop_windows_recording();
+                if let Some(err) = feed_error {
+                    self.last_error = Some(err);
+                    if self.stream_feed && !self.is_recording_active() {
+                        // The stream has no other frame source: end it with the
+                        // capture instead of leaving an empty pipeline online.
+                        self.stop_streaming_session();
+                    } else {
+                        self.stop_windows_recording();
+                    }
                 }
             }
             // Update overlay
