@@ -3816,7 +3816,10 @@ impl RivuletApp {
             self.apply_ndi_output();
             self.engine.start_local_recording(path.clone());
 
-            let config = rivulet_core::CameraConfig::default();
+            let config = rivulet_core::CameraConfig {
+                output_fps: self.selected_preset.effective_fps(30),
+                ..Default::default()
+            };
             let (camera_rx, handle) = rivulet_core::camera::start_camera_capture(&device, &config);
             self.camera_rx = Some(camera_rx);
             self.camera_handle = Some(handle);
@@ -16001,6 +16004,7 @@ mod tests {
             name: "Facecam".to_owned(),
             element_factory: "vfsrc".to_owned(),
             device_path: "/dev/video0".to_owned(),
+            supported_frame_rates: Vec::new(),
         });
         app.game_windows.push(rivulet_core::GameWindow {
             id: 42,
@@ -16164,6 +16168,7 @@ mod tests {
             name: "Facecam".to_owned(),
             element_factory: "vfsrc".to_owned(),
             device_path: "/dev/video0".to_owned(),
+            supported_frame_rates: Vec::new(),
         });
         app.selected_scene_device_idx = Some(0);
 

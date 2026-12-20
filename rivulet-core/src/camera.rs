@@ -11,6 +11,11 @@
 //! Capture builds one `parse_launch` pipeline per device and pulls frames as
 //! RGBA through an `appsink` on a dedicated thread; see
 //! [`crate::camera::start_camera_capture`].
+//!
+//! A device reports its supported integer frame rates through
+//! [`CameraDevice::supported_frame_rates`]. New devices and unsupported
+//! requested rates use [`crate::camera::fallback_frame_rate`] instead of
+//! failing negotiation (issue #260).
 
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -21,11 +26,11 @@ use std::thread;
 
 /// A camera found by a GStreamer device provider.
 ///
-/// The three fields describe the same device in three different
-/// vocabularies, and all of them are needed: [`start_camera_capture`] builds
-/// its pipeline from the element factory plus the device path, and the name of
-/// the element property that carries that path comes from
-/// [`device_property_for`].
+/// The fields describe the same device in different vocabularies:
+/// [`start_camera_capture`] builds its pipeline from the element factory plus
+/// the device path, the property name comes from [`device_property_for`], and
+/// the frame-rate list lets capture choose a supported fallback instead of
+/// asking for a rate the device cannot deliver.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CameraDevice {
     /// Human-readable name reported by the provider; what a camera picker
@@ -39,21 +44,89 @@ pub struct CameraDevice {
     /// unique id). Which property carries it depends on the element; see
     /// [`device_property_for`].
     pub device_path: String,
+    /// Integer frame rates the device reports in its GStreamer caps, sorted
+    /// ascending and deduplicated. Empty when the provider exposes no usable
+    /// frame-rate caps; [`CameraConfig::effective_fps`] then passes the
+    /// requested value through unchanged.
+    pub supported_frame_rates: Vec<u32>,
 }
 
-/// Requested capture geometry for [`start_camera_capture`].
+/// Frame rate used when [`CameraConfig::output_fps`] is `0`.
+pub const DEFAULT_CAMERA_OUTPUT_FPS: u32 = 30;
+
+/// Upper bound for integer rates expanded from a reported frame-rate range.
+/// Real camera modes stay well below this; the bound keeps a malformed or
+/// unbounded range from producing an enormous list.
+const MAX_REPORTED_FRAME_RATE: u32 = 1000;
+
+/// Pick a supported fallback frame rate for `output_fps`.
 ///
-/// Every field is optional in practice: a value of `0` is left out of the caps
-/// string entirely, so the device negotiates that dimension itself. The
-/// `Default` is therefore "no constraints at all", not a zero-sized frame.
+/// Mirrors OBS's fallback rule (issue #260): prefer the highest rate the device
+/// supports that does not exceed the output rate, so a 30 fps output is not
+/// forced onto a 60 fps-only mode. When every supported rate is above the
+/// output rate, choose the lowest one. A zero `output_fps` uses
+/// [`DEFAULT_CAMERA_OUTPUT_FPS`]; an empty supported list returns `None`.
+pub fn fallback_frame_rate(supported_frame_rates: &[u32], output_fps: u32) -> Option<u32> {
+    let target = if output_fps == 0 {
+        DEFAULT_CAMERA_OUTPUT_FPS
+    } else {
+        output_fps
+    };
+    let mut highest_at_or_below: Option<u32> = None;
+    let mut lowest_above: Option<u32> = None;
+    for &rate in supported_frame_rates {
+        if rate == 0 {
+            continue;
+        }
+        if rate <= target {
+            highest_at_or_below = Some(highest_at_or_below.map_or(rate, |best| best.max(rate)));
+        } else {
+            lowest_above = Some(lowest_above.map_or(rate, |best| best.min(rate)));
+        }
+    }
+    highest_at_or_below.or(lowest_above)
+}
+
+/// Requested capture geometry and frame-rate fallback for
+/// [`start_camera_capture`].
+///
+/// Width and height `0` are left out of the caps string, so the device
+/// negotiates that dimension itself. `fps == 0` asks for a supported fallback
+/// when the device reports frame rates, and `output_fps` is the target that
+/// fallback aims for (`0` means [`DEFAULT_CAMERA_OUTPUT_FPS`]). The `Default`
+/// is therefore "no size constraints and automatic frame rate", not a
+/// zero-sized frame.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CameraConfig {
     /// Requested frame width in pixels; `0` leaves it to the device.
     pub width: u32,
     /// Requested frame height in pixels; `0` leaves it to the device.
     pub height: u32,
-    /// Requested frame rate; `0` leaves it to the device.
+    /// Requested frame rate. `0` selects a supported fallback when the device
+    /// reports rates; otherwise the device chooses its own.
     pub fps: u32,
+    /// Output frame rate the capture aims for when choosing a fallback;
+    /// `0` means [`DEFAULT_CAMERA_OUTPUT_FPS`] (30 fps).
+    pub output_fps: u32,
+}
+
+impl CameraConfig {
+    /// Resolve the frame rate that should go into the capture caps.
+    ///
+    /// A requested `fps` stays in place when the device lists it. A zero or
+    /// unsupported `fps` uses [`fallback_frame_rate`] with `output_fps` so a
+    /// new device picks a working rate immediately and an unsupported request
+    /// does not fail pipeline negotiation. When the provider exposed no rates,
+    /// `fps` is returned unchanged (`0` still leaves the rate to the device).
+    pub fn effective_fps(&self, supported_frame_rates: &[u32]) -> u32 {
+        if self.fps > 0 && supported_frame_rates.contains(&self.fps) {
+            return self.fps;
+        }
+        if supported_frame_rates.is_empty() {
+            return self.fps;
+        }
+        fallback_frame_rate(supported_frame_rates, self.output_fps).unwrap_or(self.fps)
+    }
 }
 
 /// One frame pulled off the capture pipeline.
@@ -188,9 +261,89 @@ fn gst_devices_for_provider(provider: &str) -> Vec<CameraDevice> {
             name: device.display_name().to_string(),
             element_factory: element_factory_for(&device, provider),
             device_path: device.property::<String>("device-path"),
+            supported_frame_rates: frame_rates_from_caps(device.caps()),
         });
     }
     devices
+}
+
+fn fraction_floor(fraction: &gst::Fraction) -> Option<u32> {
+    let numer = fraction.numer();
+    let denom = fraction.denom();
+    if numer <= 0 || denom <= 0 {
+        return None;
+    }
+    let fps = u32::try_from(numer / denom).ok()?;
+    (fps > 0).then_some(fps)
+}
+
+fn fraction_ceil(fraction: &gst::Fraction) -> Option<u32> {
+    let numer = i64::from(fraction.numer());
+    let denom = i64::from(fraction.denom());
+    if numer <= 0 || denom <= 0 {
+        return None;
+    }
+    let fps = u32::try_from((numer + denom - 1) / denom).ok()?;
+    (fps > 0).then_some(fps)
+}
+
+fn integer_frame_rate(fraction: &gst::Fraction) -> Option<u32> {
+    let numer = fraction.numer();
+    let denom = fraction.denom();
+    if numer <= 0 || denom <= 0 || numer % denom != 0 {
+        return None;
+    }
+    let fps = u32::try_from(numer / denom).ok()?;
+    (fps > 0 && fps <= MAX_REPORTED_FRAME_RATE).then_some(fps)
+}
+
+/// Integer frame rates advertised by a device's GStreamer caps.
+///
+/// Caps report fixed fractions (`30/1`, `60/1`), lists of fractions or ranges
+/// (`[15/1, 60/1]`). Fixed rates must be exact integers because
+/// [`CameraConfig::fps`] is integral; ranges expand to the integers they cover.
+fn frame_rates_from_caps(caps: Option<gst::Caps>) -> Vec<u32> {
+    let Some(caps) = caps else {
+        return Vec::new();
+    };
+    let mut rates = Vec::new();
+    for structure in caps.iter() {
+        if let Ok(fraction) = structure.get::<gst::Fraction>("framerate") {
+            push_integer_rate(&fraction, &mut rates);
+        }
+        if let Ok(range) = structure.get::<gst::FractionRange>("framerate") {
+            push_rate_range(&range, &mut rates);
+        }
+        if let Ok(list) = structure.get::<gst::List>("framerate") {
+            for value in list.iter() {
+                if let Ok(fraction) = value.get::<gst::Fraction>() {
+                    push_integer_rate(&fraction, &mut rates);
+                }
+                if let Ok(range) = value.get::<gst::FractionRange>() {
+                    push_rate_range(&range, &mut rates);
+                }
+            }
+        }
+    }
+    rates.sort_unstable();
+    rates.dedup();
+    rates
+}
+
+fn push_integer_rate(fraction: &gst::Fraction, rates: &mut Vec<u32>) {
+    if let Some(fps) = integer_frame_rate(fraction) {
+        rates.push(fps);
+    }
+}
+
+fn push_rate_range(range: &gst::FractionRange, rates: &mut Vec<u32>) {
+    let min = fraction_ceil(&range.min()).unwrap_or(0);
+    let max = fraction_floor(&range.max())
+        .unwrap_or(0)
+        .min(MAX_REPORTED_FRAME_RATE);
+    if min > 0 && min <= max {
+        rates.extend(min..=max);
+    }
 }
 
 /// The element that consumes a device: whatever the provider itself would
@@ -223,10 +376,13 @@ fn default_factory_for_provider(provider: &str) -> &'static str {
 ///
 /// The pipeline is `<source> <device-property>="<path>" ! videoconvert !
 /// capsfilter caps="video/x-raw,format=RGBA,..." ! appsink`, run on its own
-/// thread. Only [`CameraConfig`] values above zero are appended to the caps, so
-/// a zero means "let the device decide". The appsink keeps at most one buffer
-/// and drops what the consumer has not collected yet, so a slow consumer
-/// receives the newest frame instead of a growing backlog.
+/// thread. Width and height above zero are appended to the caps. The frame
+/// rate comes from [`CameraConfig::effective_fps`]: a supported request is
+/// kept, while a zero or unsupported rate uses a supported fallback and logs a
+/// warning when a requested rate was replaced. If the provider exposed no
+/// frame rates, `fps == 0` still leaves the rate to the device. The appsink
+/// keeps at most one buffer and drops what the consumer has not collected yet,
+/// so a slow consumer receives the newest frame instead of a growing backlog.
 ///
 /// Failures are logged and end the thread: a pipeline that cannot be built (a
 /// wrong device property is a parse error) or cannot reach `Playing` leaves the
@@ -246,7 +402,22 @@ pub fn start_camera_capture(
     let factory_name = device.element_factory.clone();
     let width = config.width;
     let height = config.height;
-    let fps = config.fps;
+    let requested_fps = config.fps;
+    let fps = config.effective_fps(&device.supported_frame_rates);
+    if requested_fps > 0 && fps != requested_fps {
+        tracing::warn!(
+            requested_fps,
+            fallback_fps = fps,
+            device = %device.name,
+            "Requested camera frame rate is not supported by the device; using fallback"
+        );
+    } else if requested_fps == 0 && fps > 0 {
+        tracing::debug!(
+            fallback_fps = fps,
+            device = %device.name,
+            "Using fallback camera frame rate for the new capture"
+        );
+    }
 
     let handle = CameraCaptureHandle { stop };
 
@@ -346,5 +517,34 @@ pub struct CameraCaptureHandle {
 impl Drop for CameraCaptureHandle {
     fn drop(&mut self) {
         *self.stop.lock().unwrap() = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_rates_from_caps_handles_fixed_fractions_and_ranges() {
+        let _ = gst::init();
+        let caps: gst::Caps = "video/x-raw, framerate=(fraction)30/1; \
+             video/x-raw, framerate=(fraction)[15/1, 20/1]"
+            .parse()
+            .expect("valid caps");
+        assert_eq!(
+            frame_rates_from_caps(Some(caps)),
+            vec![15, 16, 17, 18, 19, 20, 30]
+        );
+
+        let listed: gst::Caps = "video/x-raw, framerate=(fraction){ 30/1, 60/1 }"
+            .parse()
+            .expect("valid list caps");
+        assert_eq!(frame_rates_from_caps(Some(listed)), vec![30, 60]);
+
+        let fractional: gst::Caps = "video/x-raw, framerate=(fraction)30000/1001"
+            .parse()
+            .expect("valid caps");
+        assert!(frame_rates_from_caps(Some(fractional)).is_empty());
+        assert!(frame_rates_from_caps(None).is_empty());
     }
 }
