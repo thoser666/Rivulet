@@ -459,6 +459,17 @@ change. Do not silence the advisory or pin back to the yanked release.
   none of them changed shape in 50 or 51. `Cargo.lock`, `fuzz/Cargo.lock` and
   the Flatpak offline crate pin move together, and the `cache` feature stays
   off for the reason below (wasmtime 51 would allow it again).
+- On 2026-12-17 the RustSec database published three more `wasmtime`
+  advisories against 51.0.1: `RUSTSEC-2026-0691` (a nested Wasm entry on an
+  async fiber gets a fresh stack limit and can abort the host),
+  `RUSTSEC-2026-0692` (Winch `table.copy`, `table.fill` and `table.init`
+  desynchronise the native stack pointer and can corrupt host memory) and
+  `RUSTSEC-2026-0693` (GC on another thread misses Wasm stack roots and can
+  panic the host). The patched band is
+  `>= 51.0.2`; the workspace moves to `wasmtime`/`wasmtime-wasi` 51.0.2 in
+  both lockfiles and the Flatpak offline crate pin, and the pinning guard
+  now encodes the 51.0.2 band. The feature set is unchanged and no ignore
+  entry was added.
 - The `zstd` family is removed rather than ignored, because no upgrade can
   reach a fixed release. `RUSTSEC-2026-0391` (`zstd >= 0.14.3`),
   `RUSTSEC-2026-0398` and `RUSTSEC-2026-0403` (`zstd-safe >= 8.2.0`) and

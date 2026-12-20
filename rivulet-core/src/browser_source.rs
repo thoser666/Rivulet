@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::fmt;
+use std::sync::Arc;
 
 /// Default browser-source viewport width.
 pub const DEFAULT_BROWSER_WIDTH: u32 = 1280;
@@ -31,6 +32,14 @@ pub enum BrowserSourceError {
         /// Bytes actually supplied by the backend.
         actual: usize,
     },
+    /// The native backend could not create its host window or webview.
+    BackendUnavailable(String),
+    /// The native backend ended before it could answer a command.
+    BackendExited,
+    /// The native backend did not become ready in time.
+    BackendTimeout,
+    /// A frame from the native backend could not be decoded.
+    FrameDecode(String),
 }
 
 impl fmt::Display for BrowserSourceError {
@@ -45,6 +54,14 @@ impl fmt::Display for BrowserSourceError {
                 f,
                 "invalid browser frame buffer size: expected {expected} bytes, got {actual}"
             ),
+            Self::BackendUnavailable(reason) => {
+                write!(f, "browser backend could not start: {reason}")
+            }
+            Self::BackendExited => write!(f, "browser backend stopped"),
+            Self::BackendTimeout => write!(f, "browser backend did not become ready in time"),
+            Self::FrameDecode(reason) => {
+                write!(f, "browser frame could not be decoded: {reason}")
+            }
         }
     }
 }
@@ -163,8 +180,10 @@ pub struct BrowserSource {
     pub custom_css: Option<String>,
     #[serde(skip)]
     pending_input: VecDeque<BrowserInput>,
+    // Shared so cloning a source (the capture worker's scene snapshot, a
+    // scene-item paste) never copies the megabyte frame buffer.
     #[serde(skip)]
-    latest_frame: Option<BrowserFrame>,
+    latest_frame: Option<Arc<BrowserFrame>>,
 }
 
 impl Default for BrowserSource {
@@ -302,13 +321,13 @@ impl BrowserSource {
                 actual: frame.rgba.len(),
             });
         }
-        self.latest_frame = Some(frame);
+        self.latest_frame = Some(Arc::new(frame));
         Ok(())
     }
 
     /// Borrow the most recently rendered frame, if a backend has produced one.
     pub fn latest_frame(&self) -> Option<&BrowserFrame> {
-        self.latest_frame.as_ref()
+        self.latest_frame.as_deref()
     }
 
     /// Remove the cached frame, for example after the webview is closed.
@@ -768,6 +787,17 @@ mod tests {
     }
 
     #[test]
+    fn clones_share_the_latest_frame_buffer() {
+        let mut source = BrowserSource::default();
+        source.submit_frame(frame(1280, 720, 3)).unwrap();
+        let copy = source.clone();
+        assert!(Arc::ptr_eq(
+            source.latest_frame.as_ref().expect("source frame"),
+            copy.latest_frame.as_ref().expect("copy frame")
+        ));
+    }
+
+    #[test]
     fn summary_contains_url_viewport_and_fps() {
         let source = BrowserSource::new("https://example.com/chat", 800, 600).unwrap();
         assert_eq!(
@@ -902,5 +932,30 @@ mod tests {
         sync_browser_backend(&mut backend, &config, &mut applied).unwrap();
         let changed = sync_browser_backend(&mut backend, &config, &mut applied).unwrap();
         assert!(!changed);
+    }
+
+    #[test]
+    fn backend_failures_name_their_own_cause() {
+        let cases = [
+            (
+                BrowserSourceError::BackendUnavailable("host window: access denied".to_owned()),
+                "browser backend could not start: host window: access denied",
+            ),
+            (BrowserSourceError::BackendExited, "browser backend stopped"),
+            (
+                BrowserSourceError::BackendTimeout,
+                "browser backend did not become ready in time",
+            ),
+            (
+                BrowserSourceError::FrameDecode("not a PNG".to_owned()),
+                "browser frame could not be decoded: not a PNG",
+            ),
+        ];
+        for (error, expected) in cases {
+            assert_eq!(error.to_string(), expected);
+            // The backend failures used to reuse `InvalidDimensions { 320, 180 }`
+            // as a catch-all; none of them may talk about a viewport.
+            assert!(!error.to_string().contains("viewport"));
+        }
     }
 }

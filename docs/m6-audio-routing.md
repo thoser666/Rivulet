@@ -147,6 +147,29 @@ supports one).
 - **Filter panel:** same filters as today (noise gate, compressor, expander,
   limiter, gain, 10-band EQ), but scoped to the selected source.
 
+#### Live source levels
+
+Every routed source row carries a level bar next to its name, in the Mixer view
+and in the inline strips. The bar is fed by the source's own capture thread (the
+WASAPI device or per-app capture on Windows, the PipeWire or Core Audio capture
+elsewhere): the thread stores the peak of each frame, the UI swaps that peak to
+zero when it draws the bar and decays the shown level, so a meter falls smoothly
+instead of jumping between two quiet frames. A routed source that stays silent
+is therefore visible before a take starts, and a device that delivers zeros
+reads as silence rather than as a working source. The Linux master VU and the
+per-source bars share `audio_peak_of`, so they cannot disagree about full scale.
+The meter state of a source is dropped with the source in `sync_audio_routing`,
+so adding and removing sources does not grow it.
+
+### A session without an audio branch says so first
+
+A device source whose endpoint no longer opens is left out of the session, and a
+session with no source left runs with the audio branch off: the file and the
+stream then carry no sound at all. `prepare_windows_audio` sets
+`audio_warning` in that case, and the record view shows
+`record_no_audio_source` under the status before the take starts. The read-back
+after the stop reports the same fact, but only once the file exists.
+
 ### Inline mixers in Record / Stream views
 
 The same per-source controls (volume, mute, filter) must be reachable without
@@ -297,6 +320,7 @@ bytes it saw instead of reporting a bare "0".
 | Key | EN | DE |
 | --- | --- | --- |
 | `audio_source_add` | Add Source | Quelle hinzufügen |
+| `audio_source_level` | Level | Pegel |
 | `audio_source_remove` | Remove | Entfernen |
 | `audio_source_name` | Source name | Quellenname |
 | `audio_routing_record` | Record | Aufnahme |

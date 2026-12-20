@@ -17,7 +17,7 @@ use rivulet_core::{
     StreamHealthStatus, StreamPlatform, StreamPreset, StreamProbeResult, StreamSettings,
     StreamStats, VodTrack,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::mpsc::Receiver;
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -84,6 +84,18 @@ struct RawFrame {
     data: Vec<u8>,
     width: u32,
     height: u32,
+}
+
+/// A camera frame is the same three fields, so the feed can take it directly.
+#[cfg(target_os = "windows")]
+impl From<rivulet_core::CameraFrame> for RawFrame {
+    fn from(frame: rivulet_core::CameraFrame) -> Self {
+        RawFrame {
+            data: frame.data,
+            width: frame.width,
+            height: frame.height,
+        }
+    }
 }
 
 /// Live preview of the selected monitor inside the region editor, including
@@ -241,6 +253,12 @@ const GLOBAL_ISSUE_TTL: std::time::Duration = std::time::Duration::from_secs(30)
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 const SOURCE_PREVIEW_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// How often the running game windows are re-enumerated. The game-capture
+/// picker and the live preview both read the list, so it has to stay current
+/// while the app is idle; enumerating is a few milliseconds.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+const GAME_WINDOW_REFRESH: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Default maximum time to wait for the first captured frame before aborting
 /// a Windows recording with an error. The pipeline is only initialized once
@@ -1014,6 +1032,27 @@ struct ObsImportPending {
     import: rivulet_core::ObsImport,
 }
 
+/// A switch to a scene that is not ready, waiting for the user to confirm it.
+#[derive(Debug, Clone)]
+struct SceneSwitchWarning {
+    id: uuid::Uuid,
+    name: String,
+    problems: Vec<rivulet_core::SceneProblem>,
+}
+
+/// A fresh read of the OBS collection file an import came from (issue #367),
+/// with the changes since that import.
+///
+/// The record and the import are both kept: the record names what OBS had when
+/// the collection was imported, the import is what the file holds now, and the
+/// diff is already computed so the modal never reads the disk while drawing.
+#[derive(Debug, Clone)]
+struct ObsRecheckPending {
+    record: rivulet_core::ObsImportRecord,
+    import: rivulet_core::ObsImport,
+    diff: rivulet_core::ObsImportDiff,
+}
+
 #[cfg(target_os = "linux")]
 enum BackendMessage {
     Stream(Stream, Fd),
@@ -1102,14 +1141,17 @@ struct ComposedOutput {
 /// list (`chat`), so the encoder composites the same pixels the Live picture
 /// shows; without one the layer keeps its layout tile.
 ///
+/// Every browser layer takes the newest frame of its own browser source
+/// (`Source::browser`), keyed by source id, so two browser layers never share
+/// one picture.
+///
 /// Free rather than a method so the capture loops can keep their receiver
-/// borrows while the frame is composed: it borrows only the scene, source and
-/// browser state it reads, never all of `self`.
+/// borrows while the frame is composed: it borrows only the scene and source
+/// state it reads, never all of `self`.
 fn compose_output_frame(
     enabled: bool,
     scenes: &rivulet_core::SceneManager,
     sources: &rivulet_core::SourceManager,
-    browser: &rivulet_core::BrowserSource,
     chat: Option<&rivulet_core::SnapshotFrame>,
     frame: RawFrame,
 ) -> ComposedOutput {
@@ -1124,16 +1166,14 @@ fn compose_output_frame(
         return unchanged(frame);
     };
     let capture = rivulet_core::SnapshotFrame::new(frame.width, frame.height, frame.data.clone());
-    let browser_frame = browser.latest_frame().and_then(|browser| {
-        rivulet_core::SnapshotFrame::new(browser.width, browser.height, browser.rgba.clone())
-    });
+    let browsers = scene_browser_frames(scene, sources);
     match rivulet_core::live_compositor::compose_scene_with_chat(
         scene,
         sources,
         scenes.collection(),
         scenes.profile(),
         capture.as_ref(),
-        browser_frame.as_ref(),
+        &browsers,
         chat,
     ) {
         Some(composed) => ComposedOutput {
@@ -1146,6 +1186,43 @@ fn compose_output_frame(
         },
         None => unchanged(frame),
     }
+}
+
+/// Newest frame of every visible browser source in `scene`, keyed by source
+/// id.
+///
+/// The compositor hands each browser layer the frame of its own source, so
+/// two browser layers never show the same page by accident. Hidden layers are
+/// skipped, so a hidden overlay never copies megabyte buffers.
+fn scene_browser_frames(
+    scene: &rivulet_core::Scene,
+    sources: &rivulet_core::SourceManager,
+) -> HashMap<uuid::Uuid, rivulet_core::SnapshotFrame> {
+    let mut frames = HashMap::new();
+    for binding in sources.scene_sources(scene.id) {
+        if !binding.visible {
+            continue;
+        }
+        let Some(source) = sources.get_source(binding.source_id) else {
+            continue;
+        };
+        if !source.visible || !matches!(source.kind, SourceKind::Browser) {
+            continue;
+        }
+        let Some(frame) = source
+            .browser
+            .as_ref()
+            .and_then(|browser| browser.latest_frame())
+        else {
+            continue;
+        };
+        if let Some(frame) =
+            rivulet_core::SnapshotFrame::new(frame.width, frame.height, frame.rgba.clone())
+        {
+            frames.insert(binding.source_id, frame);
+        }
+    }
+    frames
 }
 
 /// Default for [`RivuletApp::compose_scene`]: on, because a scene the user built
@@ -1162,6 +1239,16 @@ enum CompositionMenuAction {
     ToFront,
     ToBack,
     Copy,
+}
+
+/// Where a dragged layer lands relative to the row it is dropped on in the
+/// front-to-back layer list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LayerDropPlacement {
+    /// Directly in front of the target (the row above it in the list).
+    InFront,
+    /// Directly behind the target (the row below it in the list).
+    Behind,
 }
 
 fn scene_composition_default() -> bool {
@@ -1300,6 +1387,66 @@ fn settings_group_hits(query: &str, group: SettingsGroup) -> bool {
         || SETTINGS_SECTIONS.iter().any(|(section_group, key)| {
             *section_group == group && settings_section_hits(query, key)
         })
+}
+
+/// Runtime of one browser source's native webview (issue #227).
+///
+/// The editable settings and the newest frame live on the source itself
+/// (`Source::browser`, persisted except for the frame); this holds what cannot
+/// be saved: the backend, the settings already pushed to it and the uploaded
+/// preview texture. One runtime exists per browser source that is on screen;
+/// dropping it closes that source's webview.
+#[derive(Default)]
+struct BrowserRuntime {
+    /// The platform webview backend, once spawned. The wry adapter only
+    /// exists on Windows; on other platforms this stays `None` and the panel
+    /// shows the pending preview. Kept platform-neutral so GUI tests can
+    /// inject the synthetic reference backend.
+    backend: Option<
+        Box<dyn rivulet_core::BrowserSourceBackend<Error = rivulet_core::BrowserSourceError>>,
+    >,
+    /// Set once spawning the native backend failed for this source, so the
+    /// tick does not retry (and spam status lines) on every frame.
+    backend_failed: bool,
+    /// Settings already pushed to the backend, so the tick forwards diffs.
+    applied: Option<rivulet_core::BrowserAppliedState>,
+    /// Uploaded preview of this source's latest [`rivulet_core::BrowserFrame`].
+    preview_texture: Option<egui::TextureHandle>,
+    /// Pixel size of the frame in `preview_texture`. The handle only reports
+    /// points, and the UV rect is computed in source pixels.
+    preview_size: (u32, u32),
+    /// Renderer frame number already on the GPU, so a page that has not
+    /// repainted is not uploaded again on every repaint.
+    preview_sequence: Option<u64>,
+}
+
+impl BrowserRuntime {
+    /// Ensure the native webview backend exists (issue #227).
+    ///
+    /// Spawns the wry/WebView2 adapter on Windows exactly once for this
+    /// source; a failed spawn is remembered so the tick never retries. On
+    /// other platforms nothing happens and the panel keeps showing the
+    /// pending preview.
+    fn ensure_backend(&mut self) {
+        if self.backend.is_some() || self.backend_failed {
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            match rivulet_browser::WryBrowserBackend::spawn() {
+                Ok(backend) => self.backend = Some(Box::new(backend)),
+                Err(error) => {
+                    tracing::warn!(%error, "native browser backend unavailable");
+                    self.backend_failed = true;
+                }
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            // Native adapter is Windows-only for now.
+            self.backend_failed = true;
+        }
+    }
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -1874,9 +2021,6 @@ pub struct RivuletApp {
     audio_status: Option<String>,
     #[cfg(target_os = "linux")]
     #[serde(skip)]
-    audio_warning: Option<String>,
-    #[cfg(target_os = "linux")]
-    #[serde(skip)]
     audio_peak: Arc<AtomicU32>,
     #[cfg(target_os = "linux")]
     capture_system: bool,
@@ -1935,12 +2079,30 @@ pub struct RivuletApp {
     /// "Recording saved." once it finished. Runtime-only, never persisted.
     #[serde(skip)]
     record_status: Option<String>,
+    /// Note shown with a session that runs without an audio branch: the file
+    /// and the stream then carry no sound at all.
+    audio_warning: Option<String>,
+    /// Frames the last session's capture slot dropped, for the note under the
+    /// record status.
+    last_dropped: Option<u64>,
     /// Completion handle of an in-flight background stop (see
     /// `begin_background_stop`/`poll_stop_finalization`): while `Some`, the UI
     /// shows the "finalizing" status; the receiver fires once the background
     /// teardown (EOS finalization, auto-remux, cloud upload) has finished.
     #[serde(skip)]
     stop_finalizing: Option<Receiver<()>>,
+    /// Path of the recording that just stopped, captured before the engine
+    /// cleared it, so the finished file can be read back.
+    #[serde(skip)]
+    pending_check_path: Option<std::path::PathBuf>,
+    /// Background read-back of a finished recording. `Some` while the check
+    /// runs, so the status can report what the file actually holds.
+    #[serde(skip)]
+    recording_check_rx: Option<Receiver<Result<rivulet_core::RecordingCheck, String>>>,
+    /// Meter state per routed source. Pruned with the source in
+    /// `sync_audio_routing`, so a removed source leaves nothing behind.
+    #[serde(skip)]
+    source_levels: std::collections::HashMap<uuid::Uuid, SourceLevel>,
 
     // Windows Fields
     #[cfg(target_os = "windows")]
@@ -1980,9 +2142,6 @@ pub struct RivuletApp {
     #[cfg(target_os = "macos")]
     #[serde(skip)]
     audio_preview: bool,
-    #[cfg(target_os = "macos")]
-    #[serde(skip)]
-    audio_warning: Option<String>,
     #[cfg(target_os = "macos")]
     #[serde(skip)]
     audio_system_rx: Option<std_mpsc::Receiver<AudioFrame>>,
@@ -2057,6 +2216,13 @@ pub struct RivuletApp {
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     #[serde(skip)]
     device_audio_captures: Vec<(uuid::Uuid, String, AudioDeviceCapture)>,
+    /// Sources whose device capture did not start in the last sync (endpoint
+    /// gone or not openable). They stay in the mixer but sit out the running
+    /// session: their audio branch would never receive a frame, and the muxer
+    /// writes a track without a sample description (an unreadable MP4).
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    #[serde(skip)]
+    device_audio_failed: Vec<uuid::Uuid>,
     /// Frame channels for the live device captures; drained on the UI tick.
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     #[serde(skip)]
@@ -2168,37 +2334,17 @@ pub struct RivuletApp {
     /// preference, not runtime state.
     #[serde(default = "scene_composition_default")]
     compose_scene: bool,
-    /// Browser source configuration for the active scene. The native webview
-    /// adapter is intentionally not stored in the app state yet; this config
-    /// is the portable contract used by the future WebView2/WebKit backend.
+    /// Browser template: settings for newly added browser sources and the
+    /// fallback for browser sources saved before settings were per source
+    /// (`Source::browser`). Persisted so an upgrade keeps the URL the user
+    /// configured.
     browser_source: rivulet_core::BrowserSource,
-    /// Live native webview backend driven by `browser_source` (issue #227).
-    /// The wry adapter only exists on Windows; on other platforms this stays
-    /// `None` and the panel shows the pending preview. Kept platform-neutral
-    /// so GUI sync tests can inject the synthetic reference backend.
+    /// Live webview runtimes of the browser sources that are on screen, keyed
+    /// by source id. Transient: each browser source owns its settings and
+    /// newest frame (`Source::browser`), while this map holds the backend,
+    /// the settings already pushed to it and the uploaded preview texture.
     #[serde(skip)]
-    browser_backend: Option<
-        Box<dyn rivulet_core::BrowserSourceBackend<Error = rivulet_core::BrowserSourceError>>,
-    >,
-    /// Set once spawning the native backend failed, so the tick does not
-    /// retry (and spam status lines) on every frame.
-    #[serde(skip)]
-    browser_backend_failed: bool,
-    /// Tracks which `browser_source` settings were already pushed to the
-    /// backend, so the tick only forwards diffs.
-    #[serde(skip)]
-    browser_applied: Option<rivulet_core::BrowserAppliedState>,
-    /// Uploaded preview of the latest [`rivulet_core::BrowserFrame`].
-    #[serde(skip)]
-    browser_preview_texture: Option<egui::TextureHandle>,
-    /// Pixel size of the frame in `browser_preview_texture`. The handle only
-    /// reports points, and the UV rect is computed in source pixels.
-    #[serde(skip)]
-    browser_preview_size: (u32, u32),
-    /// Renderer frame number already on the GPU, so a page that has not
-    /// repainted is not uploaded again on every repaint.
-    #[serde(skip)]
-    browser_preview_sequence: Option<u64>,
+    browser_runtimes: HashMap<uuid::Uuid, BrowserRuntime>,
     /// Alert overlay import state (provider + token) for the browser source.
     /// The token is only ever used to build the widget URL; it is not logged.
     #[serde(skip)]
@@ -2277,6 +2423,23 @@ pub struct RivuletApp {
     /// numbers keeps them after a restart.
     #[serde(default)]
     stats_open: bool,
+    /// The multi-view window is open. Persisted, the same way the statistics
+    /// dock is.
+    #[serde(default)]
+    multi_view_enabled: bool,
+    /// A switch to a scene that has a problem waits for confirmation. Runtime
+    /// only: the question belongs to the click that asked it.
+    #[serde(skip)]
+    pending_scene_warning: Option<SceneSwitchWarning>,
+    /// The OBS collection file the current collection was imported from, with
+    /// the names the import delivered. Persisted, so the file can be read
+    /// again after a restart and compared with what the import produced.
+    #[serde(default)]
+    last_obs_import: Option<rivulet_core::ObsImportRecord>,
+    /// A re-read of that file and the changes it found. Not persisted: the
+    /// report belongs to the moment it was asked for.
+    #[serde(skip)]
+    obs_recheck: Option<ObsRecheckPending>,
     /// Directory for the autosave snapshot and session marker. A field, not
     /// a constant, so tests can point it at a scratch directory.
     #[serde(skip)]
@@ -2327,9 +2490,10 @@ pub struct RivuletApp {
     #[serde(skip)]
     composition_drag: Option<uuid::Uuid>,
     /// Row under the pointer while `composition_drag` is set, kept for the
-    /// frame in which egui reports the release before the hover.
+    /// frame in which egui reports the release before the hover. The placement
+    /// is the half of the row the pointer was over.
     #[serde(skip)]
-    composition_drop_hover: Option<uuid::Uuid>,
+    composition_drop_hover: Option<(uuid::Uuid, LayerDropPlacement)>,
     /// Source whose filter window is open (`None` = closed).
     #[serde(skip)]
     composition_filters_for: Option<uuid::Uuid>,
@@ -2341,8 +2505,6 @@ pub struct RivuletApp {
     scene_overlay_text: String,
     #[serde(skip)]
     scene_overlay_enabled: bool,
-    #[serde(skip)]
-    multi_view_enabled: bool,
     #[serde(skip)]
     projector_open: bool,
 
@@ -2541,6 +2703,11 @@ pub struct RivuletApp {
     game_windows_last_refresh: Option<std::time::Instant>,
     #[serde(skip)]
     game_capture_rx: Option<std::sync::mpsc::Receiver<rivulet_core::GameCaptureFrame>>,
+    /// The worker that feeds game-capture frames into the encoder off the UI
+    /// thread. Windows only. Not persisted.
+    #[cfg(target_os = "windows")]
+    #[serde(skip)]
+    game_feed: Option<GameCaptureFeed>,
     #[serde(skip)]
     game_capture_handle: Option<rivulet_core::game_capture::GameCaptureHandle>,
     #[serde(skip)]
@@ -2549,6 +2716,10 @@ pub struct RivuletApp {
     // Platform-agnostic recording flag (used by camera + game capture)
     #[serde(skip)]
     is_aux_recording: bool,
+    /// A stream started the capture feed. A recording keeps the feed alive
+    /// after the stream stops, a lone stream ends it. Not persisted.
+    #[serde(skip)]
+    stream_feed: bool,
 }
 
 /// Subset of the observable app state used to broadcast OBS WebSocket events
@@ -2630,6 +2801,43 @@ fn close_guard_body(streaming: bool, recording: bool) -> Option<&'static str> {
         (false, true) => Some("close_guard_body_recording"),
         (false, false) => None,
     }
+}
+
+/// Paint a scene's layout picture into `rect`.
+///
+/// This is the model's layout, not a frame: only the scene on air has frames,
+/// so a scene in the dock or the multi-view has none. The colours are the tile
+/// colours of `scene_snapshot::layer_tile_color`, the same ones the composed
+/// fallback and the exported snapshot use, so a scene looks the same in the
+/// dock, in the multi-view and in a recording.
+fn paint_scene_tile(ui: &egui::Ui, tile: &rivulet_core::SceneTile, rect: egui::Rect) {
+    if rect.width() < 4.0 || rect.height() < 4.0 {
+        return;
+    }
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 2.0, ui.visuals().extreme_bg_color);
+    for layer in &tile.layers {
+        let min = rect.min + egui::vec2(layer.rect.x * rect.width(), layer.rect.y * rect.height());
+        let size = egui::vec2(
+            layer.rect.width * rect.width(),
+            layer.rect.height * rect.height(),
+        );
+        if size.x < 1.0 || size.y < 1.0 {
+            continue;
+        }
+        let [r, g, b] = rivulet_core::layer_tile_color(&layer.kind);
+        painter.rect_filled(
+            egui::Rect::from_min_size(min, size),
+            1.0,
+            egui::Color32::from_rgb(r, g, b),
+        );
+    }
+    painter.rect_stroke(
+        rect,
+        2.0,
+        egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color),
+        egui::StrokeKind::Inside,
+    );
 }
 
 impl Default for RivuletApp {
@@ -2800,8 +3008,6 @@ impl Default for RivuletApp {
             #[cfg(target_os = "linux")]
             audio_status: None,
             #[cfg(target_os = "linux")]
-            audio_warning: None,
-            #[cfg(target_os = "linux")]
             audio_peak: Arc::new(AtomicU32::new(0)),
             #[cfg(target_os = "linux")]
             capture_system: true,
@@ -2845,7 +3051,12 @@ impl Default for RivuletApp {
             #[cfg(target_os = "linux")]
             raw_rx: None,
             record_status: None,
+            audio_warning: None,
+            last_dropped: None,
             stop_finalizing: None,
+            pending_check_path: None,
+            recording_check_rx: None,
+            source_levels: std::collections::HashMap::new(),
 
             #[cfg(target_os = "windows")]
             is_windows_recording: false,
@@ -2865,8 +3076,6 @@ impl Default for RivuletApp {
             audio: None,
             #[cfg(target_os = "macos")]
             audio_preview: false,
-            #[cfg(target_os = "macos")]
-            audio_warning: None,
             #[cfg(target_os = "macos")]
             audio_system_rx: None,
             #[cfg(target_os = "macos")]
@@ -2922,12 +3131,7 @@ impl Default for RivuletApp {
             scenes: rivulet_core::SceneManager::new(),
             compose_scene: scene_composition_default(),
             browser_source: rivulet_core::BrowserSource::default(),
-            browser_backend: None,
-            browser_backend_failed: false,
-            browser_applied: None,
-            browser_preview_texture: None,
-            browser_preview_size: (0, 0),
-            browser_preview_sequence: None,
+            browser_runtimes: HashMap::new(),
             alert_provider: rivulet_core::AlertProvider::default(),
             alert_token: String::new(),
             alert_custom_url: String::new(),
@@ -2959,6 +3163,10 @@ impl Default for RivuletApp {
             composition_drop_hover: None,
             composition_filters_for: None,
             stats_open: false,
+            multi_view_enabled: false,
+            pending_scene_warning: None,
+            last_obs_import: None,
+            obs_recheck: None,
             autosave_dir: crate::autosave::default_dir(),
             autosave_snapshot: None,
             autosave_prompt: false,
@@ -2974,7 +3182,6 @@ impl Default for RivuletApp {
             selected_scene_device_idx: None,
             scene_overlay_text: String::new(),
             scene_overlay_enabled: false,
-            multi_view_enabled: false,
             projector_open: false,
 
             setup_wizard_open: false,
@@ -3055,6 +3262,8 @@ impl Default for RivuletApp {
             #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
             device_audio_captures: Vec::new(),
             #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+            device_audio_failed: Vec::new(),
+            #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
             device_audio_frame_receivers: Vec::new(),
 
             ndi_output_enabled: false,
@@ -3094,8 +3303,11 @@ impl Default for RivuletApp {
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             game_windows_last_refresh: None,
             game_capture_rx: None,
+            #[cfg(target_os = "windows")]
+            game_feed: None,
             game_capture_handle: None,
             use_game_capture: false,
+            stream_feed: false,
             is_aux_recording: false,
         }
     }
@@ -3141,6 +3353,78 @@ pub(crate) fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
+/// Peak sample magnitude of one audio frame, clamped to a meter's range.
+///
+/// Used by every capture path that feeds a level meter, so the master VU and a
+/// per-source bar cannot disagree about what "loud" means.
+fn audio_peak_of(samples: &[f32]) -> f32 {
+    samples
+        .iter()
+        .fold(0.0f32, |peak, sample| peak.max(sample.abs()))
+        .clamp(0.0, 1.0)
+}
+
+/// Meter state of one routed source: the peak its capture thread publishes and
+/// the level the bar last showed.
+struct SourceLevel {
+    /// Bits of the newest frame's peak, written by the capture thread and
+    /// swapped to zero by the meter.
+    peak: Arc<std::sync::atomic::AtomicU32>,
+    /// Level of the last drawn bar, so a meter falls instead of jumping.
+    shown: f32,
+}
+
+impl SourceLevel {
+    fn new() -> Self {
+        Self {
+            peak: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            shown: 0.0,
+        }
+    }
+}
+
+/// The level a meter shows this frame.
+///
+/// `raw_peak` is the loudest sample since the previous frame; the previous bar
+/// decays, so a meter that stops receiving peaks falls smoothly instead of
+/// dropping to zero between two quiet frames. `previous` is a stored bar level
+/// and therefore already inside `0..=1`.
+fn meter_level(previous: f32, raw_peak: f32) -> f32 {
+    raw_peak.clamp(0.0, 1.0).max(previous * 0.86)
+}
+
+/// Status line for a finished recording's read-back.
+///
+/// A stop that produced a file nobody can read must not look like a success:
+/// the message names what the file holds instead of only "saved".
+fn recording_check_text(
+    locale: Locale,
+    result: Result<rivulet_core::RecordingCheck, String>,
+) -> String {
+    match result {
+        Ok(check) if !check.has_video() => locale.tr("recording_check_no_video").to_string(),
+        Ok(check) => {
+            // A container that declares no duration (or zero) must not show a
+            // made-up "0.0s": the status then says the duration is unknown.
+            let seconds = check
+                .duration_seconds
+                .filter(|seconds| *seconds > 0.0)
+                .map(|seconds| format!("{seconds:.1}"));
+            let key = match (check.has_audio(), seconds.is_some()) {
+                (true, true) => "recording_check_ok",
+                (true, false) => "recording_check_ok_no_duration",
+                (false, true) => "recording_check_video_only",
+                (false, false) => "recording_check_video_only_no_duration",
+            };
+            match seconds {
+                Some(seconds) => locale.tr_fmt(key, &[seconds]),
+                None => locale.tr(key).to_string(),
+            }
+        }
+        Err(reason) => locale.tr_fmt("recording_check_failed", &[reason]),
+    }
+}
+
 impl RivuletApp {
     // == Multi-track audio routing (issue #154 Phase 2) ==================
 
@@ -3164,7 +3448,7 @@ impl RivuletApp {
     /// only ever touched from the UI thread.
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     fn sync_app_audio_captures(&mut self) {
-        let session_active = self.is_recording_active() || self.engine.is_streaming();
+        let session_active = self.engine.is_recording() || self.engine.is_streaming();
         if !session_active {
             if !self.app_audio_captures.is_empty() {
                 self.app_audio_captures.clear(); // Drop joins each capture thread.
@@ -3182,9 +3466,13 @@ impl RivuletApp {
                 continue;
             }
             let (tx, rx) = std::sync::mpsc::channel::<rivulet_core::AudioFrame>();
+            let peak = self.audio_source_peak_slot(id);
             match AppAudioCapture::start(
                 pid,
                 Box::new(move |frame| {
+                    // The meter reads this on the UI thread; the peak is
+                    // non-negative, so its bit pattern orders like the value.
+                    peak.fetch_max(audio_peak_of(&frame.data).to_bits(), Ordering::SeqCst);
                     let _ = tx.send(frame); // Receiver gone (stopped) => drop frames.
                 }),
             ) {
@@ -3240,14 +3528,21 @@ impl RivuletApp {
     /// mirroring the per-app capture lifecycle.
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     fn sync_device_audio_captures(&mut self) {
-        let session_active = self.is_recording_active() || self.engine.is_streaming();
+        let session_active = self.engine.is_recording() || self.engine.is_streaming();
         if !session_active {
             if !self.device_audio_captures.is_empty() {
                 self.device_audio_captures.clear(); // Drop stops each capture thread.
             }
+            // A new session probes every source again: the device may be back.
+            self.device_audio_failed.clear();
             return;
         }
-        let wanted = routed_device_targets(&self.audio_sources);
+        // A source that failed once stays out for this session, so the probe
+        // does not run and log on every UI tick.
+        let wanted: Vec<(uuid::Uuid, String)> = routed_device_targets(&self.audio_sources)
+            .into_iter()
+            .filter(|(id, _)| !self.device_audio_failed.contains(id))
+            .collect();
         // Stop captures whose source disappeared, was unrouted, or re-targeted.
         self.device_audio_captures.retain(|(id, device_id, _)| {
             wanted
@@ -3268,9 +3563,11 @@ impl RivuletApp {
                 None => continue,
             };
             let (tx, rx) = std::sync::mpsc::channel::<rivulet_core::AudioFrame>();
+            let peak = self.audio_source_peak_slot(id);
             match AudioDeviceCapture::start_for_target(
                 &target,
                 Box::new(move |frame| {
+                    peak.fetch_max(audio_peak_of(&frame.data).to_bits(), Ordering::SeqCst);
                     let _ = tx.send(frame); // Receiver gone (stopped) => drop frames.
                 }),
             ) {
@@ -3281,6 +3578,7 @@ impl RivuletApp {
                 }
                 Err(err) => {
                     tracing::warn!(%device_id, %err, "device audio capture failed to start");
+                    self.device_audio_failed.push(id);
                     self.last_error = Some(
                         self.tr_fmt("audio_device_capture_failed", &[device_id, err.to_string()]),
                     );
@@ -3347,6 +3645,10 @@ impl RivuletApp {
                 #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
                 let display_name = source.name.clone();
                 ui.label(format!("{} {}", source.kind.icon(), display_name));
+                // Live level of the source's own capture thread, so a silent
+                // routed source is visible before a take starts.
+                #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+                self.draw_source_level(ui, id);
                 ui.add_space(4.0);
                 ui.add(egui::Slider::new(&mut volume, 0.0..=2.0).show_value(false));
                 let mute_label = self.tr("audio_source_mute");
@@ -3551,6 +3853,407 @@ impl RivuletApp {
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 impl RivuletApp {}
 
+// --- Game-capture frame feed (Windows) ---
+
+/// How often the UI hands the capture worker a fresh scene snapshot.
+///
+/// The worker composes on its own thread, so it cannot borrow the app state;
+/// a snapshot every quarter second keeps scene edits, overlays and the chat
+/// overlay current without copying the scene on every frame.
+#[cfg(target_os = "windows")]
+const GAME_FEED_INPUT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// The scene state the capture worker composes with.
+#[cfg(target_os = "windows")]
+#[derive(Clone)]
+struct GameFeedInputs {
+    compose: bool,
+    scenes: rivulet_core::SceneManager,
+    sources: rivulet_core::SourceManager,
+    chat: Option<rivulet_core::SnapshotFrame>,
+    /// Bumped on every publish so the worker knows when to take a copy.
+    generation: u64,
+}
+
+/// Where the capture worker spent its time, written when it exits.
+///
+/// The worker is the only place that sees the capture wait, the composition and
+/// the encoder push in sequence, so this split explains a frame rate below the
+/// capture rate. A frame that is skipped while the recording is paused counts
+/// as `paused_frames`, not as a wasted push.
+#[cfg(target_os = "windows")]
+#[derive(Clone, Copy, Debug, Default)]
+struct FeedTimings {
+    frames: u64,
+    /// Frames the one-frame slot dropped because the worker had not taken the
+    /// previous one: the worker is behind the capture.
+    dropped: u64,
+    paused_frames: u64,
+    /// Time blocked in `recv_timeout` waiting for the next capture frame.
+    capture_wait: std::time::Duration,
+    compose: std::time::Duration,
+    /// Time `VideoFramePump::push` held the worker: it copies the frame into a
+    /// GStreamer buffer and waits when the encoder is behind.
+    push: std::time::Duration,
+    /// From the first capture frame to the last one the worker handled.
+    span: std::time::Duration,
+}
+
+#[cfg(target_os = "windows")]
+impl FeedTimings {
+    /// One log line: the frame rate plus the per-frame split.
+    ///
+    /// `Drop` logs only a feed that handled a frame, so the division below has
+    /// no zero case.
+    fn log_line(&self) -> String {
+        let frames = self.frames as f64;
+        let per_frame = |total: std::time::Duration| total.as_secs_f64() * 1000.0 / frames;
+        let span_secs = self.span.as_secs_f64();
+        let fps = if span_secs > 0.0 {
+            self.frames as f64 / span_secs
+        } else {
+            0.0
+        };
+        format!(
+            "frames={} dropped={} paused={} span={span_secs:.2}s fps={fps:.1} per-frame ms: \
+             capture_wait={:.1} compose={:.1} push={:.1}",
+            self.frames,
+            self.dropped,
+            self.paused_frames,
+            per_frame(self.capture_wait),
+            per_frame(self.compose),
+            per_frame(self.push)
+        )
+    }
+}
+
+/// Which capture a session films, in the recording's order.
+#[cfg(target_os = "windows")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CaptureChoice {
+    /// The game window the active scene names.
+    SceneGame,
+    /// The Record view's window pick.
+    Window,
+    /// The Record view's monitor pick.
+    Monitor,
+    /// The Record view's game pick.
+    GamePick,
+    /// The Record view's camera pick.
+    Camera,
+}
+
+/// The first available capture in the recording's order.
+///
+/// `start_windows_recording` picks in this order; a stream must film what a
+/// recording films, or a session that does both shows two different pictures.
+#[cfg(target_os = "windows")]
+fn capture_choice(
+    scene_game: bool,
+    window_pick: bool,
+    monitor_pick: bool,
+    game_pick: bool,
+    camera_pick: bool,
+) -> Option<CaptureChoice> {
+    if scene_game {
+        return Some(CaptureChoice::SceneGame);
+    }
+    if window_pick {
+        return Some(CaptureChoice::Window);
+    }
+    if monitor_pick {
+        return Some(CaptureChoice::Monitor);
+    }
+    if game_pick {
+        return Some(CaptureChoice::GamePick);
+    }
+    if camera_pick {
+        return Some(CaptureChoice::Camera);
+    }
+    None
+}
+
+/// The capture a stream starts, once the choice is resolved.
+#[cfg(target_os = "windows")]
+enum StreamCapture {
+    Game(rivulet_core::GameWindow),
+    Window(Window),
+    Monitor(Monitor),
+    Camera(rivulet_core::CameraDevice),
+}
+
+/// Capture frames the worker may hold while it composes the previous one.
+///
+/// Two frames absorb the jitter between a capture that runs at the preset's
+/// frame rate and a worker whose compose step takes close to one frame
+/// interval. A third frame is dropped instead of queued, so a stalled worker
+/// cannot grow memory without limit.
+#[cfg(target_os = "windows")]
+const CAPTURE_SLOT_FRAMES: usize = 2;
+
+/// Minimum time between two Windows Graphics Capture frames for `fps`.
+///
+/// The capture follows the preset instead of the window: a 144 Hz game with a
+/// 60 fps preset would otherwise deliver every frame, and each unused one costs
+/// a 14 MB copy before the slot drops it.
+#[cfg(target_os = "windows")]
+fn capture_interval(fps: u32) -> std::time::Duration {
+    std::time::Duration::from_secs_f64(1.0 / fps.max(1) as f64)
+}
+
+/// Hand one capture frame to the feed slot without ever blocking.
+///
+/// A full slot means the worker has not taken the previous frame yet; the next
+/// capture frame follows in about 25 ms, so this one is dropped instead of
+/// queued up (a queue of 2560x1440 frames grows without limit and ends in an
+/// allocation failure). Returns `false` when the slot is gone, i.e. the
+/// session ended.
+#[cfg(target_os = "windows")]
+fn forward_capture_frame(
+    tx: &std::sync::mpsc::SyncSender<rivulet_core::GameCaptureFrame>,
+    frame: rivulet_core::GameCaptureFrame,
+    dropped: &AtomicU64,
+) -> bool {
+    match tx.try_send(frame) {
+        Ok(()) => true,
+        Err(std::sync::mpsc::TrySendError::Full(_)) => {
+            dropped.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => false,
+    }
+}
+
+/// The newest frame the capture worker handed to the UI: the composed frame
+/// and the raw capture it was built from.
+#[cfg(target_os = "windows")]
+type FeedPreview = (RawFrame, Option<RawFrame>);
+
+/// The game-capture frame feed, running off the UI thread.
+///
+/// The capture channel used to be drained inside `ui()`. One tick composes and
+/// pushes a 2560x1440 frame; when that takes longer than the ~25 ms between
+/// capture frames, the producer refilled the slot before the drain saw it
+/// empty, so the loop never ended and the UI stopped ticking: the recording
+/// could be neither shown, stopped nor finalized, and the file ended up without
+/// its index. The worker owns the frames, composes with its own scene snapshot
+/// and pushes into the encoder through a [`rivulet_core::VideoFramePump`]. The
+/// UI only picks up the newest preview frame, so a covered or busy window can
+/// no longer stop the recording.
+#[cfg(target_os = "windows")]
+struct GameCaptureFeed {
+    stop: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
+    pump_tx: std::sync::mpsc::Sender<rivulet_core::VideoFramePump>,
+    pump_installed: bool,
+    preview_rx: std::sync::mpsc::Receiver<FeedPreview>,
+    last_frame_at: Arc<Mutex<Option<Instant>>>,
+    error: Arc<Mutex<Option<String>>>,
+    inputs: Arc<Mutex<GameFeedInputs>>,
+    /// Capture frames the slot dropped; the capture thread counts them.
+    dropped: Arc<AtomicU64>,
+    inputs_published_at: Option<Instant>,
+    /// The worker returns its timings when it exits; `Drop` logs them.
+    join: Option<thread::JoinHandle<FeedTimings>>,
+}
+
+#[cfg(target_os = "windows")]
+impl GameCaptureFeed {
+    /// Start the worker on a capture channel.
+    fn spawn(
+        frames: std::sync::mpsc::Receiver<rivulet_core::GameCaptureFrame>,
+        inputs: GameFeedInputs,
+        paused: bool,
+        dropped: Arc<AtomicU64>,
+    ) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let paused_state = Arc::new(AtomicBool::new(paused));
+        let last_frame_at = Arc::new(Mutex::new(None));
+        let error = Arc::new(Mutex::new(None));
+        let inputs = Arc::new(Mutex::new(inputs));
+        // One frame in flight: the newest preview matters, an older one is
+        // dropped instead of held in memory.
+        let (preview_tx, preview_rx) = mpsc::sync_channel::<FeedPreview>(1);
+        // The pump can only be built once the first frame started the
+        // pipeline, so the UI hands it over on its first tick.
+        let (pump_tx, pump_rx) = mpsc::channel::<rivulet_core::VideoFramePump>();
+
+        let join = {
+            let stop = stop.clone();
+            let paused = paused_state.clone();
+            let last_frame_at = last_frame_at.clone();
+            let error = error.clone();
+            let inputs = inputs.clone();
+            thread::spawn(move || {
+                let mut pump: Option<rivulet_core::VideoFramePump> = None;
+                let mut local = inputs.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let mut measured = FeedTimings::default();
+                let mut first_frame_at: Option<Instant> = None;
+                while !stop.load(Ordering::Relaxed) {
+                    if pump.is_none() {
+                        if let Ok(handed_over) = pump_rx.try_recv() {
+                            pump = Some(handed_over);
+                        }
+                    }
+                    if let Ok(shared) = inputs.try_lock() {
+                        if shared.generation != local.generation {
+                            local = shared.clone();
+                        }
+                    }
+                    let wait_started = Instant::now();
+                    let frame = match frames.recv_timeout(std::time::Duration::from_millis(50)) {
+                        Ok(frame) => frame,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    };
+                    measured.capture_wait += wait_started.elapsed();
+                    let compose_started = Instant::now();
+                    let composed = compose_output_frame(
+                        local.compose,
+                        &local.scenes,
+                        &local.sources,
+                        local.chat.as_ref(),
+                        RawFrame {
+                            data: frame.data,
+                            width: frame.width,
+                            height: frame.height,
+                        },
+                    );
+                    measured.compose += compose_started.elapsed();
+                    if let Ok(mut at) = last_frame_at.lock() {
+                        *at = Some(Instant::now());
+                    }
+                    if let Some(pump) = &pump {
+                        if !paused.load(Ordering::Relaxed) {
+                            let push_started = Instant::now();
+                            let pushed = pump.push(&composed.output.data);
+                            measured.push += push_started.elapsed();
+                            if let Err(err) = pushed {
+                                *error.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
+                                stop.store(true, Ordering::Relaxed);
+                            }
+                        } else {
+                            measured.paused_frames += 1;
+                        }
+                    }
+                    // Push first, then hand the frame over: only the newest
+                    // preview matters, and a full slot drops this frame instead
+                    // of queueing megabytes for the UI.
+                    let _ = preview_tx.try_send((composed.output, composed.capture));
+                    measured.frames += 1;
+                    let now = Instant::now();
+                    let first = *first_frame_at.get_or_insert(now);
+                    measured.span = now.duration_since(first);
+                }
+                measured
+            })
+        };
+
+        Self {
+            stop,
+            paused: paused_state,
+            pump_tx,
+            pump_installed: false,
+            preview_rx,
+            last_frame_at,
+            error,
+            inputs,
+            dropped,
+            inputs_published_at: None,
+            join: Some(join),
+        }
+    }
+
+    /// Publish a scene snapshot for the worker, at most every
+    /// [`GAME_FEED_INPUT_INTERVAL`].
+    fn publish_inputs(
+        &mut self,
+        compose: bool,
+        scenes: &rivulet_core::SceneManager,
+        sources: &rivulet_core::SourceManager,
+        chat: Option<&rivulet_core::SnapshotFrame>,
+    ) {
+        if self
+            .inputs_published_at
+            .is_some_and(|at| at.elapsed() < GAME_FEED_INPUT_INTERVAL)
+        {
+            return;
+        }
+        self.inputs_published_at = Some(Instant::now());
+        if let Ok(mut shared) = self.inputs.lock() {
+            shared.compose = compose;
+            shared.scenes = scenes.clone();
+            shared.sources = sources.clone();
+            shared.chat = chat.cloned();
+            shared.generation = shared.generation.wrapping_add(1);
+        }
+    }
+
+    /// Tell the worker whether the recording is paused.
+    fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Relaxed);
+    }
+
+    /// The newest composed frame, the last frame time and the latest push
+    /// error, all without waiting for the worker.
+    fn take(&mut self) -> (Option<FeedPreview>, Option<Instant>, Option<String>) {
+        let mut latest = None;
+        while let Ok(frame) = self.preview_rx.try_recv() {
+            latest = Some(frame);
+        }
+        let at = *self.last_frame_at.lock().unwrap_or_else(|e| e.into_inner());
+        let error = self.error.lock().unwrap_or_else(|e| e.into_inner()).take();
+        (latest, at, error)
+    }
+
+    /// Whether the pipeline still needs its first frame from the UI thread.
+    fn needs_pump(&self) -> bool {
+        !self.pump_installed
+    }
+
+    /// Frames the one-frame slot dropped so far: the worker is behind the
+    /// capture. The counter is live, so the record view can show it while the
+    /// take runs and not only in the stop log.
+    fn dropped_frames(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+
+    /// Hand the encoder handle to the worker; it owns the feed from now on.
+    fn install_pump(&mut self, pump: rivulet_core::VideoFramePump) {
+        self.pump_installed = true;
+        let _ = self.pump_tx.send(pump);
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for GameCaptureFeed {
+    fn drop(&mut self) {
+        // The worker must stop before the session pushes EOS, and it holds its
+        // own pipeline handle until it exits.
+        self.stop.store(true, Ordering::Relaxed);
+        // The worker is joined, so the split is complete: log where a frame
+        // rate below the capture rate went.
+        let mut timings = self
+            .join
+            .take()
+            .and_then(|join| join.join().ok())
+            .unwrap_or_default();
+        timings.dropped = self.dropped.load(Ordering::Relaxed);
+        if timings.frames > 0 {
+            tracing::info!("Game capture feed stopped: {}", timings.log_line());
+        }
+    }
+}
+
+impl RivuletApp {
+    /// The sources the engine runs with: a source whose device did not open
+    /// stays in the mixer but out of the pipeline.
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    fn engine_audio_sources(&self) -> Vec<rivulet_core::AudioSource> {
+        session_audio_sources(&self.audio_sources, &self.device_audio_failed)
+    }
+}
+
 // --- Windows logic implementation ---
 #[cfg(target_os = "windows")]
 impl RivuletApp {
@@ -3574,7 +4277,13 @@ impl RivuletApp {
             return;
         };
 
-        // Determine the capture source (window or monitor) and start accordingly
+        // The scene's capture source decides what the file films, so the
+        // recording and the Live picture show the same window. The Record
+        // view's picks stay the fallback for a scene that names no window.
+        if let Some(game_window) = self.scene_capture_window() {
+            self.start_game_window_recording(path, game_window, false);
+            return;
+        }
         if let Some(idx) = self.selected_window_idx {
             let Some(window) = self.windows.get(idx).cloned() else {
                 self.last_error = Some(self.tr("invalid_source").to_string());
@@ -3593,7 +4302,9 @@ impl RivuletApp {
             self.engine.set_video_effects(self.video_effects);
             self.apply_replay_setting();
             self.apply_ndi_output();
+            self.prepare_windows_audio();
             self.engine.start_local_recording(path.clone());
+            self.start_windows_audio();
 
             let (sender, receiver) = mpsc::channel();
             self.frame_receiver = Some(receiver);
@@ -3652,7 +4363,9 @@ impl RivuletApp {
             self.engine.set_video_effects(self.video_effects);
             self.apply_replay_setting();
             self.apply_ndi_output();
+            self.prepare_windows_audio();
             self.engine.start_local_recording(path.clone());
+            self.start_windows_audio();
 
             let (sender, receiver) = mpsc::channel();
             self.frame_receiver = Some(receiver);
@@ -3699,102 +4412,11 @@ impl RivuletApp {
                 tracing::info!("Capture thread stopped");
             });
         } else if self.use_game_capture {
-            // Game capture mode (G3): prefer the zero-overhead Vulkan layer;
-            // fall back to Windows Graphics Capture on the game window when
-            // the layer's shared-memory channel is not available yet.
-            let Some(idx) = self.selected_game_window_idx else {
+            let Some(game_window) = self.recording_game_window() else {
                 self.last_error = Some(self.tr("no_source_selected").to_string());
                 return;
             };
-            let Some(game_window) = self.game_windows.get(idx).cloned() else {
-                self.last_error = Some(self.tr("invalid_source").to_string());
-                return;
-            };
-
-            self.engine.set_video_codec(self.selected_codec);
-            self.engine.set_recording_container(self.selected_container);
-            self.engine.set_auto_remux(self.auto_remux);
-            self.apply_recording_file_settings();
-            self.engine.set_preset(self.selected_preset);
-            self.apply_rate_control();
-            self.apply_rate_control();
-            self.engine.set_overlay_enabled(self.show_overlay);
-            self.engine.set_video_effects(self.video_effects);
-            self.engine.set_video_effects(self.video_effects);
-            self.apply_replay_setting();
-            self.apply_ndi_output();
-            self.engine.start_local_recording(path.clone());
-
-            self.is_aux_recording = true;
-            self.last_error = None;
-            self.record_started = Instant::now();
-            self.last_frame_at = None;
-
-            let fps = self.selected_preset.effective_fps(30);
-
-            if let Some((rx, handle)) = rivulet_core::game_capture::start_vulkan_layer_capture(fps)
-            {
-                // Preferred backend: frames arrive through the layer's shared
-                // memory and are drained into the engine via `game_capture_rx`
-                // in the aux-recording drain below.
-                self.capture_backend = Some(vulkan_layer_backend_status(true));
-                self.game_capture_rx = Some(rx);
-                self.game_capture_handle = Some(handle);
-                tracing::info!("Vulkan layer capture started (preferred fullscreen backend)");
-            } else {
-                // Fallback: capture the game window with Windows Graphics
-                // Capture. WGC raw frames are forwarded into `game_capture_rx`
-                // so the shared aux-recording drain handles them.
-                self.capture_backend = Some(vulkan_layer_backend_status(false));
-                let (raw_tx, raw_rx) = mpsc::channel::<RawFrame>();
-                let (frame_tx, frame_rx) = mpsc::channel::<rivulet_core::GameCaptureFrame>();
-                self.game_capture_rx = Some(frame_rx);
-
-                let (error_sender, error_receiver) = mpsc::channel::<String>();
-                self.error_receiver = Some(error_receiver);
-
-                let stop_signal = Arc::new(AtomicBool::new(false));
-                self.stop_signal = Some(stop_signal.clone());
-
-                // Adapter thread: re-wrap the WGC RawFrame into a
-                // GameCaptureFrame for the aux-recording drain.
-                thread::spawn(move || {
-                    while let Ok(raw) = raw_rx.recv() {
-                        let frame = rivulet_core::GameCaptureFrame {
-                            data: raw.data,
-                            width: raw.width,
-                            height: raw.height,
-                        };
-                        if frame_tx.send(frame).is_err() {
-                            break;
-                        }
-                    }
-                });
-
-                thread::spawn(move || {
-                    let settings = Settings::new(
-                        Window::from_raw_hwnd(game_window.id as *mut _),
-                        CursorCaptureSettings::Default,
-                        DrawBorderSettings::Default,
-                        SecondaryWindowSettings::Default,
-                        MinimumUpdateIntervalSettings::Default,
-                        DirtyRegionSettings::Default,
-                        ColorFormat::Rgba8,
-                        (raw_tx, stop_signal),
-                    );
-                    tracing::info!("Starting game capture thread (WGC fallback)");
-                    if let Err(e) = CaptureHandler::start(settings) {
-                        if !e.to_string().contains("user stopped")
-                            && !e.to_string().contains("GUI channel closed")
-                        {
-                            let message = format!("Game capture error: {}", e);
-                            tracing::error!("{message}");
-                            let _ = error_sender.send(message);
-                        }
-                    }
-                    tracing::info!("Game capture thread stopped");
-                });
-            }
+            self.start_game_window_recording(path, game_window, true);
         } else if let Some(idx) = self.selected_camera_idx {
             // Camera capture mode
             let Some(device) = self.camera_devices.get(idx).cloned() else {
@@ -3814,7 +4436,9 @@ impl RivuletApp {
             self.engine.set_video_effects(self.video_effects);
             self.apply_replay_setting();
             self.apply_ndi_output();
+            self.prepare_windows_audio();
             self.engine.start_local_recording(path.clone());
+            self.start_windows_audio();
 
             let config = rivulet_core::CameraConfig::default();
             let (camera_rx, handle) = rivulet_core::camera::start_camera_capture(&device, &config);
@@ -3829,6 +4453,395 @@ impl RivuletApp {
         }
     }
 
+    /// Start a game-window recording.
+    ///
+    /// `allow_vulkan_layer` keeps the zero-overhead fullscreen path for the
+    /// Record view's game-capture mode. A window the scene names is captured
+    /// with Windows Graphics Capture on that window, so the file shows the
+    /// same window as the Live picture.
+    #[cfg(target_os = "windows")]
+    fn start_game_window_recording(
+        &mut self,
+        path: std::path::PathBuf,
+        game_window: rivulet_core::GameWindow,
+        allow_vulkan_layer: bool,
+    ) {
+        self.engine.set_video_codec(self.selected_codec);
+        self.engine.set_recording_container(self.selected_container);
+        self.engine.set_auto_remux(self.auto_remux);
+        self.apply_recording_file_settings();
+        self.engine.set_preset(self.selected_preset);
+        self.apply_rate_control();
+        self.apply_rate_control();
+        self.engine.set_overlay_enabled(self.show_overlay);
+        self.engine.set_video_effects(self.video_effects);
+        self.engine.set_video_effects(self.video_effects);
+        self.apply_replay_setting();
+        self.apply_ndi_output();
+        self.prepare_windows_audio();
+        self.engine.start_local_recording(path.clone());
+        self.start_windows_audio();
+
+        self.is_aux_recording = true;
+        self.start_game_feed(game_window, allow_vulkan_layer);
+    }
+
+    /// Start the capture feed on `game_window`, unless one already runs.
+    ///
+    /// The feed owns the frames for a recording and a stream alike, so a second
+    /// start reuses the running one instead of opening another capture.
+    #[cfg(target_os = "windows")]
+    fn start_game_feed(&mut self, game_window: rivulet_core::GameWindow, allow_vulkan_layer: bool) {
+        self.last_error = None;
+        self.record_started = Instant::now();
+        self.last_frame_at = None;
+        // A new take starts with a clean drop count; the previous note goes.
+        self.last_dropped = None;
+
+        if self.game_feed.is_some() {
+            return;
+        }
+
+        let fps = self.selected_preset.effective_fps(30);
+
+        // A window the scene names is captured on that window, so the file
+        // and the Live picture agree; the layer stays for the Record view's
+        // fullscreen game-capture mode.
+        let layer = allow_vulkan_layer
+            .then(|| rivulet_core::game_capture::start_vulkan_layer_capture(fps))
+            .flatten();
+        // The capture thread counts what the slot dropped, so the stop log can
+        // say whether the worker kept up with the game.
+        let dropped = Arc::new(AtomicU64::new(0));
+        let frames = if let Some((rx, handle)) = layer {
+            // Preferred backend: frames arrive through the layer's shared
+            // memory channel; the capture worker below feeds the encoder.
+            self.capture_backend = Some(vulkan_layer_backend_status(true));
+            self.game_capture_handle = Some(handle);
+            tracing::info!("Vulkan layer capture started (preferred fullscreen backend)");
+            rx
+        } else {
+            // Fallback: capture the game window with Windows Graphics
+            // Capture. WGC raw frames are re-wrapped for the capture worker.
+            self.capture_backend = Some(vulkan_layer_backend_status(false));
+            // One frame in flight per hop. A fullscreen game produces ~40
+            // frames a second at 2560x1440 (14 MB each); an unbounded queue
+            // grows without limit whenever the consumer is behind and ends in
+            // an allocation failure. A stalled sender drops instead.
+            let (raw_tx, raw_rx) = mpsc::channel::<RawFrame>();
+            let (frame_tx, frame_rx) =
+                mpsc::sync_channel::<rivulet_core::GameCaptureFrame>(CAPTURE_SLOT_FRAMES);
+
+            let (error_sender, error_receiver) = mpsc::channel::<String>();
+            self.error_receiver = Some(error_receiver);
+
+            let stop_signal = Arc::new(AtomicBool::new(false));
+            self.stop_signal = Some(stop_signal.clone());
+
+            // Adapter thread: re-wrap the WGC RawFrame into a
+            // GameCaptureFrame for the aux-recording drain.
+            let dropped_by_slot = dropped.clone();
+            thread::spawn(move || {
+                while let Ok(raw) = raw_rx.recv() {
+                    let frame = rivulet_core::GameCaptureFrame {
+                        data: raw.data,
+                        width: raw.width,
+                        height: raw.height,
+                    };
+                    // A full slot means the worker has not taken the previous
+                    // frame yet; the next capture frame follows in ~25 ms, so
+                    // drop this one instead of queueing memory up. A closed
+                    // slot means the session ended.
+                    if !forward_capture_frame(&frame_tx, frame, &dropped_by_slot) {
+                        break;
+                    }
+                }
+            });
+
+            thread::spawn(move || {
+                let settings = Settings::new(
+                    Window::from_raw_hwnd(game_window.id as *mut _),
+                    CursorCaptureSettings::Default,
+                    DrawBorderSettings::Default,
+                    SecondaryWindowSettings::Default,
+                    // Follow the preset, not the window: the worker cannot use
+                    // frames the game renders faster than the recording runs.
+                    MinimumUpdateIntervalSettings::Custom(capture_interval(fps)),
+                    DirtyRegionSettings::Default,
+                    ColorFormat::Rgba8,
+                    (raw_tx, stop_signal),
+                );
+                tracing::info!("Starting game capture thread (WGC fallback)");
+                if let Err(e) = CaptureHandler::start(settings) {
+                    if !e.to_string().contains("user stopped")
+                        && !e.to_string().contains("GUI channel closed")
+                    {
+                        let message = format!("Game capture error: {}", e);
+                        tracing::error!("{message}");
+                        let _ = error_sender.send(message);
+                    }
+                }
+                tracing::info!("Game capture thread stopped");
+            });
+            frame_rx
+        };
+
+        // The feed runs on its own thread from here on: the UI never drains a
+        // capture queue again, so a covered window or a slow repaint cannot
+        // stall the recording or its finalization.
+        self.start_capture_feed(frames, dropped);
+    }
+
+    /// Hand a started capture to the worker that composes and pushes it.
+    #[cfg(target_os = "windows")]
+    fn start_capture_feed(
+        &mut self,
+        frames: Receiver<rivulet_core::GameCaptureFrame>,
+        dropped: Arc<AtomicU64>,
+    ) {
+        self.game_feed = Some(GameCaptureFeed::spawn(
+            frames,
+            GameFeedInputs {
+                compose: self.compose_scene,
+                scenes: self.scenes.clone(),
+                sources: self.source_manager.clone(),
+                chat: self.chat_overlay_frame.clone(),
+                generation: 0,
+            },
+            self.is_paused,
+            dropped,
+        ));
+    }
+
+    /// Wrap a raw capture channel into the feed's slot and start the worker.
+    ///
+    /// It is the same slot and worker the game capture uses, so a stream from a
+    /// monitor or a window follows its recording: the worker composes and
+    /// pushes on its own thread, not on the UI's.
+    #[cfg(target_os = "windows")]
+    fn start_raw_feed<F>(&mut self, raw_rx: Receiver<F>)
+    where
+        F: Into<RawFrame> + Send + 'static,
+    {
+        let (frame_tx, frame_rx) =
+            mpsc::sync_channel::<rivulet_core::GameCaptureFrame>(CAPTURE_SLOT_FRAMES);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let dropped_by_slot = dropped.clone();
+        thread::spawn(move || {
+            while let Ok(raw) = raw_rx.recv() {
+                let raw = raw.into();
+                let frame = rivulet_core::GameCaptureFrame {
+                    data: raw.data,
+                    width: raw.width,
+                    height: raw.height,
+                };
+                if !forward_capture_frame(&frame_tx, frame, &dropped_by_slot) {
+                    break;
+                }
+            }
+        });
+        self.start_capture_feed(frame_rx, dropped);
+    }
+
+    /// Stream the Record view's window pick.
+    #[cfg(target_os = "windows")]
+    fn start_window_stream_feed(&mut self, window: Window) {
+        let fps = self.selected_preset.effective_fps(30);
+        let (raw_tx, raw_rx) = mpsc::channel::<RawFrame>();
+        let (error_sender, error_receiver) = mpsc::channel::<String>();
+        self.error_receiver = Some(error_receiver);
+        let stop_signal = Arc::new(AtomicBool::new(false));
+        self.stop_signal = Some(stop_signal.clone());
+        thread::spawn(move || {
+            let settings = Settings::new(
+                window,
+                CursorCaptureSettings::Default,
+                DrawBorderSettings::Default,
+                SecondaryWindowSettings::Default,
+                MinimumUpdateIntervalSettings::Custom(capture_interval(fps)),
+                DirtyRegionSettings::Default,
+                ColorFormat::Rgba8,
+                (raw_tx, stop_signal),
+            );
+            tracing::info!("Starting stream capture thread (window)");
+            if let Err(e) = CaptureHandler::start(settings) {
+                if !e.to_string().contains("user stopped")
+                    && !e.to_string().contains("GUI channel closed")
+                {
+                    let message = format!("Stream capture error: {}", e);
+                    tracing::error!("{message}");
+                    let _ = error_sender.send(message);
+                }
+            }
+            tracing::info!("Stream capture thread stopped");
+        });
+        self.start_raw_feed(raw_rx);
+    }
+
+    /// Stream the Record view's monitor pick.
+    #[cfg(target_os = "windows")]
+    fn start_monitor_stream_feed(&mut self, monitor: Monitor) {
+        let fps = self.selected_preset.effective_fps(30);
+        let (raw_tx, raw_rx) = mpsc::channel::<RawFrame>();
+        let (error_sender, error_receiver) = mpsc::channel::<String>();
+        self.error_receiver = Some(error_receiver);
+        let stop_signal = Arc::new(AtomicBool::new(false));
+        self.stop_signal = Some(stop_signal.clone());
+        thread::spawn(move || {
+            let settings = Settings::new(
+                monitor,
+                CursorCaptureSettings::Default,
+                DrawBorderSettings::Default,
+                SecondaryWindowSettings::Default,
+                MinimumUpdateIntervalSettings::Custom(capture_interval(fps)),
+                DirtyRegionSettings::Default,
+                ColorFormat::Rgba8,
+                (raw_tx, stop_signal),
+            );
+            tracing::info!("Starting stream capture thread (monitor)");
+            if let Err(e) = CaptureHandler::start(settings) {
+                if !e.to_string().contains("user stopped")
+                    && !e.to_string().contains("GUI channel closed")
+                {
+                    let message = format!("Stream capture error: {}", e);
+                    tracing::error!("{message}");
+                    let _ = error_sender.send(message);
+                }
+            }
+            tracing::info!("Stream capture thread stopped");
+        });
+        self.start_raw_feed(raw_rx);
+    }
+
+    /// Stream the Record view's camera pick.
+    #[cfg(target_os = "windows")]
+    fn start_camera_stream_feed(&mut self, device: rivulet_core::CameraDevice) {
+        let config = rivulet_core::CameraConfig::default();
+        let (camera_rx, handle) = rivulet_core::camera::start_camera_capture(&device, &config);
+        self.camera_handle = Some(handle);
+        self.capture_backend = None;
+        self.start_raw_feed(camera_rx);
+    }
+
+    /// The capture a stream films, by the recording rule.
+    #[cfg(target_os = "windows")]
+    fn stream_capture_target(&self) -> Option<StreamCapture> {
+        let scene_window = self.scene_capture_window();
+        match capture_choice(
+            scene_window.is_some(),
+            self.selected_window_idx.is_some(),
+            self.selected_monitor_idx.is_some(),
+            self.use_game_capture,
+            self.selected_camera_idx.is_some(),
+        )? {
+            CaptureChoice::SceneGame => scene_window.map(StreamCapture::Game),
+            CaptureChoice::Window => self
+                .selected_window_idx
+                .and_then(|idx| self.windows.get(idx).cloned())
+                .map(StreamCapture::Window),
+            CaptureChoice::Monitor => self
+                .selected_monitor_idx
+                .and_then(|idx| self.monitors.get(idx).cloned())
+                .map(StreamCapture::Monitor),
+            CaptureChoice::GamePick => self.recording_game_window().map(StreamCapture::Game),
+            CaptureChoice::Camera => self
+                .selected_camera_idx
+                .and_then(|idx| self.camera_devices.get(idx).cloned())
+                .map(StreamCapture::Camera),
+        }
+    }
+
+    /// Start the capture feed for a stream that has no recording.
+    ///
+    /// The engine builds its pipeline from the first video frame, so a stream
+    /// without a capture source would never connect. The feed films what a
+    /// recording would film: the scene's game window first, then the Record
+    /// view's window, monitor, game and camera picks.
+    #[cfg(target_os = "windows")]
+    fn start_stream_capture(&mut self) {
+        // A running feed already pushes every frame into the shared pipeline,
+        // and a recording owns its own.
+        if self.game_feed.is_some() || self.is_recording_active() {
+            return;
+        }
+        let Some(target) = self.stream_capture_target() else {
+            return;
+        };
+        self.stream_feed = true;
+        match target {
+            StreamCapture::Game(window) => self.start_game_feed(window, false),
+            StreamCapture::Window(window) => self.start_window_stream_feed(window),
+            StreamCapture::Monitor(monitor) => self.start_monitor_stream_feed(monitor),
+            StreamCapture::Camera(device) => self.start_camera_stream_feed(device),
+        }
+    }
+
+    /// Turn the engine's audio path on for a Windows session.
+    ///
+    /// Windows has no `capture_system`/`capture_mic` state like Linux: the
+    /// routed sources are WASAPI captures that run while a session is active.
+    /// Without this flag the engine builds no audio branch and drops every
+    /// frame those captures produce, so the file and the stream stay silent.
+    #[cfg(target_os = "windows")]
+    fn start_windows_audio(&mut self) {
+        // Start the sources now instead of on the next UI tick, so the first
+        // word of the session is not cut off.
+        self.sync_app_audio_captures();
+        self.sync_device_audio_captures();
+    }
+
+    /// Fix this session's audio sources before the session starts.
+    ///
+    /// A saved device source can outlive its endpoint. Its branch would never
+    /// receive a frame, and the muxer then writes an audio track without a
+    /// sample description — the file is unreadable. Probing here keeps such a
+    /// source out of the session, and a session with no source left runs with
+    /// the audio branch off.
+    #[cfg(target_os = "windows")]
+    fn prepare_windows_audio(&mut self) {
+        self.device_audio_failed.clear();
+        for (id, device_id) in routed_device_targets(&self.audio_sources) {
+            let Some(target) = rivulet_core::device_target(&device_id) else {
+                continue;
+            };
+            if let Err(err) = AudioDeviceCapture::probe_target(&target) {
+                tracing::warn!(
+                    %device_id,
+                    %err,
+                    "device audio source cannot open; left out of the session"
+                );
+                self.device_audio_failed.push(id);
+            }
+        }
+        let session = self.engine_audio_sources();
+        if session.len() != self.audio_sources.len() {
+            tracing::warn!(
+                skipped = self.audio_sources.len() - session.len(),
+                "device audio sources without an openable endpoint left out of the session"
+            );
+        }
+        // An empty session turns the audio branch off, so the take has no sound
+        // at all. Say it before the take, not in the read-back after the stop.
+        self.audio_warning = session_audio_warning(self.locale, &session);
+        self.engine.set_audio_sources(session.clone());
+        self.engine.set_audio_enabled(!session.is_empty());
+    }
+
+    /// End the capture feed a stream started, before its pipeline goes away.
+    #[cfg(target_os = "windows")]
+    fn stop_stream_feed(&mut self) {
+        if let Some(signal) = &self.stop_signal {
+            signal.store(true, Ordering::SeqCst);
+        }
+        self.stop_signal = None;
+        self.game_feed = None;
+        self.game_capture_rx = None;
+        self.game_capture_handle = None;
+        // A streamed camera lives in the feed too; the handle stops it.
+        self.camera_handle = None;
+        self.capture_backend = None;
+    }
+
     #[cfg(target_os = "windows")]
     fn stop_windows_recording(&mut self) {
         tracing::info!("Sending stop signal");
@@ -3836,7 +4849,21 @@ impl RivuletApp {
             signal.store(true, Ordering::SeqCst);
         }
         self.is_windows_recording = false;
-        self.capture_backend = None;
+        // A stream that started the feed keeps it: its pipeline still needs
+        // the frames. Without one the worker must be gone before the teardown
+        // pushes EOS, because it would keep pushing into a finalizing session.
+        let kept_by_stream =
+            self.stream_feed && self.engine.is_streaming() && self.game_feed.is_some();
+        // A game-capture session is an aux recording: its frames arrive from
+        // the capture worker, so the stop has to end that state too, or the UI
+        // keeps reporting a recording that no longer runs.
+        self.is_aux_recording = false;
+        if !kept_by_stream {
+            self.game_feed = None;
+            self.game_capture_rx = None;
+            self.game_capture_handle = None;
+            self.capture_backend = None;
+        }
         // Teardown runs on a background thread (never freezes the UI); the
         // "finalizing…" → "Recording saved." status is driven by
         // begin_background_stop/poll_stop_finalization.
@@ -3941,13 +4968,11 @@ impl RivuletApp {
             let sys_peak = Arc::clone(&peak);
             let mic_peak = Arc::clone(&peak);
             let sys_cb = move |frame: AudioFrame| {
-                let p = frame.data.iter().fold(0.0f32, |acc, s| acc.max(s.abs()));
-                sys_peak.store(p.to_bits(), Ordering::SeqCst);
+                sys_peak.store(audio_peak_of(&frame.data).to_bits(), Ordering::SeqCst);
                 let _ = sys_tx.send(frame);
             };
             let mic_cb = move |frame: AudioFrame| {
-                let p = frame.data.iter().fold(0.0f32, |acc, s| acc.max(s.abs()));
-                mic_peak.store(p.to_bits(), Ordering::SeqCst);
+                mic_peak.store(audio_peak_of(&frame.data).to_bits(), Ordering::SeqCst);
                 let _ = mic_tx.send(frame);
             };
             match audio.start_separated(Box::new(sys_cb), Box::new(mic_cb)) {
@@ -3967,8 +4992,7 @@ impl RivuletApp {
         } else {
             let (audio_tx, audio_rx) = std_mpsc::channel::<AudioFrame>();
             match audio.start(Box::new(move |frame| {
-                let p = frame.data.iter().fold(0.0f32, |acc, s| acc.max(s.abs()));
-                peak.store(p.to_bits(), Ordering::SeqCst);
+                peak.store(audio_peak_of(&frame.data).to_bits(), Ordering::SeqCst);
                 let _ = audio_tx.send(frame);
             })) {
                 Ok(()) => {
@@ -4134,17 +5158,17 @@ impl RivuletApp {
             Window(xcap::Window),
         }
 
-        let source = if self.use_game_capture {
-            // Resolve the selected game window (xdotool id) to its xcap
-            // window so the existing capture loop below handles it.
-            let Some(idx) = self.selected_game_window_idx else {
-                self.record_status = Some(self.tr("no_source_selected").to_string());
-                return;
-            };
-            let Some(game_window) = self.game_windows.get(idx) else {
-                self.record_status = Some(self.tr("invalid_window").to_string());
-                return;
-            };
+        // The scene's capture source decides what the file films, so the
+        // recording and the Live picture show the same window; the Record
+        // view's game pick stays the fallback for a scene that names none.
+        let game_window = self.scene_capture_window().or_else(|| {
+            self.use_game_capture
+                .then(|| self.recording_game_window())
+                .flatten()
+        });
+        let source = if let Some(game_window) = game_window {
+            // Resolve the game window (xdotool id) to its xcap window so the
+            // existing capture loop below handles it.
             match xcap::Window::all().ok().and_then(|windows| {
                 windows
                     .into_iter()
@@ -4316,7 +5340,6 @@ impl RivuletApp {
                     self.compose_scene,
                     &self.scenes,
                     &self.source_manager,
-                    &self.browser_source,
                     self.chat_overlay_frame.as_ref(),
                     frame,
                 );
@@ -4337,7 +5360,6 @@ impl RivuletApp {
                     self.compose_scene,
                     &self.scenes,
                     &self.source_manager,
-                    &self.browser_source,
                     self.chat_overlay_frame.as_ref(),
                     RawFrame {
                         data: frame.data.clone(),
@@ -4362,7 +5384,6 @@ impl RivuletApp {
                     self.compose_scene,
                     &self.scenes,
                     &self.source_manager,
-                    &self.browser_source,
                     self.chat_overlay_frame.as_ref(),
                     RawFrame {
                         data: frame.data.clone(),
@@ -4466,7 +5487,6 @@ impl RivuletApp {
                     self.compose_scene,
                     &self.scenes,
                     &self.source_manager,
-                    &self.browser_source,
                     self.chat_overlay_frame.as_ref(),
                     frame,
                 );
@@ -4495,15 +5515,20 @@ impl RivuletApp {
     /// has finished. [`Self::poll_stop_finalization`] flips the status to
     /// "Recording saved." when that happens.
     fn begin_background_stop(&mut self) {
+        // The stop clears the engine's path, so remember it now: the finished
+        // file is read back once the teardown has written it.
+        let check_path = self.engine.output_path().map(std::path::Path::to_path_buf);
         match self.engine.stop_recording_background() {
             Some(rx) => {
                 self.record_status = Some(self.tr("recording_finalizing").to_string());
                 self.stop_finalizing = Some(rx);
+                self.pending_check_path = check_path;
             }
             None => {
                 // Nothing was active (idempotent stop): there is no background
                 // work, so a "finalizing…" state would never clear itself.
                 self.stop_finalizing = None;
+                self.pending_check_path = None;
             }
         }
     }
@@ -4518,6 +5543,16 @@ impl RivuletApp {
     /// an active engine session.
     fn stop_streaming_session(&mut self) {
         let end_session = self.engine.is_recording() && !self.engine.is_dual_output();
+        // A lone stream started its capture feed; end it before the pipeline
+        // goes away so the worker is joined and logs its timings. A running
+        // recording keeps the feed.
+        #[cfg(target_os = "windows")]
+        if self.stream_feed && !self.is_recording_active() {
+            self.stop_stream_feed();
+        }
+        // The stream is over either way; only a running recording keeps the
+        // feed it now owns.
+        self.stream_feed = false;
         self.engine.set_stream_settings(None);
         if end_session {
             self.begin_background_stop();
@@ -4604,7 +5639,72 @@ impl RivuletApp {
         if finished {
             self.stop_finalizing = None;
             self.record_status = Some(self.tr("recording_saved").to_string());
+            if let Some(path) = self.pending_check_path.take() {
+                self.start_recording_check(path);
+            }
         }
+        let checked = self
+            .recording_check_rx
+            .as_ref()
+            .and_then(|rx| match rx.try_recv() {
+                Ok(result) => Some(result),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Some(Err("the check did not finish".to_string()))
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            });
+        if let Some(result) = checked {
+            self.recording_check_rx = None;
+            // A take that started meanwhile owns the status line: the read-back
+            // of the previous file must not overprint it.
+            if !self.engine.is_recording() {
+                self.record_status = Some(recording_check_text(self.locale, result));
+            }
+        }
+    }
+
+    /// Read the finished recording back on a worker thread, so the UI never
+    /// waits for the container parser. [`Self::poll_stop_finalization`] picks
+    /// the answer up on a later frame.
+    fn start_recording_check(&mut self, path: std::path::PathBuf) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("rivulet-recording-check".to_string())
+            .spawn(move || {
+                let _ = tx.send(rivulet_core::check_recording(&path));
+            });
+        match spawned {
+            Ok(_) => self.recording_check_rx = Some(rx),
+            Err(error) => {
+                tracing::warn!(%error, "could not spawn the recording check");
+            }
+        }
+    }
+
+    /// The peak slot of one routed source, created on first use.
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    fn audio_source_peak_slot(&mut self, id: uuid::Uuid) -> Arc<std::sync::atomic::AtomicU32> {
+        let slot = self
+            .source_levels
+            .entry(id)
+            .or_insert_with(SourceLevel::new);
+        Arc::clone(&slot.peak)
+    }
+
+    /// One source's level bar: the peak since the last frame, or a decay of the
+    /// previous bar so the meter falls instead of jumping to zero.
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    fn draw_source_level(&mut self, ui: &mut egui::Ui, id: uuid::Uuid) {
+        let slot = self
+            .source_levels
+            .entry(id)
+            .or_insert_with(SourceLevel::new);
+        let raw = f32::from_bits(slot.peak.swap(0, Ordering::SeqCst));
+        slot.shown = meter_level(slot.shown, raw);
+        let level = slot.shown;
+        let label = self.tr("audio_source_level");
+        ui.add(egui::ProgressBar::new(level).desired_width(70.0))
+            .on_hover_text(label);
     }
 
     /// Draw the aggregated global issue at the sidebar footer (ui-007): the
@@ -5198,6 +6298,19 @@ impl RivuletApp {
                             scene.color,
                             &format!("{}: {color_name}", self.tr("scenes_color_label")),
                         );
+                        // Layout picture in the same tile colours the composed
+                        // fallback uses, so a scene is recognised before its
+                        // name is read. Painted, not cached: it is the model's
+                        // layout, which is always current and cheap.
+                        let scene_tile =
+                            rivulet_core::SceneTile::of_scene(scene, &self.source_manager);
+                        let (picture_rect, _) =
+                            ui.allocate_exact_size(egui::vec2(32.0, 18.0), egui::Sense::hover());
+                        paint_scene_tile(ui, &scene_tile, picture_rect);
+                        if !scene_tile.is_ready() {
+                            ui.label(egui::RichText::new("⚠").color(colors.warning))
+                                .on_hover_text(scene_tile.summary());
+                        }
                         let mut text = egui::RichText::new(&scene.name);
                         if is_selected {
                             text = text.strong();
@@ -5524,19 +6637,7 @@ impl RivuletApp {
             }
         }
         if let Some(id) = switch_target {
-            let name = self
-                .scenes
-                .get(id)
-                .map(|scene| scene.name.clone())
-                .unwrap_or_default();
-            if self.studio_mode.enabled() {
-                self.studio_mode.set_preview(Some(id));
-                self.scene_status = Some(self.tr_fmt("studio_preview_selected", &[name]));
-            } else if self.switch_active_scene(id) {
-                let now = Instant::now();
-                self.scene_transition = self.scene_transition_for_switch(active, Some(id), now);
-                self.scene_status = Some(self.tr_fmt("scenes_switched", &[name]));
-            }
+            self.request_scene_switch(id);
         }
     }
 
@@ -5678,6 +6779,9 @@ impl RivuletApp {
     /// and its sources back (and redo re-applies the import) instead of
     /// leaving the user with no way out of a wrong file.
     fn apply_obs_import(&mut self, import: rivulet_core::ObsImport, path: std::path::PathBuf) {
+        // Remember the file and what it delivered, so the user can read the
+        // file again later and see what changed in OBS (`check_obs_import_file`).
+        self.last_obs_import = Some(import.record(&path));
         // The replacement swaps both managers, so the pre-edit state of both
         // travels as one compound step: a single undo restores the collection
         // and its sources together, the same way a scene duplicate does.
@@ -5735,6 +6839,9 @@ impl RivuletApp {
         let preview = scenes.without_undo(|scenes| {
             sources.without_undo(|sources| import.merge_into(scenes, sources))
         });
+        // The merge adds to the live collection, so the file is the source of
+        // the imported part only; a re-read reports what OBS changed in it.
+        self.last_obs_import = Some(import.record(&path));
         let path_text = path.display().to_string();
         self.scene_status = Some(if preview.renames.is_empty() {
             self.tr_fmt(
@@ -5778,6 +6885,10 @@ impl RivuletApp {
             self.source_name_input.trim().to_string()
         };
         let mut source = rivulet_core::Source::new(name, kind.clone());
+        if matches!(kind, SourceKind::Browser) {
+            // A new browser source starts from the browser template.
+            source.browser = Some(self.browser_source.clone());
+        }
         if let Some(device_id) = self.scene_device_id_for(kind) {
             self.scene_status = Some(self.tr_fmt(
                 "composition_device_attached",
@@ -6136,14 +7247,7 @@ impl RivuletApp {
             }
         });
 
-        let entries: Vec<(
-            uuid::Uuid,
-            String,
-            rivulet_core::SourceKind,
-            bool,
-            bool,
-            i32,
-        )> = self
+        let mut entries: Vec<(uuid::Uuid, String, rivulet_core::SourceKind, bool, bool)> = self
             .source_manager
             .scene_sources(scene_id)
             .into_iter()
@@ -6157,23 +7261,32 @@ impl RivuletApp {
                             source.kind.clone(),
                             binding.visible,
                             binding.locked,
-                            binding.z_order,
                         )
                     })
             })
             .collect();
+        // `scene_sources` is back-to-front (ascending z, the paint order). OBS
+        // shows the front layer on top, so the list reads in reverse.
+        entries.reverse();
         if entries.is_empty() {
             ui.colored_label(colors.hint, self.tr("composition_empty"));
             return;
         }
 
         let mut drag_started: Option<uuid::Uuid> = None;
-        let mut drop_hover: Option<uuid::Uuid> = None;
+        let mut drop_hover: Option<(uuid::Uuid, LayerDropPlacement)> = None;
         let mut menu_action: Option<(CompositionMenuAction, uuid::Uuid)> = None;
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
-                ui.label(self.tr("composition_layers"));
-                for (id, name, kind, visible, locked, z_order) in &entries {
+                ui.horizontal(|ui| {
+                    ui.label(self.tr("composition_layers"));
+                    ui.label(
+                        egui::RichText::new(self.tr("composition_layers_hint"))
+                            .small()
+                            .color(colors.hint),
+                    );
+                });
+                for (id, name, kind, visible, locked) in &entries {
                     let selected = self.selected_composition_source == Some(*id);
                     let state = match (*visible, *locked) {
                         (true, true) => String::new(),
@@ -6192,7 +7305,7 @@ impl RivuletApp {
                         let response = ui.add(
                             egui::Button::selectable(
                                 selected,
-                                format!("{} · {} · z{}", name, kind.label(), z_order),
+                                format!("{} · {}", name, kind.label()),
                             )
                             .sense(egui::Sense::click_and_drag()),
                         );
@@ -6261,17 +7374,30 @@ impl RivuletApp {
                         });
                         ui.small(state);
                     });
-                    // Drop feedback while dragging: the row under the pointer
-                    // is outlined, and the order only changes on release.
+                    // Drop feedback while dragging: the half of the row under
+                    // the pointer decides whether the layer lands in front of
+                    // or behind it. A line shows where it will go; the order
+                    // only changes on release.
                     if self.composition_drag.is_some()
                         && ui.rect_contains_pointer(row.response.rect)
                     {
-                        drop_hover = Some(*id);
-                        ui.painter().rect_stroke(
-                            row.response.rect.expand(1.0),
-                            3.0,
+                        let rect = row.response.rect;
+                        let pointer_y = ui
+                            .input(|input| input.pointer.interact_pos())
+                            .map_or(rect.center().y, |pointer| pointer.y);
+                        let placement = if pointer_y < rect.center().y {
+                            LayerDropPlacement::InFront
+                        } else {
+                            LayerDropPlacement::Behind
+                        };
+                        drop_hover = Some((*id, placement));
+                        let y = match placement {
+                            LayerDropPlacement::InFront => rect.top(),
+                            LayerDropPlacement::Behind => rect.bottom(),
+                        };
+                        ui.painter().line_segment(
+                            [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
                             egui::Stroke::new(2.0, colors.success),
-                            egui::StrokeKind::Inside,
                         );
                     }
                 }
@@ -6319,6 +7445,58 @@ impl RivuletApp {
                     {
                         self.source_manager.set_locked(source_id, scene_id, locked);
                     }
+                    // A capture source needs a device before it shows more than
+                    // its layout tile, and an imported collection brings none
+                    // (OBS does not store the window). The picker writes the
+                    // source's own device, so the Live picture starts the
+                    // capture from the scene and not from a Record-view choice.
+                    let source_kind_device = self
+                        .source_manager
+                        .get_source(source_id)
+                        .map(|source| (source.kind.clone(), source.device_id.clone()));
+                    if let Some((source_kind, mut device_id)) = source_kind_device {
+                        if rivulet_core::Source::supports_device_picker(&source_kind) {
+                            let entries = self.scene_device_entries(&source_kind);
+                            let label = entries
+                                .iter()
+                                .find(|entry| entry.device_id == device_id)
+                                .map(|entry| entry.label.clone())
+                                .unwrap_or_else(|| {
+                                    self.tr("composition_device_default").to_owned()
+                                });
+                            let initial_device = device_id.clone();
+                            ui.horizontal(|ui| {
+                                ui.label(self.tr("composition_device_picker"));
+                                egui::ComboBox::from_id_salt("scene_source_device")
+                                    .selected_text(label)
+                                    .show_ui(ui, |ui| {
+                                        if ui
+                                            .selectable_label(
+                                                device_id.is_empty(),
+                                                self.tr("composition_device_default"),
+                                            )
+                                            .clicked()
+                                        {
+                                            device_id.clear();
+                                        }
+                                        for entry in &entries {
+                                            if ui
+                                                .selectable_label(
+                                                    device_id == entry.device_id,
+                                                    entry.label.as_str(),
+                                                )
+                                                .clicked()
+                                            {
+                                                device_id = entry.device_id.clone();
+                                            }
+                                        }
+                                    });
+                            });
+                            if device_id != initial_device {
+                                self.source_manager.set_device_id(source_id, device_id);
+                            }
+                        }
+                    }
                     ui.horizontal(|ui| {
                         ui.label(self.tr("composition_position"));
                         ui.add(egui::DragValue::new(&mut transform.x).prefix("X "));
@@ -6356,12 +7534,26 @@ impl RivuletApp {
                             .set_transform(source_id, scene_id, transform);
                         self.source_manager.set_crop(source_id, scene_id, crop);
                     }
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if theme::accent_button(ui, self.tr("composition_menu_back")).clicked() {
+                            self.apply_composition_menu(
+                                CompositionMenuAction::ToBack,
+                                source_id,
+                                scene_id,
+                            );
+                        }
                         if theme::accent_button(ui, self.tr("composition_lower")).clicked() {
                             self.step_composition_source(source_id, scene_id, -1);
                         }
                         if theme::accent_button(ui, self.tr("composition_raise")).clicked() {
                             self.step_composition_source(source_id, scene_id, 1);
+                        }
+                        if theme::accent_button(ui, self.tr("composition_menu_front")).clicked() {
+                            self.apply_composition_menu(
+                                CompositionMenuAction::ToFront,
+                                source_id,
+                                scene_id,
+                            );
                         }
                         if theme::accent_button(ui, self.tr("composition_copy")).clicked() {
                             self.copy_selected_composition_source();
@@ -6409,8 +7601,8 @@ impl RivuletApp {
                 let target = drop_hover.or(self.composition_drop_hover);
                 self.composition_drag = None;
                 self.composition_drop_hover = None;
-                if let Some(target) = target {
-                    self.move_composition_source_before(dragged, scene_id, target);
+                if let Some((target, placement)) = target {
+                    self.move_composition_source_relative(dragged, scene_id, target, placement);
                 }
             } else {
                 self.composition_drop_hover = drop_hover;
@@ -6431,13 +7623,7 @@ impl RivuletApp {
         scene_id: uuid::Uuid,
     ) {
         self.selected_composition_source = Some(source_id);
-        let locked = self
-            .source_manager
-            .scene_sources(scene_id)
-            .into_iter()
-            .find(|binding| binding.source_id == source_id)
-            .map(|binding| binding.locked)
-            .unwrap_or(false);
+        let locked = self.composition_source_locked(source_id, scene_id);
         match action {
             CompositionMenuAction::Filters => self.composition_filters_for = Some(source_id),
             CompositionMenuAction::Properties => self.composition_filters_for = None,
@@ -6480,34 +7666,70 @@ impl RivuletApp {
         }
     }
 
-    /// Move a dragged layer in front of `target` and say so. A locked layer
-    /// keeps its place, like the Lower/Raise buttons do.
-    fn move_composition_source_before(
+    /// Move a dragged layer in front of or behind the row it was dropped on,
+    /// and say so. A locked layer keeps its place, like the order buttons do.
+    fn move_composition_source_relative(
         &mut self,
         dragged: uuid::Uuid,
         scene_id: uuid::Uuid,
         target: uuid::Uuid,
+        placement: LayerDropPlacement,
     ) {
         if dragged == target {
             return;
         }
-        let locked = self
+        let ids: Vec<uuid::Uuid> = self
             .source_manager
             .scene_sources(scene_id)
             .into_iter()
-            .find(|binding| binding.source_id == dragged)
-            .map(|binding| binding.locked)
-            .unwrap_or(false);
-        if locked {
+            .map(|binding| binding.source_id)
+            .collect();
+        let Some(drag_pos) = ids.iter().position(|id| *id == dragged) else {
+            return;
+        };
+        let Some(target_pos) = ids.iter().position(|id| *id == target) else {
+            return;
+        };
+        if self.composition_source_locked(dragged, scene_id) {
             self.scene_status = Some(self.tr("composition_source_locked").to_owned());
             return;
         }
+        let before = match placement {
+            LayerDropPlacement::InFront => {
+                if drag_pos == target_pos + 1 {
+                    return;
+                }
+                // In the back-to-front list, directly in front of the target
+                // means directly before the item that follows it.
+                ids.iter()
+                    .skip(target_pos + 1)
+                    .find(|id| **id != dragged)
+                    .copied()
+            }
+            LayerDropPlacement::Behind => {
+                if drag_pos + 1 == target_pos {
+                    return;
+                }
+                Some(target)
+            }
+        };
         if self
             .source_manager
-            .move_source_before(dragged, scene_id, Some(target))
+            .move_source_before(dragged, scene_id, before)
         {
             self.scene_status = Some(self.tr("composition_order_changed").to_owned());
         }
+    }
+
+    /// Whether the scene item is locked in this scene; a missing binding is
+    /// not locked.
+    fn composition_source_locked(&self, source_id: uuid::Uuid, scene_id: uuid::Uuid) -> bool {
+        self.source_manager
+            .scene_sources(scene_id)
+            .into_iter()
+            .find(|binding| binding.source_id == source_id)
+            .map(|binding| binding.locked)
+            .unwrap_or(false)
     }
 
     /// The filter window the source list's right-click menu opens. It reuses
@@ -6576,7 +7798,7 @@ impl RivuletApp {
                     }
                 }
                 ui.add_space(8.0);
-                ui.label(egui::RichText::new(self.tr("obs_welcome_differences")).strong());
+                theme::strong_label(ui, self.tr("obs_welcome_differences"));
                 for key in [
                     "obs_welcome_diff_folder",
                     "obs_welcome_diff_canvas",
@@ -6587,12 +7809,12 @@ impl RivuletApp {
                 }
                 ui.add_space(8.0);
                 if let Some((summary, notes)) = &self.obs_welcome_result {
-                    ui.label(egui::RichText::new(summary.clone()).strong());
+                    theme::strong_label(ui, summary.clone());
                     if notes.is_empty() {
                         ui.label(self.tr("obs_welcome_no_differences"));
                     } else {
                         ui.add_space(6.0);
-                        ui.label(egui::RichText::new(self.tr("obs_check_title")).strong());
+                        theme::strong_label(ui, self.tr("obs_check_title"));
                     }
                     for (hint, note) in notes {
                         ui.label(format!("• {hint}"));
@@ -6752,136 +7974,252 @@ impl RivuletApp {
         }
     }
 
-    /// Configure the S5b browser source from the Scenes view. Rendering is
-    /// delegated to a platform adapter; this panel owns the portable URL,
-    /// viewport, interaction, transparency, zoom, and CSS settings.
-    /// Ensure the native webview backend exists (issue #227).
-    ///
-    /// Spawns the wry/WebView2 adapter on Windows exactly once; a failed
-    /// spawn sets [`Self::browser_backend_failed`] so the tick never retries
-    /// (and never spams the status line). On other platforms nothing happens
-    /// and the panel keeps showing the pending preview.
-    fn ensure_browser_backend(&mut self) {
-        if self.browser_backend.is_some() || self.browser_backend_failed {
-            return;
-        }
-        #[cfg(target_os = "windows")]
-        {
-            match rivulet_browser::WryBrowserBackend::spawn() {
-                Ok(backend) => self.browser_backend = Some(Box::new(backend)),
-                Err(error) => {
-                    tracing::warn!("native browser backend unavailable: {error}");
-                    self.browser_backend_failed = true;
-                }
+    /// Browser sources that need a live backend right now: the visible
+    /// browser layers of the composed active scene and of the Live picture's
+    /// scene (the studio preview while studio mode is on). A hidden layer, a
+    /// deleted source and a source in a scene that is not on screen are not in
+    /// the list, so its runtime is dropped.
+    fn active_browser_sources(&self) -> Vec<uuid::Uuid> {
+        let mut ids = Vec::new();
+        if self.compose_scene {
+            for scene_id in [self.scenes.active(), self.live_scene_id()]
+                .into_iter()
+                .flatten()
+            {
+                ids.extend(self.visible_browser_sources(scene_id));
             }
         }
-        #[cfg(not(target_os = "windows"))]
-        {
-            // Native adapter is Windows-only for now.
-            self.browser_backend_failed = true;
-        }
+        ids.sort_unstable();
+        ids.dedup();
+        ids
     }
 
-    /// Run one backend tick: push changed settings, drain queued input, and
-    /// poll the next RGBA frame into `browser_source`.
-    ///
-    /// Returns a status message when the backend reported an error; the
-    /// caller (the Scenes view panel) surfaces it via `scene_status`. The
-    /// poll is non-blocking — the wry backend only `try_recv`s a frame — so
-    /// this is safe to call every frame.
-    fn tick_browser_source(&mut self) -> Result<(), rivulet_core::BrowserSourceError> {
-        self.ensure_browser_backend();
-        let Some(backend) = self.browser_backend.as_deref_mut() else {
-            return Ok(());
-        };
-        rivulet_core::sync_browser_backend(
-            backend,
-            &self.browser_source,
-            &mut self.browser_applied,
-        )?;
-        for input in self.browser_source.take_input_events() {
-            backend.send_input(input)?;
-        }
-        if let Some(frame) = backend.poll_frame()? {
-            self.browser_source.submit_frame(frame)?;
-        }
-        Ok(())
-    }
-
-    /// Upload the latest browser frame to an egui texture (no-op when the
-    /// backend has not produced one yet or the texture is already current).
-    fn upload_browser_preview(&mut self, ctx: &egui::Context) {
-        let Some(frame) = self.browser_source.latest_frame() else {
-            return;
-        };
-        let size = (frame.width, frame.height);
-        // A page that has not repainted keeps its sequence: the texture is
-        // already current, and uploading it again would cost a GPU transfer on
-        // every repaint of the Live picture.
-        if self.browser_preview_texture.is_some()
-            && self.browser_preview_size == size
-            && self.browser_preview_sequence == Some(frame.sequence)
-        {
-            return;
-        }
-        let image = egui::ColorImage::from_rgba_unmultiplied(
-            [frame.width as usize, frame.height as usize],
-            &frame.rgba,
-        );
-        // Same contract as the capture preview: LINEAR here, bilinear in
-        // `SceneSnapshot`, so a scaled browser layer looks the same on air.
-        match &mut self.browser_preview_texture {
-            Some(texture) => texture.set(image, egui::TextureOptions::LINEAR),
-            None => {
-                self.browser_preview_texture =
-                    Some(ctx.load_texture("browser_preview", image, egui::TextureOptions::LINEAR));
-            }
-        }
-        self.browser_preview_size = size;
-        self.browser_preview_sequence = Some(frame.sequence);
-    }
-
-    /// Whether the scene the Live picture composes has a visible browser
-    /// layer.
-    ///
-    /// The webview backend ticks for exactly those scenes: a collection
-    /// without a browser layer never spawns one, and a browser layer keeps
-    /// receiving the frames the encoder would compose while the Live tab is
-    /// open.
-    fn live_scene_shows_browser(&self) -> bool {
-        if !self.compose_scene {
-            return false;
-        }
-        let Some(scene_id) = self.live_scene_id() else {
-            return false;
-        };
+    /// The visible browser sources bound to `scene_id`.
+    fn visible_browser_sources(&self, scene_id: uuid::Uuid) -> Vec<uuid::Uuid> {
         self.source_manager
             .scene_sources(scene_id)
             .into_iter()
             .filter(|binding| binding.visible)
             .filter_map(|binding| self.source_manager.get_source(binding.source_id))
-            .any(|source| matches!(source.kind, SourceKind::Browser))
+            .filter(|source| source.visible && matches!(source.kind, SourceKind::Browser))
+            .map(|source| source.id)
+            .collect()
+    }
+
+    /// The browser source the Scenes panel edits.
+    ///
+    /// The selected composition row when it is a browser source; otherwise the
+    /// first browser source of the active scene; otherwise the first browser
+    /// source in the collection. `None` when the collection has none.
+    fn panel_browser_source_id(&self) -> Option<uuid::Uuid> {
+        if let Some(id) = self.selected_composition_source {
+            if self
+                .source_manager
+                .get_source(id)
+                .is_some_and(|source| matches!(source.kind, SourceKind::Browser))
+            {
+                return Some(id);
+            }
+        }
+        let active = self.scenes.active().and_then(|scene_id| {
+            self.source_manager
+                .scene_sources(scene_id)
+                .into_iter()
+                .filter_map(|binding| self.source_manager.get_source(binding.source_id))
+                .find(|source| matches!(source.kind, SourceKind::Browser))
+                .map(|source| source.id)
+        });
+        active.or_else(|| {
+            self.source_manager
+                .sources()
+                .iter()
+                .find(|source| matches!(source.kind, SourceKind::Browser))
+                .map(|source| source.id)
+        })
+    }
+
+    /// Browser settings of `source_id`, if it is a browser source with
+    /// settings of its own.
+    fn browser_settings(&self, source_id: uuid::Uuid) -> Option<&rivulet_core::BrowserSource> {
+        self.source_manager
+            .get_source(source_id)
+            .and_then(|source| source.browser.as_ref())
+    }
+
+    /// Mutable browser settings of `source_id`, if it is a browser source
+    /// with settings of its own.
+    fn browser_settings_mut(
+        &mut self,
+        source_id: uuid::Uuid,
+    ) -> Option<&mut rivulet_core::BrowserSource> {
+        self.source_manager
+            .get_source_mut(source_id)
+            .and_then(|source| source.browser.as_mut())
+    }
+
+    /// Give a browser source its own settings if it still uses the legacy
+    /// global template.
+    ///
+    /// Browser sources created before settings were per source load with
+    /// `browser: None` and inherit [`Self::browser_source`], so their URL and
+    /// viewport do not change on upgrade. The first tick or panel edit copies
+    /// the template onto the source; from then on the source is independent.
+    fn seed_browser_settings(&mut self, source_id: uuid::Uuid) {
+        let needs_seed = self
+            .source_manager
+            .get_source(source_id)
+            .is_some_and(|source| {
+                matches!(source.kind, SourceKind::Browser) && source.browser.is_none()
+            });
+        if !needs_seed {
+            return;
+        }
+        let settings = self.browser_source.clone();
+        if let Some(source) = self.source_manager.get_source_mut(source_id) {
+            source.browser = Some(settings);
+        }
+    }
+
+    /// Run one backend tick for every active browser source.
+    ///
+    /// Drops the runtime (and with it the webview) of sources that are no
+    /// longer needed and clears their cached frame. Every remaining source
+    /// gets its own settings pushed, its queued input drained and its newest
+    /// RGBA frame polled into `Source::browser`. The first error is returned
+    /// after every source has ticked, so one failing webview does not stall
+    /// the others. The poll is non-blocking - the wry backend only `try_recv`s
+    /// a frame - so this is safe to call every frame.
+    fn tick_browser_sources(&mut self) -> Result<(), rivulet_core::BrowserSourceError> {
+        let active = self.active_browser_sources();
+        let stale: Vec<uuid::Uuid> = self
+            .browser_runtimes
+            .keys()
+            .copied()
+            .filter(|id| !active.contains(id))
+            .collect();
+        for id in stale {
+            self.browser_runtimes.remove(&id);
+            if let Some(source) = self.source_manager.get_source_mut(id) {
+                if let Some(browser) = source.browser.as_mut() {
+                    browser.clear_frame();
+                }
+            }
+        }
+        let mut first_error = None;
+        for id in active {
+            self.seed_browser_settings(id);
+            let runtime = self.browser_runtimes.entry(id).or_default();
+            runtime.ensure_backend();
+            let Some(source) = self.source_manager.get_source_mut(id) else {
+                continue;
+            };
+            let Some(browser) = source.browser.as_mut() else {
+                continue;
+            };
+            let Some(backend) = runtime.backend.as_deref_mut() else {
+                continue;
+            };
+            let outcome = (|| -> Result<(), rivulet_core::BrowserSourceError> {
+                rivulet_core::sync_browser_backend(backend, browser, &mut runtime.applied)?;
+                for input in browser.take_input_events() {
+                    backend.send_input(input)?;
+                }
+                if let Some(frame) = backend.poll_frame()? {
+                    browser.submit_frame(frame)?;
+                }
+                Ok(())
+            })();
+            if let Err(error) = outcome {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
+    /// Upload the newest browser frame of every active runtime to an egui
+    /// texture (no-op when a source has no frame yet or its texture is
+    /// already current).
+    fn upload_browser_previews(&mut self, ctx: &egui::Context) {
+        let sources = &self.source_manager;
+        for (id, runtime) in self.browser_runtimes.iter_mut() {
+            let Some(frame) = sources
+                .get_source(*id)
+                .and_then(|source| source.browser.as_ref())
+                .and_then(|browser| browser.latest_frame())
+            else {
+                continue;
+            };
+            let size = (frame.width, frame.height);
+            // A page that has not repainted keeps its sequence: the texture is
+            // already current, and uploading it again would cost a GPU transfer
+            // on every repaint of the Live picture.
+            if runtime.preview_texture.is_some()
+                && runtime.preview_size == size
+                && runtime.preview_sequence == Some(frame.sequence)
+            {
+                continue;
+            }
+            let image = egui::ColorImage::from_rgba_unmultiplied(
+                [frame.width as usize, frame.height as usize],
+                &frame.rgba,
+            );
+            // Same contract as the capture preview: LINEAR here, bilinear in
+            // `SceneSnapshot`, so a scaled browser layer looks the same on air.
+            let name = format!("browser_preview_{id}");
+            match &mut runtime.preview_texture {
+                Some(texture) => texture.set(image, egui::TextureOptions::LINEAR),
+                None => {
+                    runtime.preview_texture =
+                        Some(ctx.load_texture(name, image, egui::TextureOptions::LINEAR));
+                }
+            }
+            runtime.preview_size = size;
+            runtime.preview_sequence = Some(frame.sequence);
+        }
     }
 
     fn draw_browser_source_panel(&mut self, ui: &mut egui::Ui, colors: &theme::StatusColors) {
         ui.separator();
         ui.label(egui::RichText::new(self.tr("browser_source")).strong());
+        let Some(source_id) = self.panel_browser_source_id() else {
+            ui.colored_label(colors.hint, self.tr("browser_no_source"));
+            return;
+        };
+        self.seed_browser_settings(source_id);
+        if let Some(name) = self
+            .source_manager
+            .get_source(source_id)
+            .map(|source| source.name.clone())
+        {
+            ui.label(egui::RichText::new(name).weak());
+        }
+        let url_label = self.tr("browser_url");
+        let apply_url_label = self.tr("browser_apply_url");
+        let url_applied_label = self.tr("browser_url_applied");
+        let mut url_status: Option<String> = None;
         ui.horizontal(|ui| {
-            ui.label(self.tr("browser_url"));
+            ui.label(url_label);
+            let Some(browser) = self.browser_settings_mut(source_id) else {
+                return;
+            };
             ui.add(
-                egui::TextEdit::singleline(&mut self.browser_source.url)
+                egui::TextEdit::singleline(&mut browser.url)
                     .desired_width(320.0)
                     .hint_text("https://example.com"),
             );
-            if theme::accent_button(ui, self.tr("browser_apply_url")).clicked() {
-                let url = self.browser_source.url.clone();
-                if let Err(error) = self.browser_source.navigate(url) {
-                    self.scene_status = Some(error.to_string());
-                } else {
-                    self.scene_status = Some(self.tr("browser_url_applied").to_owned());
-                }
+            if theme::accent_button(ui, apply_url_label).clicked() {
+                let url = browser.url.clone();
+                url_status = Some(match browser.navigate(url) {
+                    Ok(()) => url_applied_label.to_owned(),
+                    Err(error) => error.to_string(),
+                });
             }
         });
+        if let Some(status) = url_status {
+            self.scene_status = Some(status);
+        }
         // Alert overlay import (Streamlabs / StreamElements widget URLs).
         ui.horizontal(|ui| {
             ui.label(self.tr("alert_overlay_title"));
@@ -6921,74 +8259,81 @@ impl RivuletApp {
             }
             ui.small(self.tr("alert_overlay_note"));
         });
+        let viewport_label = self.tr("browser_viewport");
+        let apply_viewport_label = self.tr("browser_apply_viewport");
+        let mut viewport_status: Option<String> = None;
         ui.horizontal(|ui| {
-            ui.label(self.tr("browser_viewport"));
-            let mut width = self.browser_source.width as f32;
-            let mut height = self.browser_source.height as f32;
+            ui.label(viewport_label);
+            let Some(browser) = self.browser_settings_mut(source_id) else {
+                return;
+            };
+            let mut width = browser.width as f32;
+            let mut height = browser.height as f32;
             ui.add(egui::DragValue::new(&mut width).range(1.0..=8192.0));
             ui.label("×");
             ui.add(egui::DragValue::new(&mut height).range(1.0..=8192.0));
-            if theme::accent_button(ui, self.tr("browser_apply_viewport")).clicked() {
-                if let Err(error) = self
-                    .browser_source
-                    .set_viewport(width as u32, height as u32)
-                {
-                    self.scene_status = Some(error.to_string());
+            if theme::accent_button(ui, apply_viewport_label).clicked() {
+                if let Err(error) = browser.set_viewport(width as u32, height as u32) {
+                    viewport_status = Some(error.to_string());
                 }
             }
         });
+        if let Some(status) = viewport_status {
+            self.scene_status = Some(status);
+        }
+        let interaction_label = self.tr("browser_interaction").to_owned();
+        let transparent_label = self.tr("browser_transparent").to_owned();
+        let zoom_label = self.tr("browser_zoom");
         ui.horizontal(|ui| {
-            let interaction_label = self.tr("browser_interaction").to_owned();
-            let transparent_label = self.tr("browser_transparent").to_owned();
-            ui.checkbox(
-                &mut self.browser_source.interaction_enabled,
-                interaction_label,
-            );
-            ui.checkbox(&mut self.browser_source.transparent, transparent_label);
-            let mut zoom = self.browser_source.zoom_level;
+            let Some(browser) = self.browser_settings_mut(source_id) else {
+                return;
+            };
+            ui.checkbox(&mut browser.interaction_enabled, interaction_label);
+            ui.checkbox(&mut browser.transparent, transparent_label);
+            let mut zoom = browser.zoom_level;
             if ui
-                .add(egui::Slider::new(&mut zoom, 0.25..=5.0).text(self.tr("browser_zoom")))
+                .add(egui::Slider::new(&mut zoom, 0.25..=5.0).text(zoom_label))
                 .changed()
             {
-                let _ = self.browser_source.set_zoom_level(zoom);
+                let _ = browser.set_zoom_level(zoom);
             }
         });
+        let css_label = self.tr("browser_css");
         ui.horizontal(|ui| {
-            ui.label(self.tr("browser_css"));
-            let css = self
-                .browser_source
-                .custom_css
-                .get_or_insert_with(String::new);
+            ui.label(css_label);
+            let Some(browser) = self.browser_settings_mut(source_id) else {
+                return;
+            };
+            let css = browser.custom_css.get_or_insert_with(String::new);
             ui.add(egui::TextEdit::singleline(css).desired_width(360.0));
         });
-        // Run one backend tick (settings sync, input drain, frame poll) and
-        // refresh the preview texture before drawing it (issue #227).
-        if let Err(error) = self.tick_browser_source() {
-            self.scene_status = Some(error.to_string());
-        }
-        self.upload_browser_preview(ui.ctx());
-        if let Some(frame) = self.browser_source.latest_frame() {
+        // The per-frame update already ticked the backends and uploaded their
+        // preview textures, so the panel only reports and paints them here.
+        let frame_info = self
+            .browser_settings(source_id)
+            .and_then(|browser| browser.latest_frame())
+            .map(|frame| (frame.width, frame.height, frame.sequence));
+        if let Some((width, height, sequence)) = frame_info {
             ui.label(self.tr_fmt(
                 "browser_frame_ready",
-                &[
-                    frame.width.to_string(),
-                    frame.height.to_string(),
-                    frame.sequence.to_string(),
-                ],
+                &[width.to_string(), height.to_string(), sequence.to_string()],
             ));
         } else {
             ui.colored_label(colors.hint, self.tr("browser_preview_pending"));
         }
-        // Live preview of the browser surface at the configured viewport.
-        if let Some(texture) = &self.browser_preview_texture {
-            let (width, height) = (
-                self.browser_source.width as f32,
-                self.browser_source.height as f32,
-            );
+        // Live preview of this source's browser surface at its viewport.
+        let preview = self.browser_runtimes.get(&source_id).and_then(|runtime| {
+            runtime
+                .preview_texture
+                .as_ref()
+                .map(|texture| (texture.id(), runtime.preview_size))
+        });
+        if let Some((texture, (width, height))) = preview {
+            let (width, height) = (width as f32, height as f32);
             let available = ui.available_width();
             let scale = (available / width).min(1.0);
             let size = egui::vec2(width * scale, height * scale);
-            ui.image((texture.id(), size));
+            ui.image((texture, size));
         }
         if let Some(status) = &self.scene_status {
             ui.colored_label(colors.info, status);
@@ -6997,7 +8342,8 @@ impl RivuletApp {
 
     /// Import the configured alert overlay into the browser source: builds the
     /// provider-specific widget URL from the token (or validates a custom URL),
-    /// loads it into the browser source, and reports the outcome via
+    /// loads it into the browser source the panel edits (else the template for
+    /// newly added browser sources), and reports the outcome via
     /// `scene_status`. Testable without a running UI.
     fn import_alert_overlay(&mut self) {
         let custom =
@@ -7010,12 +8356,21 @@ impl RivuletApp {
             Ok(url) => {
                 self.alert_token.clear();
                 self.alert_custom_url.clear();
-                self.browser_source.url = url.clone();
-                if let Err(error) = self.browser_source.navigate(url) {
-                    self.scene_status = Some(error.to_string());
+                let result = if let Some(source_id) = self.panel_browser_source_id() {
+                    self.seed_browser_settings(source_id);
+                    let browser = self
+                        .source_manager
+                        .get_source_mut(source_id)
+                        .and_then(|source| source.browser.as_mut())
+                        .expect("a seeded browser source has settings");
+                    browser.navigate(url)
                 } else {
-                    self.scene_status = Some(self.tr("alert_imported").to_owned());
-                }
+                    self.browser_source.navigate(url)
+                };
+                self.scene_status = Some(match result {
+                    Ok(()) => self.tr("alert_imported").to_owned(),
+                    Err(error) => error.to_string(),
+                });
             }
             Err(error) => {
                 self.scene_status = Some(error.to_string());
@@ -7348,15 +8703,19 @@ impl RivuletApp {
     /// the compositor paints as the tile for the same reason.
     fn preview_layer_pixels(
         &self,
+        source_id: uuid::Uuid,
         kind: &SourceKind,
         crop: rivulet_core::Crop,
     ) -> Option<(&egui::TextureHandle, egui::Rect)> {
         let (texture, width, height) = match kind {
-            SourceKind::Browser => (
-                self.browser_preview_texture.as_ref()?,
-                self.browser_preview_size.0,
-                self.browser_preview_size.1,
-            ),
+            SourceKind::Browser => {
+                let runtime = self.browser_runtimes.get(&source_id)?;
+                (
+                    runtime.preview_texture.as_ref()?,
+                    runtime.preview_size.0,
+                    runtime.preview_size.1,
+                )
+            }
             SourceKind::Chat => (
                 self.chat_overlay_preview.texture.as_ref()?,
                 self.chat_overlay_preview.width,
@@ -7425,7 +8784,7 @@ impl RivuletApp {
                 continue;
             }
             let opacity = layer.transform.opacity.clamp(0.0, 1.0);
-            match self.preview_layer_pixels(&layer.kind, layer.crop) {
+            match self.preview_layer_pixels(layer.source_id, &layer.kind, layer.crop) {
                 Some((texture, uv)) => Self::paint_layer_texture(
                     &painter,
                     texture,
@@ -7618,6 +8977,10 @@ impl RivuletApp {
     /// Update the thumbnails and drain a throttled preflight source.
     fn update_recording_preview(&mut self, ctx: &egui::Context) {
         self.refresh_chat_overlay(ctx);
+        // The game-capture picker and the capture preview read this list too,
+        // not just the Record view, so it fills without that view being open.
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        self.refresh_game_windows_idle();
         // Only schedule the next tick while a live preview is feeding frames;
         // otherwise we stop requesting repaints and fall into egui's reactive
         // idle mode (no CPU/GPU while nothing changes). `drain_source_preview`
@@ -7631,8 +8994,11 @@ impl RivuletApp {
         let has_source_preview = self.source_preview_rx.is_some();
         #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         let has_source_preview = false;
-        if should_repaint_recording_preview(has_source_preview, has_pending_frame)
-            || self.live_scene_shows_browser()
+        if should_repaint_recording_preview(
+            has_source_preview,
+            has_pending_frame,
+            self.any_recording_active(),
+        ) || !self.active_browser_sources().is_empty()
         {
             // Keep the live thumbnail moving even when the rest of the UI is idle.
             ctx.request_repaint_after(RECORDING_PREVIEW_INTERVAL);
@@ -7647,14 +9013,13 @@ impl RivuletApp {
         }
         self.drain_source_preview(ctx);
         // A browser layer in the Live picture is fed the frame the encoder
-        // composites, so the backend ticks here as well and not only while the
-        // Scenes browser panel is open.
-        if self.live_scene_shows_browser() {
-            if let Err(error) = self.tick_browser_source() {
-                self.scene_status = Some(error.to_string());
-            }
-            self.upload_browser_preview(ctx);
+        // composites, so every active browser source ticks here as well and
+        // not only while the Scenes browser panel is open. Hidden and deleted
+        // sources lose their runtime here.
+        if let Err(error) = self.tick_browser_sources() {
+            self.scene_status = Some(error.to_string());
         }
+        self.upload_browser_previews(ctx);
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         if self.is_recording_active() {
             self.stop_source_preview();
@@ -7663,17 +9028,189 @@ impl RivuletApp {
         }
     }
 
+    /// Keep the running game windows fresh while the app idles.
+    ///
+    /// The game-capture picker and the capture preview read the list, not only
+    /// the Record view, so it has to fill without that view open. The live
+    /// refresh keeps that view's selection, so this can run at any time.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn refresh_game_windows_idle(&mut self) {
+        let due = self
+            .game_windows_last_refresh
+            .map(|at| at.elapsed() >= GAME_WINDOW_REFRESH)
+            .unwrap_or(true);
+        if due {
+            self.refresh_game_windows_live();
+        }
+    }
+
+    /// The capture the active scene asks for.
+    ///
+    /// A scene that names a game window or a monitor has its own capture, so
+    /// the Live picture can show it without the Record view. The selected
+    /// capture layer wins, then the capture layers in paint order; a hidden
+    /// layer never starts a capture.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn scene_preview_target(&self) -> Option<SourcePreviewTarget> {
+        for source_id in self.scene_capture_candidates() {
+            let Some(source) = self.source_manager.get_source(source_id) else {
+                continue;
+            };
+            if let Some(target) = self.preview_target_for_source(&source.kind, &source.device_id) {
+                return Some(target);
+            }
+        }
+        None
+    }
+
+    /// The scene the Live picture shows: the studio preview while composing,
+    /// the active scene otherwise.
+    fn scene_on_air(&self) -> Option<uuid::Uuid> {
+        if self.studio_mode.enabled() {
+            self.studio_mode.preview()
+        } else {
+            self.scenes.active()
+        }
+    }
+
+    /// The capture layers of the scene on air, the selected one first, then
+    /// paint order. A hidden layer is left out.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn scene_capture_candidates(&self) -> Vec<uuid::Uuid> {
+        let Some(scene_id) = self.scene_on_air() else {
+            return Vec::new();
+        };
+        let bindings = self.source_manager.scene_sources(scene_id);
+        let mut ordered: Vec<uuid::Uuid> = Vec::new();
+        if let Some(selected) = self.selected_composition_source {
+            if bindings.iter().any(|binding| binding.source_id == selected) {
+                ordered.push(selected);
+            }
+        }
+        ordered.extend(
+            bindings
+                .iter()
+                .filter(|binding| binding.visible)
+                .map(|binding| binding.source_id),
+        );
+        ordered.retain(|source_id| {
+            self.source_manager
+                .get_source(*source_id)
+                .is_some_and(|source| source.visible)
+        });
+        ordered
+    }
+
+    /// The game window the scene on air names, when its capture source names
+    /// one Rivulet can see.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn scene_capture_window(&self) -> Option<rivulet_core::GameWindow> {
+        for source_id in self.scene_capture_candidates() {
+            let Some(source) = self.source_manager.get_source(source_id) else {
+                continue;
+            };
+            if source.kind != rivulet_core::SourceKind::GameCapture {
+                continue;
+            }
+            let Some(window_id) = source.device_id.strip_prefix("game:") else {
+                continue;
+            };
+            if window_id.contains(':') {
+                continue;
+            }
+            if let Some(window) = self
+                .game_windows
+                .iter()
+                .find(|window| window.id.to_string() == window_id)
+            {
+                return Some(window.clone());
+            }
+        }
+        None
+    }
+
+    /// The window a recording films: the one the scene on air names, else the
+    /// Record view's pick.
+    ///
+    /// The Live picture captures the scene's window, so a recording that took
+    /// the Record view's pick could film a different window than the preview
+    /// showed. One rule for both keeps them the same.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn recording_game_window(&self) -> Option<rivulet_core::GameWindow> {
+        self.scene_capture_window().or_else(|| {
+            self.selected_game_window_idx
+                .and_then(|idx| self.game_windows.get(idx).cloned())
+        })
+    }
+
+    /// The preview target a capture device names, when the pixel preview can
+    /// capture it.
+    ///
+    /// `game:<window id>` is a window Rivulet listed and `monitor:<index>` is a
+    /// monitor. A launcher entry (`game:<launcher>:<game>`) and a camera path
+    /// name no window, so they keep the layout tile; recording still uses them
+    /// through the encoder path.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn preview_target_for_source(
+        &self,
+        kind: &rivulet_core::SourceKind,
+        device_id: &str,
+    ) -> Option<SourcePreviewTarget> {
+        match kind {
+            rivulet_core::SourceKind::GameCapture => {
+                let window_id = device_id.strip_prefix("game:")?;
+                if window_id.contains(':') {
+                    return None;
+                }
+                let window = self
+                    .game_windows
+                    .iter()
+                    .find(|window| window.id.to_string() == window_id)?;
+                let title = window.title.trim();
+                (!title.is_empty()).then(|| SourcePreviewTarget::Window(title.to_owned()))
+            }
+            rivulet_core::SourceKind::ScreenCapture => {
+                let index = device_id.strip_prefix("monitor:")?;
+                let position = self
+                    .monitors
+                    .iter()
+                    .position(|monitor| {
+                        #[cfg(target_os = "windows")]
+                        let current = monitor.index().map(|value| value.to_string()).ok();
+                        #[cfg(target_os = "linux")]
+                        let current = monitor.id().map(|value| value.to_string()).ok();
+                        current.as_deref() == Some(index)
+                    })
+                    .or_else(|| {
+                        index
+                            .parse::<usize>()
+                            .ok()
+                            .filter(|position| *position < self.monitors.len())
+                    })?;
+                self.preview_monitor_target(position)
+            }
+            _ => None,
+        }
+    }
+
+    /// The capture the Record view asks for when the scene names none.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn record_preview_target(&self) -> Option<SourcePreviewTarget> {
+        if self.use_game_capture {
+            return None;
+        }
+        if let Some(idx) = self.selected_window_idx_for_preview() {
+            return self.preview_window_target(idx);
+        }
+        let idx = self.selected_monitor_idx_for_preview()?;
+        self.preview_monitor_target(idx)
+    }
+
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     fn ensure_source_preview(&mut self) {
-        let target = if self.use_game_capture {
-            None
-        } else if let Some(idx) = self.selected_window_idx_for_preview() {
-            self.preview_window_target(idx)
-        } else if let Some(idx) = self.selected_monitor_idx_for_preview() {
-            self.preview_monitor_target(idx)
-        } else {
-            None
-        };
+        let target = self
+            .scene_preview_target()
+            .or_else(|| self.record_preview_target());
         if target != self.source_preview_target {
             self.stop_source_preview();
             if let Some(target) = target {
@@ -9350,20 +10887,7 @@ impl RivuletApp {
                         comment: "Stream already active".into(),
                     }
                 } else {
-                    let settings = StreamSettings::new(
-                        self.stream_platform,
-                        self.stream_ingest_url.clone(),
-                        self.stream_key.clone(),
-                    )
-                    .with_preset(self.stream_preset)
-                    .with_vod_track(self.stream_vod_track());
-                    self.engine.set_stream_settings(Some(settings));
-                    // Clear a stale error so a new stream starts from the
-                    // Ready/Streaming label (mirrors the recording starts).
-                    self.last_error = None;
-                    self.apply_ndi_output();
-                    self.apply_restream_targets();
-                    self.engine.start_streaming();
+                    self.start_stream_session();
                     let active = self.engine.is_streaming();
                     self.obs_ws_last_public_state = Some(self.obs_ws_public_state());
                     if active {
@@ -9481,14 +11005,7 @@ impl RivuletApp {
     /// single `z_order`, so two layers can never share a z value and a tie can
     /// never turn the step into a no-op. A locked layer keeps its place.
     fn step_composition_source(&mut self, source_id: uuid::Uuid, scene_id: uuid::Uuid, steps: i32) {
-        let locked = self
-            .source_manager
-            .scene_sources(scene_id)
-            .into_iter()
-            .find(|binding| binding.source_id == source_id)
-            .map(|binding| binding.locked)
-            .unwrap_or(false);
-        if locked {
+        if self.composition_source_locked(source_id, scene_id) {
             self.scene_status = Some(self.tr("composition_source_locked").to_owned());
             return;
         }
@@ -9779,10 +11296,17 @@ impl RivuletApp {
             .collect();
         let mut open = true;
         let mut close_clicked = false;
+        // The first open lands at the bottom right of the work area: egui's
+        // cascade starts at the top left, which covers the navigation rail and
+        // hides the view entries under the dock. A position the user drags to
+        // is remembered from then on.
+        let work_area = ctx.content_rect();
         egui::Window::new(title)
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
+            .pivot(egui::Align2::RIGHT_BOTTOM)
+            .default_pos(work_area.right_bottom() + egui::vec2(-24.0, -24.0))
             .show(ctx, |ui| {
                 if active {
                     egui::Grid::new("rivulet_stats_rows")
@@ -9814,6 +11338,220 @@ impl RivuletApp {
     /// down. The snapshot is then offered for restore and nothing is written
     /// until the user accepts or discards it, so the older scenes cannot be
     /// overwritten by the empty fresh profile.
+    /// The multi-view: every switchable scene as a tile with its layout
+    /// picture.
+    ///
+    /// A click selects the preview in Studio Mode and takes it on a double
+    /// click; without Studio Mode a click switches the scene, with the same
+    /// not-ready guard the dock uses. The picture is the model's layout, not a
+    /// frame: only the scene on air has frames.
+    fn draw_multiview_window(&mut self, ctx: &egui::Context) {
+        if !self.multi_view_enabled {
+            return;
+        }
+        let title = self.tr("multiview_title").to_owned();
+        let empty = self.tr("scenes_no_scenes").to_owned();
+        let program_badge = self.tr("scenes_live_badge").to_owned();
+        let preview_badge = self.tr("multiview_preview_badge").to_owned();
+        let not_ready = self.tr("multiview_not_ready").to_owned();
+        let studio = self.studio_mode.enabled();
+        let program = if studio {
+            self.studio_mode.program()
+        } else {
+            self.scenes.active()
+        };
+        let preview = self.studio_mode.preview();
+        let scenes: Vec<(uuid::Uuid, String, rivulet_core::SceneTile)> = self
+            .scenes
+            .scenes()
+            .iter()
+            .filter(|scene| !scene.is_component())
+            .map(|scene| {
+                (
+                    scene.id,
+                    scene.name.clone(),
+                    rivulet_core::SceneTile::of_scene(scene, &self.source_manager),
+                )
+            })
+            .collect();
+        let work_area = ctx.content_rect();
+        let mut open = true;
+        let mut action: Option<(uuid::Uuid, bool)> = None;
+        egui::Window::new(title)
+            .open(&mut open)
+            .resizable(true)
+            .default_size(egui::vec2(660.0, 420.0))
+            .max_width(760.0)
+            .default_pos(work_area.left_top() + egui::vec2(24.0, 12.0))
+            .show(ctx, |ui| {
+                if scenes.is_empty() {
+                    ui.label(empty.as_str());
+                    return;
+                }
+                let colors = theme::StatusColors::for_ui(ui);
+                let width = ui.available_width().max(200.0);
+                let columns = ((width / 210.0).floor() as usize).clamp(1, 3);
+                let tile_w = ((width - 8.0 * (columns as f32 - 1.0)) / columns as f32).max(96.0);
+                let picture_h = tile_w * 9.0 / 16.0;
+                egui::Grid::new("rivulet_multiview_grid")
+                    .num_columns(columns)
+                    .spacing(egui::vec2(8.0, 8.0))
+                    .show(ui, |ui| {
+                        for (index, (id, name, tile)) in scenes.iter().enumerate() {
+                            // One vertical group per grid cell, so the name sits
+                            // under its own picture and not in the next column.
+                            let response = ui
+                                .vertical(|ui| {
+                                    ui.set_width(tile_w);
+                                    let (rect, response) = ui.allocate_exact_size(
+                                        egui::vec2(tile_w, picture_h),
+                                        egui::Sense::click(),
+                                    );
+                                    paint_scene_tile(ui, tile, rect);
+                                    let painter = ui.painter_at(rect);
+                                    let name_color = if tile.is_ready() {
+                                        ui.visuals().text_color()
+                                    } else {
+                                        colors.warning
+                                    };
+                                    let stroke = if program == Some(*id) {
+                                        egui::Stroke::new(2.0, colors.success)
+                                    } else if studio && preview == Some(*id) {
+                                        egui::Stroke::new(2.0, colors.warning)
+                                    } else {
+                                        egui::Stroke::new(
+                                            1.0,
+                                            ui.visuals().widgets.noninteractive.bg_stroke.color,
+                                        )
+                                    };
+                                    painter.rect_stroke(
+                                        rect,
+                                        3.0,
+                                        stroke,
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    let mut badge = String::new();
+                                    if program == Some(*id) {
+                                        badge.push_str(&program_badge);
+                                    } else if studio && preview == Some(*id) {
+                                        badge.push_str(&preview_badge);
+                                    }
+                                    if !tile.is_ready() {
+                                        if !badge.is_empty() {
+                                            badge.push_str(" · ");
+                                        }
+                                        badge.push_str(&not_ready);
+                                    }
+                                    if !badge.is_empty() {
+                                        painter.text(
+                                            egui::pos2(rect.right() - 4.0, rect.top() + 2.0),
+                                            egui::Align2::RIGHT_TOP,
+                                            badge,
+                                            egui::FontId::proportional(11.0),
+                                            if tile.is_ready() {
+                                                colors.success
+                                            } else {
+                                                colors.warning
+                                            },
+                                        );
+                                    }
+                                    // A real label, not painted text: the scene name is
+                                    // the accessible name of every tile, and a problem
+                                    // shows in it as well as in the badge.
+                                    let label_text = if tile.is_ready() {
+                                        name.clone()
+                                    } else {
+                                        format!("{name} ⚠")
+                                    };
+                                    ui.label(
+                                        egui::RichText::new(label_text)
+                                            .size(12.0)
+                                            .color(name_color),
+                                    );
+                                    response
+                                })
+                                .inner;
+                            let hover = if tile.is_ready() {
+                                name.clone()
+                            } else {
+                                format!("{name}\n{}", tile.summary())
+                            };
+                            let response = response.on_hover_text(hover);
+                            if response.double_clicked() {
+                                action = Some((*id, true));
+                            } else if response.clicked() {
+                                action = Some((*id, false));
+                            }
+                            if index % columns == columns - 1 {
+                                ui.end_row();
+                            }
+                        }
+                    });
+            });
+        if !open {
+            self.multi_view_enabled = false;
+        }
+        if let Some((id, double)) = action {
+            self.activate_from_multiview(id, double);
+        }
+    }
+
+    /// The question before a switch to a scene that is not ready.
+    ///
+    /// A switch in normal mode goes on air at once, so an empty scene or a
+    /// capture source without a device asks first instead of showing black.
+    /// Cancelling leaves the current scene on air.
+    fn draw_scene_warning_modal(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.pending_scene_warning.clone() else {
+            return;
+        };
+        let title = self.tr("scene_warning_title").to_owned();
+        let body = self.tr_fmt("scene_warning_body", std::slice::from_ref(&pending.name));
+        let confirm_label = self.tr("scene_warning_switch").to_owned();
+        let cancel_label = self.tr("confirm_dialog_cancel").to_owned();
+        let problems: Vec<String> = pending
+            .problems
+            .iter()
+            .map(|problem| match problem.subject() {
+                Some(subject) => self.tr_fmt(problem.i18n_key(), &[subject.to_string()]),
+                None => self.tr(problem.i18n_key()).to_owned(),
+            })
+            .collect();
+        let mut choice = ConfirmationChoice::Pending;
+        let response = egui::Modal::new(egui::Id::new("rivulet_scene_warning")).show(ctx, |ui| {
+            ui.set_min_width(360.0);
+            ui.set_max_width(460.0);
+            ui.heading(title.as_str());
+            ui.add_space(6.0);
+            ui.label(body.clone());
+            for problem in &problems {
+                ui.label(format!("• {problem}"));
+            }
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                if ui.button(cancel_label.as_str()).clicked() {
+                    choice = ConfirmationChoice::Cancel;
+                }
+                if theme::accent_button(ui, confirm_label.as_str()).clicked() {
+                    choice = ConfirmationChoice::Confirm;
+                }
+            });
+        });
+        match choice {
+            ConfirmationChoice::Confirm => {
+                let name = pending.name.clone();
+                self.pending_scene_warning = None;
+                self.apply_scene_switch(pending.id, &name);
+            }
+            ConfirmationChoice::Cancel => self.pending_scene_warning = None,
+            ConfirmationChoice::Pending => {
+                if response.should_close() || response.backdrop_response.clicked() {
+                    self.pending_scene_warning = None;
+                }
+            }
+        }
+    }
+
     fn autosave_tick(&mut self) {
         if !self.autosave_started {
             self.autosave_started = true;
@@ -10061,6 +11799,112 @@ impl RivuletApp {
         }
     }
 
+    /// Read the OBS collection file the current collection was imported from
+    /// again and show what changed in OBS since then.
+    ///
+    /// The read goes through the same mapper as an import, so the report and
+    /// the file can never disagree about what is in the collection. Nothing is
+    /// applied here: "Import again" hands the file to the ordinary staging
+    /// path, which keeps the Replace/Merge choice.
+    fn check_obs_import_file(&mut self) {
+        let Some(record) = self.last_obs_import.clone() else {
+            self.scene_status = Some(self.tr("obs_recheck_none").to_owned());
+            return;
+        };
+        match rivulet_core::import_file(&record.path) {
+            Ok(import) => {
+                let diff = record.diff(&import);
+                self.obs_recheck = Some(ObsRecheckPending {
+                    record,
+                    import,
+                    diff,
+                });
+            }
+            Err(error) => {
+                self.scene_status = Some(self.tr_fmt("obs_recheck_failed", &[error.to_string()]));
+            }
+        }
+    }
+
+    /// The re-read report: what the OBS file added, renamed, dropped, or which
+    /// differences it no longer has.
+    fn draw_obs_recheck_modal(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.obs_recheck.clone() else {
+            return;
+        };
+        let title = self.tr("obs_recheck_title").to_owned();
+        let unchanged = self.tr("obs_recheck_unchanged").to_owned();
+        let path_line = self.tr_fmt(
+            "obs_recheck_path",
+            &[pending.record.path.display().to_string()],
+        );
+        let import_label = self.tr("obs_recheck_import").to_owned();
+        let close_label = self.tr("confirm_dialog_cancel").to_owned();
+        let diff = &pending.diff;
+        let mut choice = ConfirmationChoice::Pending;
+        let response = egui::Modal::new(egui::Id::new("rivulet_obs_recheck")).show(ctx, |ui| {
+            ui.set_min_width(480.0);
+            ui.set_max_width(640.0);
+            ui.heading(title.as_str());
+            ui.small(path_line.as_str());
+            ui.add_space(8.0);
+            if diff.is_empty() {
+                ui.label(unchanged.as_str());
+            } else {
+                if let Some((then, now)) = &diff.collection {
+                    ui.label(self.tr_fmt("obs_recheck_collection", &[then.clone(), now.clone()]));
+                }
+                for (label_key, names) in [
+                    ("obs_recheck_scenes_added", &diff.scenes_added),
+                    ("obs_recheck_scenes_removed", &diff.scenes_removed),
+                    ("obs_recheck_sources_added", &diff.sources_added),
+                    ("obs_recheck_sources_removed", &diff.sources_removed),
+                ] {
+                    if names.is_empty() {
+                        continue;
+                    }
+                    theme::strong_label(ui, self.tr(label_key));
+                    for name in names {
+                        ui.label(format!("• {name}"));
+                    }
+                }
+                if diff.notes_added > 0 {
+                    ui.label(
+                        self.tr_fmt("obs_recheck_notes_added", &[diff.notes_added.to_string()]),
+                    );
+                }
+                if diff.notes_resolved > 0 {
+                    ui.label(self.tr_fmt(
+                        "obs_recheck_notes_resolved",
+                        &[diff.notes_resolved.to_string()],
+                    ));
+                }
+            }
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                if ui.button(close_label.as_str()).clicked() {
+                    choice = ConfirmationChoice::Cancel;
+                }
+                if theme::accent_button(ui, import_label.as_str()).clicked() {
+                    choice = ConfirmationChoice::Confirm;
+                }
+            });
+        });
+        let path = pending.record.path.clone();
+        match choice {
+            ConfirmationChoice::Confirm => {
+                self.obs_recheck = None;
+                self.stage_obs_import(&path);
+            }
+            ConfirmationChoice::Cancel => self.obs_recheck = None,
+            ConfirmationChoice::Pending => {
+                if response.should_close() || response.backdrop_response.clicked() {
+                    self.obs_recheck = None;
+                }
+            }
+        }
+    }
+
     /// The OBS import report modal (#367): the user reads what the import maps,
     /// skips and approximates before anything is applied.
     fn draw_obs_import_modal(&mut self, ctx: &egui::Context) {
@@ -10116,8 +11960,8 @@ impl RivuletApp {
             ui.add_space(8.0);
             ui.label(mode_label);
             ui.horizontal(|ui| {
-                ui.radio_value(&mut merge, false, mode_replace);
-                ui.radio_value(&mut merge, true, mode_merge);
+                theme::radio_value(ui, &mut merge, false, mode_replace);
+                theme::radio_value(ui, &mut merge, true, mode_merge);
             });
             ui.add_space(8.0);
             ui.label(report_label);
@@ -10131,7 +11975,7 @@ impl RivuletApp {
                 ui.add_space(10.0);
                 ui.label(adds);
                 if !preview.renames.is_empty() {
-                    ui.label(egui::RichText::new(renames_label).strong());
+                    theme::strong_label(ui, renames_label.clone());
                     for (from, to) in &preview.renames {
                         ui.label(format!("• {from} → {to}"));
                     }
@@ -10139,7 +11983,7 @@ impl RivuletApp {
             }
             if !checklist.is_empty() {
                 ui.add_space(10.0);
-                ui.label(egui::RichText::new(check_title).strong());
+                theme::strong_label(ui, check_title.clone());
                 for (hint, detail) in &checklist {
                     ui.label(format!("• {hint}"));
                     ui.small(detail);
@@ -10301,12 +12145,95 @@ impl RivuletApp {
         }
     }
 
+    /// Act on a switch request from the dock or the multi-view.
+    ///
+    /// Studio Mode preview is not on air, so a preview needs no guard; a switch
+    /// in normal mode goes live, so a scene with a problem asks first. Both
+    /// switcher surfaces go through here, so a click means the same thing in
+    /// each of them.
+    fn request_scene_switch(&mut self, id: uuid::Uuid) {
+        let Some(scene) = self.scenes.get(id) else {
+            return;
+        };
+        let name = scene.name.clone();
+        if self.studio_mode.enabled() {
+            self.studio_mode.set_preview(Some(id));
+            self.scene_status = Some(self.tr_fmt("studio_preview_selected", &[name]));
+            return;
+        }
+        let tile = rivulet_core::SceneTile::of_scene(scene, &self.source_manager);
+        if tile.is_ready() {
+            self.apply_scene_switch(id, &name);
+        } else {
+            self.pending_scene_warning = Some(SceneSwitchWarning {
+                id,
+                name,
+                problems: tile.problems,
+            });
+        }
+    }
+
+    /// Put the scene on air through the resolved transition, and say so.
+    fn apply_scene_switch(&mut self, id: uuid::Uuid, name: &str) {
+        let active = self.scenes.active();
+        if self.switch_active_scene(id) {
+            let now = Instant::now();
+            self.scene_transition = self.scene_transition_for_switch(active, Some(id), now);
+            self.scene_status = Some(self.tr_fmt("scenes_switched", &[name.to_string()]));
+        }
+    }
+
+    /// A click on a multi-view tile: preview in Studio Mode, on air otherwise.
+    fn activate_from_multiview(&mut self, id: uuid::Uuid, double: bool) {
+        if !self.studio_mode.enabled() {
+            self.request_scene_switch(id);
+            return;
+        }
+        let Some(scene) = self.scenes.get(id) else {
+            return;
+        };
+        let name = scene.name.clone();
+        self.studio_mode.set_preview(Some(id));
+        self.scene_status = Some(self.tr_fmt("studio_preview_selected", &[name]));
+        if double {
+            self.take_studio_preview();
+        }
+    }
+
     /// The VodTrack derived from the Stream view's selectors (issue #78).
     /// `enabled` without `recorded` is normalized to inactive by
     /// `VodTrack::active()`, but the UI keeps both flags explicit so the
     /// leakage-safety rule stays visible instead of silently flipping bits.
     fn stream_vod_track(&self) -> VodTrack {
         VodTrack::new(self.stream_vod_enabled).with_recorded(self.stream_vod_recorded)
+    }
+
+    /// Apply the configured stream settings and start the stream session.
+    ///
+    /// Shared by the Stream workspace button and obs-websocket, so the two
+    /// cannot drift apart again: a stream without a recording needs the capture
+    /// feed too, and only one of the two call sites had it.
+    fn start_stream_session(&mut self) {
+        let settings = StreamSettings::new(
+            self.stream_platform,
+            self.stream_ingest_url.clone(),
+            self.stream_key.clone(),
+        )
+        .with_preset(self.stream_preset)
+        .with_vod_track(self.stream_vod_track());
+        self.engine.set_stream_settings(Some(settings));
+        // Clear a stale error so a new stream starts from the Ready/Streaming
+        // label (mirrors the recording starts).
+        self.last_error = None;
+        self.apply_ndi_output();
+        self.apply_restream_targets();
+        #[cfg(target_os = "windows")]
+        self.prepare_windows_audio();
+        self.engine.start_streaming();
+        #[cfg(target_os = "windows")]
+        self.start_windows_audio();
+        #[cfg(target_os = "windows")]
+        self.start_stream_capture();
     }
 
     /// Start/stop streaming button of the Stream workspace action bar.
@@ -10341,20 +12268,7 @@ impl RivuletApp {
             if self.engine.is_streaming() {
                 self.stop_streaming_session();
             } else {
-                let settings = StreamSettings::new(
-                    self.stream_platform,
-                    self.stream_ingest_url.clone(),
-                    self.stream_key.clone(),
-                )
-                .with_preset(self.stream_preset)
-                .with_vod_track(self.stream_vod_track());
-                self.engine.set_stream_settings(Some(settings));
-                // Clear a stale error so a new stream starts from the
-                // Ready/Streaming label (mirrors the recording starts).
-                self.last_error = None;
-                self.apply_ndi_output();
-                self.apply_restream_targets();
-                self.engine.start_streaming();
+                self.start_stream_session();
                 self.stream_status_message = Some(self.tr("stream_status_connecting").to_owned());
             }
         }
@@ -10575,9 +12489,10 @@ impl RivuletApp {
                 count = restored.audio_sources.len(),
                 "Restoring audio routing"
             );
-            restored
-                .engine
-                .set_audio_sources(restored.audio_sources.clone());
+            restored.engine.set_audio_sources(session_audio_sources(
+                &restored.audio_sources,
+                &restored.device_audio_failed,
+            ));
             restored.audio_mixer_needs_sync = false;
         }
         // Per-track bus model (issue #242): restore `audio_tracks_v1` from
@@ -10825,9 +12740,9 @@ impl eframe::App for RivuletApp {
         // Push mixer edits into the engine before any session can start
         // (issue #154 Phase 2). No-op unless the mixer flagged a change.
         self.sync_audio_routing();
-        // Keep repainting while a stop finalization is in flight, so the
-        // status flips without requiring user input to trigger a frame.
-        if self.stop_finalizing.is_some() {
+        // Keep repainting while a stop finalization or the read-back of the
+        // finished file runs, so the status flips without user input.
+        if self.stop_finalizing.is_some() || self.recording_check_rx.is_some() {
             ctx.request_repaint();
         }
 
@@ -11058,7 +12973,6 @@ impl eframe::App for RivuletApp {
                             self.compose_scene,
                             &self.scenes,
                             &self.source_manager,
-                            &self.browser_source,
                             self.chat_overlay_frame.as_ref(),
                             frame,
                         );
@@ -11136,7 +13050,7 @@ impl eframe::App for RivuletApp {
         }
 
         // ── Aux recording drain (camera / game capture) ─────────────
-        if self.is_aux_recording {
+        if self.is_aux_recording || self.stream_feed {
             let paused = self.is_paused;
             // Drain camera frames
             if let Some(rx) = &self.camera_rx {
@@ -11145,7 +13059,6 @@ impl eframe::App for RivuletApp {
                         self.compose_scene,
                         &self.scenes,
                         &self.source_manager,
-                        &self.browser_source,
                         self.chat_overlay_frame.as_ref(),
                         RawFrame {
                             data: frame.data.clone(),
@@ -11163,29 +13076,51 @@ impl eframe::App for RivuletApp {
                     self.last_frame_at = Some(Instant::now());
                 }
             }
-            // Drain game capture frames
-            if let Some(rx) = &self.game_capture_rx {
-                while let Ok(frame) = rx.try_recv() {
-                    let composed = compose_output_frame(
-                        self.compose_scene,
-                        &self.scenes,
-                        &self.source_manager,
-                        &self.browser_source,
-                        self.chat_overlay_frame.as_ref(),
-                        RawFrame {
-                            data: frame.data.clone(),
-                            width: frame.width,
-                            height: frame.height,
-                        },
-                    );
-                    self.pending_capture_frame = composed.capture;
-                    let frame = composed.output;
-                    if !paused {
-                        self.engine
-                            .process_raw_frame(&frame.data, frame.width, frame.height);
+            #[cfg(target_os = "windows")]
+            {
+                // Game capture runs on its own thread: pick up the newest preview
+                // frame and hand over the encoder handle once the pipeline is up.
+                let (latest, feed_at, feed_error, needs_pump) = match self.game_feed.as_mut() {
+                    Some(feed) => {
+                        feed.set_paused(paused);
+                        feed.publish_inputs(
+                            self.compose_scene,
+                            &self.scenes,
+                            &self.source_manager,
+                            self.chat_overlay_frame.as_ref(),
+                        );
+                        let (latest, at, error) = feed.take();
+                        (latest, at, error, feed.needs_pump())
                     }
-                    self.pending_preview_frame = Some(frame);
-                    self.last_frame_at = Some(Instant::now());
+                    None => (None, None, None, false),
+                };
+                if let Some(at) = feed_at {
+                    self.last_frame_at = Some(at);
+                }
+                if let Some((output, capture)) = latest {
+                    if needs_pump {
+                        // The first frame still starts the pipeline on this thread;
+                        // from then on the worker owns every push.
+                        self.engine
+                            .process_raw_frame(&output.data, output.width, output.height);
+                        if let Some(pump) = self.engine.video_frame_pump() {
+                            if let Some(feed) = &mut self.game_feed {
+                                feed.install_pump(pump);
+                            }
+                        }
+                    }
+                    self.pending_capture_frame = capture;
+                    self.pending_preview_frame = Some(output);
+                }
+                if let Some(err) = feed_error {
+                    self.last_error = Some(err);
+                    if self.stream_feed && !self.is_recording_active() {
+                        // The stream has no other frame source: end it with the
+                        // capture instead of leaving an empty pipeline online.
+                        self.stop_streaming_session();
+                    } else {
+                        self.stop_windows_recording();
+                    }
                 }
             }
             // Update overlay
@@ -11202,7 +13137,11 @@ impl eframe::App for RivuletApp {
             ) {
                 let secs = self.no_frame_timeout.as_secs();
                 self.last_error = Some(self.tr_fmt("recording_no_frames", &[secs.to_string()]));
-                self.stop_aux_recording();
+                if self.stream_feed && !self.is_recording_active() {
+                    self.stop_streaming_session();
+                } else {
+                    self.stop_aux_recording();
+                }
             }
             // Surface engine errors
             if let Some(err) = self.engine.take_error() {
@@ -11367,13 +13306,22 @@ impl eframe::App for RivuletApp {
         // Statistics dock: small, floating, fed by the engine's own monitors.
         self.draw_stats_window(ui.ctx());
 
+        // Multi-view: the scene tiles a switcher watches.
+        self.draw_multiview_window(ui.ctx());
+
         // Destructive confirmation modal: rendered last so it always sits on
         // top of every dock and drawer.
         self.draw_confirmation_modal(ui.ctx());
 
+        // The question before a switch to a scene that is not ready.
+        self.draw_scene_warning_modal(ui.ctx());
+
         // OBS import report modal (#367): after the confirmation modal, since
         // only one action is staged at a time.
         self.draw_obs_import_modal(ui.ctx());
+
+        // Re-read of the imported OBS file, with the changes it found.
+        self.draw_obs_recheck_modal(ui.ctx());
 
         // Close guard: drawn after every other modal so the question about a
         // running stream always sits on top.
@@ -11525,6 +13473,38 @@ fn audio_device_strip_label(
 /// id that is routed to at least one output. Pure so the mirror contract is
 /// testable; the capture lifecycle itself is platform-backed.
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+/// The sources a session runs with: a device source whose capture could not
+/// start is left out.
+///
+/// An endpoint that no longer opens never delivers a frame. Its branch would
+/// still claim a muxer pad, and the MP4 would carry an audio track with no
+/// sample description — unreadable for every player. The source keeps its place
+/// in the mixer and is retried on the next start.
+/// The note a session with no audio branch shows.
+///
+/// An empty session means the engine runs with the audio branch off: the file
+/// and the stream carry no sound. The read-back can only report that after the
+/// stop, so the record view says it up front.
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+fn session_audio_warning(locale: Locale, session: &[AudioSource]) -> Option<String> {
+    session
+        .is_empty()
+        .then(|| locale.tr("record_no_audio_source").to_string())
+}
+
+/// The line under the record status that names frames the capture slot dropped.
+fn dropped_note(locale: Locale, dropped: u64) -> String {
+    locale.tr_fmt("record_dropped_note", &[dropped.to_string()])
+}
+
+fn session_audio_sources(sources: &[AudioSource], failed: &[uuid::Uuid]) -> Vec<AudioSource> {
+    sources
+        .iter()
+        .filter(|source| !failed.contains(&source.id))
+        .cloned()
+        .collect()
+}
+
 fn routed_device_targets(sources: &[AudioSource]) -> Vec<(uuid::Uuid, String)> {
     sources
         .iter()
@@ -11774,8 +13754,15 @@ fn is_valid_rgba_frame(data: &[u8], width: u32, height: u32) -> bool {
 /// are absent there is nothing to animate, so we stop requesting repaints and
 /// let egui fall back to its reactive idle mode (no CPU/GPU burn while the UI
 /// is static).
-fn should_repaint_recording_preview(has_source_preview: bool, has_pending_frame: bool) -> bool {
-    has_source_preview || has_pending_frame
+fn should_repaint_recording_preview(
+    has_source_preview: bool,
+    has_pending_frame: bool,
+    recording: bool,
+) -> bool {
+    // A running recording keeps the UI ticking even before its first frame
+    // arrives: the capture thread fills a channel that only this loop drains,
+    // so a sleeping UI would stop the recording at once.
+    recording || has_source_preview || has_pending_frame
 }
 
 /// Decide whether a new frame may be uploaded to the recording thumbnail.
@@ -13636,6 +15623,110 @@ mod tests {
         )
     }
 
+    /// Pseudo-Helix stub for the EventSub GUI test: answers every subscription
+    /// POST with `202 Accepted` immediately. A dead port looks tempting, but
+    /// Windows takes about two seconds per refused loopback connect, so four
+    /// sequential subscription POSTs already burn over eight seconds of the
+    /// test's ten-second wait budget before the queued notification is read.
+    struct EventsubApiStub {
+        addr: std::net::SocketAddr,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for EventsubApiStub {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    fn spawn_eventsub_api_stub() -> EventsubApiStub {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        const RESPONSE: &[u8] =
+            b"HTTP/1.1 202 Accepted\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+
+        /// Drain one request fully before answering: closing while the client
+        /// still writes surfaces as `WSAECONNRESET` on Windows. The accepted
+        /// socket also inherits the listener's non-blocking mode there, so
+        /// restore blocking mode and poll with a read timeout.
+        fn drain_request(stream: &mut std::net::TcpStream) -> bool {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(header_end) = buf
+                    .windows(4)
+                    .position(|window| window == b"\r\n\r\n")
+                    .map(|pos| pos + 4)
+                {
+                    let head = String::from_utf8_lossy(&buf[..header_end]).to_lowercase();
+                    let content_length = head
+                        .lines()
+                        .find_map(|line| {
+                            line.strip_prefix("content-length:")
+                                .and_then(|value| value.trim().parse::<usize>().ok())
+                        })
+                        .unwrap_or(0);
+                    if buf.len() >= header_end + content_length {
+                        return true;
+                    }
+                }
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                match stream.read(&mut chunk) {
+                    Ok(0) => return false,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::WouldBlock
+                                | std::io::ErrorKind::TimedOut
+                                | std::io::ErrorKind::Interrupted
+                        ) => {}
+                    Err(_) => return false,
+                }
+            }
+        }
+
+        let listener =
+            std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind EventSub API stub");
+        let addr = listener.local_addr().expect("EventSub API stub addr");
+        listener
+            .set_nonblocking(true)
+            .expect("EventSub API stub nonblocking");
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let thread = std::thread::Builder::new()
+            .name("test-eventsub-gui-api-stub".into())
+            .spawn(move || {
+                while !thread_stop.load(Ordering::SeqCst) {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    };
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                    if drain_request(&mut stream) {
+                        let _ = stream.write_all(RESPONSE);
+                    }
+                }
+            })
+            .expect("spawn EventSub API stub");
+        EventsubApiStub {
+            addr,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
     #[test]
     fn alerts_eventsub_defaults_to_off_and_empty() {
         let app = RivuletApp::default();
@@ -13736,9 +15827,10 @@ mod tests {
 
     #[test]
     fn alerts_eventsub_starts_and_surfaces_a_follow_notification_in_the_chat_dock() {
-        // Static payloads bound to the local puppet (a real Helix stub is not
-        // needed for the GUI test: subscription POSTs hit api_base, which
-        // points at a dead port, and the worker just counts those failures).
+        // Static payloads bound to the local puppet. The subscriptions POST to
+        // a local stub that accepts them at once: a dead api_base can stall the
+        // worker for about two seconds per refused connect on Windows, which
+        // made this test depend on free machine load.
         const WELCOME: &str = r#"{
             "metadata": {"message_type": "session_welcome"},
             "payload": {"session": {"id": "SES_gui", "keepalive_timeout_seconds": 10}}
@@ -13750,13 +15842,14 @@ mod tests {
                                   "user_name": "Ada", "followed_at": "2026-09-10T00:00:00Z"}}
         }"#;
         let ws_addr = spawn_eventsub_ws_puppet(WELCOME, NOTIFICATION);
+        let api_stub = spawn_eventsub_api_stub();
         let mut app = RivuletApp {
             alerts_eventsub_enabled: true,
             alerts_eventsub_client_id: "test-client".to_owned(),
             alerts_eventsub_token: "test-token".to_owned(),
             alerts_eventsub_broadcaster_id: "123".to_owned(),
             alerts_eventsub_ws_endpoint: format!("ws://{ws_addr}"),
-            alerts_eventsub_api_base: "http://127.0.0.1:9".to_owned(),
+            alerts_eventsub_api_base: format!("http://{}", api_stub.addr),
             ..Default::default()
         };
         app.reconcile_chat();
@@ -14043,13 +16136,24 @@ mod tests {
         // attach the VodTrack derived from the selectors, so an active VOD
         // track actually reaches the dual-output recording branch.
         let source = gui_source();
+        // Production part only: this test's own source text contains the same
+        // call and would inflate both counts.
+        let production = source
+            .split_once("#[cfg(test)]")
+            .map(|(head, _)| head)
+            .unwrap_or(&source);
         // Built at runtime so this test's own source text does not count as a
-        // match site (self-reference would inflate the count by one).
+        // match site.
         let needle = format!(".{}", "with_vod_track(self.stream_vod_track())");
         assert_eq!(
-            source.matches(&needle).count(),
+            production.matches(&needle).count(),
+            1,
+            "one construction site: start_stream_session"
+        );
+        assert_eq!(
+            production.matches("self.start_stream_session();").count(),
             2,
-            "both stream-start construction sites must attach the VodTrack"
+            "the button and the OBS command share the start"
         );
         assert!(source.contains("fn stream_vod_track(&self) -> VodTrack"));
         assert!(source.contains("stream_vod_section"));
@@ -14784,14 +16888,19 @@ mod tests {
             .map(|(head, _)| head)
             .unwrap_or(&source);
         let streaming_starts = production.matches("self.engine.start_streaming();").count();
-        assert!(streaming_starts >= 2, "streaming start paths must exist");
-        // The two production start paths begin with the stale-error reset.
+        assert_eq!(
+            streaming_starts, 1,
+            "both start paths share one streaming start"
+        );
+        assert_eq!(
+            production.matches("self.start_stream_session();").count(),
+            2,
+            "the button and the OBS command use the shared start"
+        );
+        // The shared start clears the stale error before it starts the engine.
         assert!(
-            production
-                .matches("// Clear a stale error so a new stream starts")
-                .count()
-                >= 2,
-            "every streaming start must clear last_error"
+            production.contains("// Clear a stale error so a new stream starts"),
+            "the shared streaming start must clear last_error"
         );
     }
 
@@ -14912,6 +17021,51 @@ mod tests {
         })
         .expect("status must flip to saved after the background finalization");
         assert!(app.stop_finalizing.is_none());
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn a_lone_stream_ends_the_capture_feed_it_started() {
+        let mut app = RivuletApp::default();
+        app.engine
+            .set_stream_settings(Some(StreamSettings::twitch("live_123-test")));
+        app.engine.start_streaming();
+        app.stream_feed = true;
+
+        app.stop_streaming_session();
+
+        assert!(!app.stream_feed, "the stream must not keep the feed");
+        assert!(!app.is_aux_recording, "a stream feed is not a recording");
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn a_stream_stop_keeps_the_feed_of_a_running_recording() {
+        let mut app = RivuletApp::default();
+        app.engine
+            .set_stream_settings(Some(StreamSettings::twitch("live_123-test")));
+        let path = std::env::temp_dir().join(format!(
+            "rivulet_gui_stream_feed_{}.mp4",
+            std::process::id()
+        ));
+        // A configured stream plus a local path is the dual session the
+        // recording start builds.
+        app.engine.start_local_recording(path.clone());
+        app.is_windows_recording = true;
+        app.stream_feed = true;
+
+        app.stop_streaming_session();
+
+        assert!(!app.stream_feed, "the stream is over");
+        assert!(
+            app.is_recording_active(),
+            "the recording still needs the frames it owns"
+        );
+        assert!(
+            app.engine.is_recording(),
+            "the recording session still runs"
+        );
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -16770,18 +18924,237 @@ mod tests {
 
     #[test]
     fn idle_preview_does_not_schedule_periodic_repaints() {
-        assert!(!should_repaint_recording_preview(false, false));
+        assert!(!should_repaint_recording_preview(false, false, false));
     }
 
     #[test]
     fn source_preview_keeps_periodic_repaints_alive() {
-        assert!(should_repaint_recording_preview(true, false));
-        assert!(should_repaint_recording_preview(true, true));
+        assert!(should_repaint_recording_preview(true, false, false));
+        assert!(should_repaint_recording_preview(true, true, false));
     }
 
     #[test]
     fn pending_frame_keeps_periodic_repaints_alive() {
-        assert!(should_repaint_recording_preview(false, true));
+        assert!(should_repaint_recording_preview(false, true, false));
+    }
+
+    #[test]
+    fn a_running_recording_keeps_periodic_repaints_alive() {
+        // The first frame of a recording may arrive after the click that
+        // started it, and the channel it lands in is drained by this loop; a
+        // sleeping UI would never deliver it.
+        assert!(should_repaint_recording_preview(false, false, true));
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn stopping_a_game_capture_recording_clears_the_aux_state() {
+        let mut app = RivuletApp {
+            is_aux_recording: true,
+            ..RivuletApp::default()
+        };
+        let (_sender, receiver) = std::sync::mpsc::channel();
+        app.game_capture_rx = Some(receiver);
+
+        app.stop_windows_recording();
+
+        assert!(
+            !app.is_aux_recording,
+            "the UI must not keep reporting a recording that stopped"
+        );
+        assert!(!app.is_windows_recording);
+        assert!(app.game_capture_rx.is_none(), "the frame feed is gone too");
+        assert!(app.game_feed.is_none(), "the capture worker is gone too");
+        assert!(!app.any_recording_active());
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn a_stream_films_the_scene_window_before_the_record_view_picks() {
+        use CaptureChoice::*;
+        assert_eq!(
+            capture_choice(true, true, true, true, true),
+            Some(SceneGame),
+            "the scene's capture is what the Live picture shows"
+        );
+        assert_eq!(capture_choice(false, true, true, true, true), Some(Window));
+        assert_eq!(
+            capture_choice(false, false, true, true, true),
+            Some(Monitor)
+        );
+        assert_eq!(
+            capture_choice(false, false, false, true, true),
+            Some(GamePick)
+        );
+        assert_eq!(
+            capture_choice(false, false, false, false, true),
+            Some(Camera)
+        );
+        assert_eq!(
+            capture_choice(false, false, false, false, false),
+            None,
+            "no source means no feed, not a game-only fallback"
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn every_stream_source_kind_starts_a_feed() {
+        // A missing arm leaves that source without a first frame, and the
+        // stream stays empty until the no-frame timeout ends it.
+        let source = gui_source();
+        let production = source
+            .split_once("#[cfg(test)]")
+            .map(|(head, _)| head)
+            .unwrap_or(&source);
+        assert!(production.contains("self.stream_capture_target()"));
+        for call in [
+            "self.start_game_feed(window, false)",
+            "self.start_window_stream_feed(window)",
+            "self.start_monitor_stream_feed(monitor)",
+            "self.start_camera_stream_feed(device)",
+        ] {
+            assert!(production.contains(call), "the stream must start {call}");
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn a_windows_session_leaves_the_audio_branch_off_without_a_source() {
+        let mut app = RivuletApp::default();
+        assert!(
+            !app.engine.audio_enabled(),
+            "the engine starts without an audio branch"
+        );
+
+        app.start_windows_audio();
+
+        assert!(
+            !app.engine.audio_enabled(),
+            "a session with no routed source that started must keep the branch off, or \
+             the muxer writes an audio track without a sample description"
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn every_windows_start_turns_audio_on() {
+        // Window, monitor, camera and game-capture recordings, plus the stream
+        // start. A start path that forgets the call records silence, and no
+        // build error catches that.
+        let source = gui_source();
+        let production = source
+            .split_once("#[cfg(test)]")
+            .map(|(head, _)| head)
+            .unwrap_or(&source);
+        assert_eq!(
+            production.matches("self.start_windows_audio();").count(),
+            5,
+            "every recording and stream start on Windows must enable audio"
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn a_full_capture_slot_drops_the_frame_and_keeps_the_feed_alive() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let frame = |width| rivulet_core::GameCaptureFrame {
+            data: vec![0u8; 64],
+            width,
+            height: 1,
+        };
+        let dropped = AtomicU64::new(0);
+
+        assert!(forward_capture_frame(&tx, frame(1), &dropped));
+        // The worker has not taken the first frame yet. The next one is
+        // dropped instead of queueing memory up; the feed stays alive and the
+        // drop shows in the stop log.
+        assert!(forward_capture_frame(&tx, frame(2), &dropped));
+        assert_eq!(dropped.load(Ordering::Relaxed), 1, "one dropped frame");
+        assert_eq!(
+            rx.try_recv().expect("the first frame is in flight").width,
+            1
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "a full slot must not queue a second frame"
+        );
+
+        drop(rx);
+        assert!(
+            !forward_capture_frame(&tx, frame(3), &dropped),
+            "a closed slot must end the feed instead of blocking"
+        );
+        assert_eq!(
+            dropped.load(Ordering::Relaxed),
+            1,
+            "a closed slot is not a drop"
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn the_capture_slot_absorbs_two_frames() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(CAPTURE_SLOT_FRAMES);
+        let frame = |width| rivulet_core::GameCaptureFrame {
+            data: vec![0u8; 64],
+            width,
+            height: 1,
+        };
+        let dropped = AtomicU64::new(0);
+
+        assert!(forward_capture_frame(&tx, frame(1), &dropped));
+        assert!(forward_capture_frame(&tx, frame(2), &dropped));
+        assert_eq!(
+            dropped.load(Ordering::Relaxed),
+            0,
+            "two frames in flight are the reserve for a late worker"
+        );
+        assert!(forward_capture_frame(&tx, frame(3), &dropped));
+        assert_eq!(
+            dropped.load(Ordering::Relaxed),
+            1,
+            "a third frame is dropped, not queued"
+        );
+        assert_eq!(rx.try_recv().expect("first frame").width, 1);
+        assert_eq!(rx.try_recv().expect("second frame").width, 2);
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn the_capture_interval_follows_the_preset() {
+        // 1/60 s and 1/30 s, with the rounding of `from_secs_f64` allowed.
+        assert!(capture_interval(60).as_nanos().abs_diff(16_666_667) <= 1);
+        assert!(capture_interval(30).as_nanos().abs_diff(33_333_333) <= 1);
+        // A preset without a rate must not turn into an infinite interval.
+        assert_eq!(capture_interval(0).as_secs(), 1);
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn feed_timings_report_the_per_frame_split() {
+        let timings = FeedTimings {
+            frames: 100,
+            dropped: 7,
+            paused_frames: 3,
+            capture_wait: std::time::Duration::from_secs_f64(2.0),
+            compose: std::time::Duration::from_secs_f64(1.3),
+            push: std::time::Duration::from_secs_f64(5.2),
+            span: std::time::Duration::from_secs(10),
+        };
+        let line = timings.log_line();
+        for field in [
+            "frames=100",
+            "dropped=7",
+            "paused=3",
+            "span=10.00s",
+            "fps=10.0",
+            "capture_wait=20.0",
+            "compose=13.0",
+            "push=52.0",
+        ] {
+            assert!(line.contains(field), "{field} missing from {line}");
+        }
     }
 
     // ── Motion preference (ui-005, WCAG 2.3.3) ─────────────────
@@ -19606,6 +21979,43 @@ type = {{ kind = "ui_panel", entry_point = "plugin.wasm" }}
 
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     #[test]
+    fn a_session_leaves_out_a_source_whose_endpoint_did_not_open() {
+        // The saved mix can outlive its devices. A source that fails to start
+        // must not reach the pipeline: its branch would never get a frame and
+        // the muxer would write an audio track without a sample description.
+        let live = AudioSource::output_device("Game", "wasapi-out:{0.0.0.00000000}.{abc}");
+        let gone = AudioSource::output_device("Gone", "wasapi-out:{0.0.0.00000000}.{def}");
+
+        let session = session_audio_sources(&[live.clone(), gone.clone()], &[gone.id]);
+        assert_eq!(session.len(), 1, "only the source that started is used");
+        assert_eq!(session[0].id, live.id);
+
+        // Nothing left means no audio branch at all (the caller disables it).
+        assert!(session_audio_sources(std::slice::from_ref(&gone), &[gone.id]).is_empty());
+        // A source that starts keeps its place unchanged.
+        assert_eq!(
+            session_audio_sources(std::slice::from_ref(&live), &[]).len(),
+            1
+        );
+    }
+
+    #[test]
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    fn the_mixer_sync_pushes_only_the_sources_that_started() {
+        // The mixer sync runs on UI ticks; it must not put a dead source back
+        // into the engine after the session start left it out.
+        let mut app = RivuletApp::default();
+        let live = AudioSource::output_device("Game", "wasapi-out:{0.0.0.00000000}.{abc}");
+        let gone = AudioSource::output_device("Gone", "wasapi-out:{0.0.0.00000000}.{def}");
+        app.audio_sources = vec![live.clone(), gone.clone()];
+        app.device_audio_failed = vec![gone.id];
+
+        let pushed = app.engine_audio_sources();
+        assert_eq!(pushed.len(), 1, "the dead source stays out");
+        assert_eq!(pushed[0].id, live.id);
+    }
+
+    #[test]
     fn routed_device_targets_selects_only_routed_device_sources() {
         // Exactly the contract `sync_device_audio_captures` implements:
         // routed Input/Output sources with a parseable WASAPI device id.
@@ -20251,48 +22661,85 @@ type = {{ kind = "ui_panel", entry_point = "plugin.wasm" }}
 
     // ── browser-source backend wiring (issue #227) ───────────────────
 
-    /// Build an app with a synthetic backend injected, so the tick drives
+    /// Build an app whose active scene shows one browser source with its own
+    /// settings and a synthetic backend in its runtime, so the tick drives
     /// real sync/input/poll logic without touching a native webview.
-    fn app_with_synthetic_browser_backend() -> RivuletApp {
-        RivuletApp {
-            browser_backend: Some(Box::new(rivulet_core::SyntheticBrowserBackend::default())),
-            ..RivuletApp::default()
+    fn app_with_synthetic_browser_backend() -> (RivuletApp, uuid::Uuid) {
+        let mut app = RivuletApp::default();
+        let scene = rivulet_core::Scene::new("Live".to_string());
+        let scene_id = scene.id;
+        app.scenes.add(scene);
+        app.scenes.switch_to(scene_id);
+        let id = app.source_manager.add_source(rivulet_core::Source::new(
+            "Overlay".to_string(),
+            rivulet_core::SourceKind::Browser,
+        ));
+        app.source_manager.bind_source(id, scene_id, None);
+        app.seed_browser_settings(id);
+        if let Some(browser) = app
+            .source_manager
+            .get_source_mut(id)
+            .and_then(|source| source.browser.as_mut())
+        {
+            browser.set_viewport(640, 480).expect("valid viewport");
         }
+        app.browser_runtimes.insert(
+            id,
+            BrowserRuntime {
+                backend: Some(Box::new(rivulet_core::SyntheticBrowserBackend::default())),
+                ..BrowserRuntime::default()
+            },
+        );
+        (app, id)
+    }
+
+    /// The browser settings of a source, or a panic naming the missing state.
+    fn browser_config(app: &RivuletApp, id: uuid::Uuid) -> &rivulet_core::BrowserSource {
+        app.source_manager
+            .get_source(id)
+            .expect("source exists")
+            .browser
+            .as_ref()
+            .expect("browser settings exist")
     }
 
     #[test]
     fn browser_tick_syncs_settings_polls_and_submits_a_frame() {
-        let mut app = app_with_synthetic_browser_backend();
-        let config = rivulet_core::BrowserSource::new("https://example.com", 640, 480)
-            .expect("valid source");
-        app.browser_source = config;
+        let (mut app, id) = app_with_synthetic_browser_backend();
 
-        app.tick_browser_source().expect("tick must not fail");
+        app.tick_browser_sources().expect("tick must not fail");
 
         // The synthetic backend paints a deterministic frame for the synced
-        // viewport; the tick must have submitted it back into `browser_source`.
-        let frame = app.browser_source.latest_frame().expect("a frame");
+        // viewport; the tick must have submitted it back into the source.
+        let frame = browser_config(&app, id).latest_frame().expect("a frame");
         assert_eq!((frame.width, frame.height), (640, 480));
-        // Applied state now tracks the source, so a second tick is a no-op.
-        assert_eq!(
-            app.browser_applied.as_ref().expect("applied state"),
-            &rivulet_core::BrowserAppliedState::from_source(&app.browser_source)
-        );
         let sequence = frame.sequence;
-        app.tick_browser_source().expect("tick must not fail");
+        // Applied state now tracks the source, so a second tick is a no-op.
+        let source = app
+            .source_manager
+            .get_source(id)
+            .and_then(|source| source.browser.as_ref())
+            .expect("browser settings");
+        assert_eq!(
+            app.browser_runtimes
+                .get(&id)
+                .and_then(|runtime| runtime.applied.as_ref())
+                .expect("applied state"),
+            &rivulet_core::BrowserAppliedState::from_source(source)
+        );
+        app.tick_browser_sources().expect("tick must not fail");
         // Idle backend (repaint flag cleared) → no new frame, same sequence.
         assert_eq!(
-            app.browser_source.latest_frame().map(|f| f.sequence),
+            browser_config(&app, id).latest_frame().map(|f| f.sequence),
             Some(sequence)
         );
     }
 
     #[test]
     fn browser_tick_forward_diffs_only_after_changes() {
-        let mut app = app_with_synthetic_browser_backend();
-        app.tick_browser_source().expect("initial sync");
-        let first = app
-            .browser_source
+        let (mut app, id) = app_with_synthetic_browser_backend();
+        app.tick_browser_sources().expect("initial sync");
+        let first = browser_config(&app, id)
             .latest_frame()
             .expect("frame")
             .rgba
@@ -20300,25 +22747,32 @@ type = {{ kind = "ui_panel", entry_point = "plugin.wasm" }}
 
         // Navigating invalidates the frame cache and repaints with a new,
         // URL-derived colour (the synthetic backend's deterministic fill).
-        app.browser_source
-            .navigate("https://other.example/page")
-            .expect("nav");
-        app.tick_browser_source().expect("tick");
-        let frame = app.browser_source.latest_frame().expect("frame");
+        if let Some(browser) = app
+            .source_manager
+            .get_source_mut(id)
+            .and_then(|source| source.browser.as_mut())
+        {
+            browser.navigate("https://other.example/page").expect("nav");
+        }
+        app.tick_browser_sources().expect("tick");
+        let frame = browser_config(&app, id).latest_frame().expect("frame");
         assert_ne!(frame.rgba, first, "navigation repaints new content");
-        assert_eq!(frame.width, app.browser_source.width);
+        assert_eq!(frame.width, 640);
     }
 
     #[test]
     fn browser_tick_drains_queued_input_to_backend() {
-        let mut app = app_with_synthetic_browser_backend();
+        let (mut app, id) = app_with_synthetic_browser_backend();
         assert!(app
-            .browser_source
+            .source_manager
+            .get_source_mut(id)
+            .and_then(|source| source.browser.as_mut())
+            .expect("browser settings")
             .enqueue_input(rivulet_core::BrowserInput::MouseMove { x: 12.0, y: 34.0 }));
 
-        app.tick_browser_source().expect("tick");
+        app.tick_browser_sources().expect("tick");
         assert_eq!(
-            app.browser_source.pending_input_count(),
+            browser_config(&app, id).pending_input_count(),
             0,
             "queued input must be forwarded to the backend"
         );
@@ -20326,41 +22780,283 @@ type = {{ kind = "ui_panel", entry_point = "plugin.wasm" }}
 
     #[test]
     fn browser_tick_skips_input_when_interaction_disabled() {
-        let mut app = app_with_synthetic_browser_backend();
-        app.browser_source.interaction_enabled = false;
-        assert!(!app
-            .browser_source
-            .enqueue_input(rivulet_core::BrowserInput::MouseMove { x: 1.0, y: 1.0 }));
-        assert_eq!(app.browser_source.pending_input_count(), 0);
+        let (mut app, id) = app_with_synthetic_browser_backend();
+        let browser = app
+            .source_manager
+            .get_source_mut(id)
+            .and_then(|source| source.browser.as_mut())
+            .expect("browser settings");
+        browser.interaction_enabled = false;
+        assert!(!browser.enqueue_input(rivulet_core::BrowserInput::MouseMove { x: 1.0, y: 1.0 }));
+        assert_eq!(browser.pending_input_count(), 0);
     }
 
     #[test]
     fn browser_tick_without_backend_is_a_noop() {
-        let mut app = RivuletApp {
-            browser_backend_failed: true,
-            ..RivuletApp::default()
-        };
-        app.tick_browser_source().expect("no backend, no error");
-        assert!(app.browser_source.latest_frame().is_none());
+        let (mut app, id) = app_with_synthetic_browser_backend();
+        app.browser_runtimes.insert(
+            id,
+            BrowserRuntime {
+                backend_failed: true,
+                ..BrowserRuntime::default()
+            },
+        );
+        app.tick_browser_sources().expect("no backend, no error");
+        assert!(browser_config(&app, id).latest_frame().is_none());
     }
 
     #[test]
     fn browser_backend_fields_are_not_persisted() {
-        let mut app = app_with_synthetic_browser_backend();
-        app.tick_browser_source().expect("tick");
+        let (mut app, id) = app_with_synthetic_browser_backend();
+        app.tick_browser_sources().expect("tick");
         let serialized = serde_json::to_value(&app).expect("app must serialize");
-        for key in [
-            "browser_backend",
-            "browser_applied",
-            "browser_preview_texture",
-            "browser_preview_size",
-            "browser_preview_sequence",
-        ] {
-            assert!(
-                serialized.get(key).is_none(),
-                "{key} must be #[serde(skip)] (transient backend state)"
+        assert!(
+            serialized.get("browser_runtimes").is_none(),
+            "browser_runtimes must be #[serde(skip)] (transient backend state)"
+        );
+        // The per-source settings are part of the collection and persist.
+        let persisted = serialized
+            .get("source_manager")
+            .and_then(|sources| sources.get("sources"))
+            .and_then(|sources| sources.as_array())
+            .and_then(|sources| {
+                sources
+                    .iter()
+                    .find(|source| source["id"] == serde_json::json!(id))
+            })
+            .expect("the browser source is serialized");
+        assert_eq!(persisted["browser"]["url"], "https://example.com");
+    }
+
+    #[test]
+    fn two_browser_sources_each_render_their_own_frame() {
+        // Two overlays side by side, each with its own URL and its own backend.
+        // Each layer must show its own frame in the composed picture and get
+        // its own preview texture in the Live picture.
+        let ctx = egui::Context::default();
+        let mut app = RivuletApp::default();
+        let scene = rivulet_core::Scene::new("Live".to_string());
+        let scene_id = scene.id;
+        app.scenes.add(scene);
+        app.scenes.switch_to(scene_id);
+        let mut ids = Vec::new();
+        for (index, url) in [
+            "https://overlay.example/alerts",
+            "https://overlay.example/chat",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = app.source_manager.add_source(rivulet_core::Source::new(
+                format!("Overlay {index}"),
+                rivulet_core::SourceKind::Browser,
+            ));
+            app.source_manager.bind_source(id, scene_id, None);
+            app.source_manager.set_transform(
+                id,
+                scene_id,
+                rivulet_core::Transform::new(
+                    index as f32 * 960.0,
+                    0.0,
+                    960.0,
+                    rivulet_core::LIVE_CANVAS_HEIGHT as f32,
+                ),
             );
+            let config = rivulet_core::BrowserSource::new(url, 320, 180).expect("valid source");
+            app.source_manager
+                .get_source_mut(id)
+                .expect("source exists")
+                .browser = Some(config);
+            app.browser_runtimes.insert(
+                id,
+                BrowserRuntime {
+                    backend: Some(Box::new(rivulet_core::SyntheticBrowserBackend::default())),
+                    ..BrowserRuntime::default()
+                },
+            );
+            ids.push(id);
         }
+        app.tick_browser_sources().expect("tick");
+        let left_pixel = browser_config(&app, ids[0])
+            .latest_frame()
+            .expect("frame")
+            .rgba[..4]
+            .to_vec();
+        let right_pixel = browser_config(&app, ids[1])
+            .latest_frame()
+            .expect("frame")
+            .rgba[..4]
+            .to_vec();
+        assert_ne!(
+            left_pixel, right_pixel,
+            "different URLs paint different frames"
+        );
+
+        let capture = RawFrame {
+            data: [1u8, 2, 3, 4].repeat(4),
+            width: 2,
+            height: 2,
+        };
+        let composed = compose_output_frame(
+            app.compose_scene,
+            &app.scenes,
+            &app.source_manager,
+            None,
+            capture,
+        );
+        let at = |x: u32, y: u32| {
+            let offset = ((y * composed.output.width + x) * 4) as usize;
+            composed.output.data[offset..offset + 4].to_vec()
+        };
+        assert_eq!(
+            at(100, 100),
+            left_pixel,
+            "the left layer shows its own frame"
+        );
+        assert_eq!(
+            at(1100, 100),
+            right_pixel,
+            "the right layer shows its own frame"
+        );
+
+        app.upload_browser_previews(&ctx);
+        let left_texture = app
+            .preview_layer_pixels(
+                ids[0],
+                &rivulet_core::SourceKind::Browser,
+                rivulet_core::Crop::default(),
+            )
+            .expect("left preview texture")
+            .0
+            .id();
+        let right_texture = app
+            .preview_layer_pixels(
+                ids[1],
+                &rivulet_core::SourceKind::Browser,
+                rivulet_core::Crop::default(),
+            )
+            .expect("right preview texture")
+            .0
+            .id();
+        assert_ne!(
+            left_texture, right_texture,
+            "each source owns its preview texture"
+        );
+    }
+
+    #[test]
+    fn hiding_a_browser_source_drops_its_runtime_and_frame() {
+        let (mut app, id) = app_with_synthetic_browser_backend();
+        let scene_id = app.scenes.active().expect("active scene");
+        // Even with the Scenes browser panel open, hiding the layer closes its
+        // webview: only visible browser layers keep a runtime.
+        app.view = AppView::Scenes;
+        app.selected_composition_source = Some(id);
+        app.tick_browser_sources().expect("tick");
+        assert!(app.browser_runtimes.contains_key(&id));
+        assert!(browser_config(&app, id).latest_frame().is_some());
+        app.source_manager.set_visibility(id, scene_id, false);
+        app.tick_browser_sources().expect("tick");
+        assert!(
+            !app.browser_runtimes.contains_key(&id),
+            "a hidden browser layer closes its webview"
+        );
+        assert!(
+            browser_config(&app, id).latest_frame().is_none(),
+            "a hidden browser layer keeps no stale frame"
+        );
+    }
+
+    #[test]
+    fn legacy_browser_source_inherits_the_template_once() {
+        let mut app = RivuletApp {
+            browser_source: rivulet_core::BrowserSource::new(
+                "https://legacy.example/overlay",
+                640,
+                360,
+            )
+            .expect("valid template"),
+            ..RivuletApp::default()
+        };
+        let scene = rivulet_core::Scene::new("Live".to_string());
+        let scene_id = scene.id;
+        app.scenes.add(scene);
+        app.scenes.switch_to(scene_id);
+        let id = app.source_manager.add_source(rivulet_core::Source::new(
+            "Old overlay".to_string(),
+            rivulet_core::SourceKind::Browser,
+        ));
+        app.source_manager.bind_source(id, scene_id, None);
+        assert!(
+            app.source_manager
+                .get_source(id)
+                .expect("source")
+                .browser
+                .is_none(),
+            "a browser source saved before per-source settings has none"
+        );
+        app.browser_runtimes.insert(
+            id,
+            BrowserRuntime {
+                backend: Some(Box::new(rivulet_core::SyntheticBrowserBackend::default())),
+                ..BrowserRuntime::default()
+            },
+        );
+        app.tick_browser_sources().expect("tick");
+        let settings = browser_config(&app, id);
+        assert_eq!(settings.url, "https://legacy.example/overlay");
+        assert_eq!((settings.width, settings.height), (640, 360));
+        let frame = settings.latest_frame().expect("frame");
+        assert_eq!((frame.width, frame.height), (640, 360));
+
+        // Once seeded, the source keeps its settings when the template changes.
+        app.browser_source.url = "https://new-template.example".to_owned();
+        assert_eq!(
+            browser_config(&app, id).url,
+            "https://legacy.example/overlay"
+        );
+    }
+
+    #[test]
+    fn panel_and_alert_import_edit_the_browser_source_not_the_template() {
+        let (mut app, id) = app_with_synthetic_browser_backend();
+        // Without a selection the panel edits the active scene's browser
+        // source; a selected browser source wins.
+        assert_eq!(app.panel_browser_source_id(), Some(id));
+        app.selected_composition_source = Some(id);
+        assert_eq!(app.panel_browser_source_id(), Some(id));
+        app.alert_provider = rivulet_core::AlertProvider::Streamlabs;
+        app.alert_token = "tok-9".to_owned();
+        app.import_alert_overlay();
+        assert_eq!(
+            browser_config(&app, id).url,
+            "https://streamlabs.com/alert-box/v2/tok-9"
+        );
+        assert_eq!(
+            app.browser_source.url, "https://example.com",
+            "the template stays untouched when a browser source is on screen"
+        );
+    }
+
+    #[test]
+    fn a_new_browser_source_starts_from_the_template() {
+        let mut app = RivuletApp {
+            browser_source: rivulet_core::BrowserSource::new(
+                "https://template.example/widget",
+                800,
+                450,
+            )
+            .expect("valid template"),
+            ..RivuletApp::default()
+        };
+        let scene = rivulet_core::Scene::new("Live".to_string());
+        let scene_id = scene.id;
+        app.scenes.add(scene);
+        app.scenes.switch_to(scene_id);
+        let id = app.add_scene_source_from_dialog(scene_id, &rivulet_core::SourceKind::Browser);
+        let settings = browser_config(&app, id);
+        assert_eq!(settings.url, "https://template.example/widget");
+        assert_eq!((settings.width, settings.height), (800, 450));
     }
 
     // ── Live scene composition ──────────────────────────────────
@@ -20611,15 +23307,27 @@ type = {{ kind = "ui_panel", entry_point = "plugin.wasm" }}
             0, 0, 255, 255, // blue, bottom left
             255, 255, 255, 255, // white, bottom right
         ];
-        app.browser_source = rivulet_core::BrowserSource::new("https://example.com", 2, 2)
+        let mut browser = rivulet_core::BrowserSource::new("https://example.com", 2, 2)
             .expect("valid browser source");
-        app.browser_source
+        browser
             .submit_frame(
                 rivulet_core::BrowserFrame::new(2, 2, pixels.clone(), 1).expect("valid frame"),
             )
             .expect("submitting a frame must succeed");
-        app.upload_browser_preview(&ctx);
-        assert_eq!(app.browser_preview_size, (2, 2));
+        app.source_manager
+            .get_source_mut(source)
+            .expect("source exists")
+            .browser = Some(browser);
+        app.browser_runtimes
+            .insert(source, BrowserRuntime::default());
+        app.upload_browser_previews(&ctx);
+        assert_eq!(
+            app.browser_runtimes
+                .get(&source)
+                .expect("runtime")
+                .preview_size,
+            (2, 2)
+        );
 
         let canvas = egui::Rect::from_min_size(
             egui::pos2(0.0, 0.0),
@@ -20656,7 +23364,7 @@ type = {{ kind = "ui_panel", entry_point = "plugin.wasm" }}
                 .expect("the scene has the browser layer");
             let layer_rect = RivuletApp::scene_layer_rect(&layer.transform, canvas);
             let (_texture, uv) = app
-                .preview_layer_pixels(&layer.kind, layer.crop)
+                .preview_layer_pixels(source, &layer.kind, layer.crop)
                 .expect("the preview owns the browser frame");
             // Sample points across the layer: the middle of each visible source
             // column and row, so a shifted crop or a swapped UV corner changes
@@ -20722,7 +23430,6 @@ type = {{ kind = "ui_panel", entry_point = "plugin.wasm" }}
             app.compose_scene,
             &app.scenes,
             &app.source_manager,
-            &app.browser_source,
             None,
             frame,
         );
@@ -20759,7 +23466,6 @@ type = {{ kind = "ui_panel", entry_point = "plugin.wasm" }}
             app.compose_scene,
             &app.scenes,
             &app.source_manager,
-            &app.browser_source,
             None,
             raw(),
         );
@@ -20781,7 +23487,6 @@ type = {{ kind = "ui_panel", entry_point = "plugin.wasm" }}
             app.compose_scene,
             &app.scenes,
             &app.source_manager,
-            &app.browser_source,
             None,
             raw(),
         );
@@ -20803,11 +23508,18 @@ type = {{ kind = "ui_panel", entry_point = "plugin.wasm" }}
                 continue;
             }
             pushes += 1;
-            let start = index.saturating_sub(20);
+            let start = index.saturating_sub(30);
+            // Composition happens right here for the UI-thread drains, or on
+            // the capture worker, whose frame the UI only hands to the
+            // encoder to start the pipeline.
+            let composed_nearby = lines[start..index]
+                .iter()
+                .any(|line| line.contains("compose_output_frame("));
+            let from_capture_worker = lines[start..index]
+                .iter()
+                .any(|line| line.contains("game_feed.as_mut()"));
             assert!(
-                lines[start..index]
-                    .iter()
-                    .any(|line| line.contains("compose_output_frame(")),
+                composed_nearby || from_capture_worker,
                 "a capture frame reached the encoder without scene composition at line {}",
                 index + 1
             );
@@ -21571,13 +24283,70 @@ mod composition_menu_tests {
     }
 
     #[test]
-    fn a_dragged_layer_lands_in_front_of_the_row_it_drops_on() {
+    fn a_dragged_layer_lands_in_front_of_or_behind_the_drop_target() {
         let (mut app, scene, [back, middle, front]) = app_with_layers();
-        app.move_composition_source_before(front, scene, back);
-        assert_eq!(order(&app, scene), vec![front, back, middle]);
+        app.move_composition_source_relative(back, scene, middle, LayerDropPlacement::InFront);
+        assert_eq!(order(&app, scene), vec![middle, back, front]);
         assert!(
             app.scene_status.is_some(),
             "a drop must say that the order changed"
+        );
+
+        let (mut app, scene, [back, middle, front]) = app_with_layers();
+        app.move_composition_source_relative(front, scene, middle, LayerDropPlacement::Behind);
+        assert_eq!(order(&app, scene), vec![back, front, middle]);
+    }
+
+    fn composed_center(app: &RivuletApp, scene_id: uuid::Uuid) -> [u8; 3] {
+        let scene = app.scenes.get(scene_id).expect("scene");
+        let composed = rivulet_core::compose_scene(
+            scene,
+            &app.source_manager,
+            "collection",
+            "profile",
+            None,
+            &std::collections::HashMap::new(),
+        )
+        .expect("visible layers compose");
+        let offset = ((composed.height / 2 * composed.width + composed.width / 2) * 4) as usize;
+        [
+            composed.rgba[offset],
+            composed.rgba[offset + 1],
+            composed.rgba[offset + 2],
+        ]
+    }
+
+    #[test]
+    fn the_top_row_is_the_layer_the_compositor_paints_on_top() {
+        let mut app = RivuletApp::default();
+        let scene_id = app.scenes.add(rivulet_core::Scene::new("Main".to_string()));
+        app.scenes.switch_to(scene_id);
+        let canvas = rivulet_core::Transform::new(0.0, 0.0, 1920.0, 1080.0);
+        let back = app.source_manager.add_source(
+            rivulet_core::Source::new("Back".to_string(), rivulet_core::SourceKind::Color)
+                .with_transform(canvas.clone()),
+        );
+        let middle = app.source_manager.add_source(
+            rivulet_core::Source::new("Middle".to_string(), rivulet_core::SourceKind::Image)
+                .with_transform(canvas.clone()),
+        );
+        let front = app.source_manager.add_source(
+            rivulet_core::Source::new("Front".to_string(), rivulet_core::SourceKind::Text)
+                .with_transform(canvas),
+        );
+        for id in [back, middle, front] {
+            app.source_manager.bind_source(id, scene_id, None);
+        }
+        assert_eq!(
+            composed_center(&app, scene_id),
+            rivulet_core::layer_tile_color(&rivulet_core::SourceKind::Text),
+            "the top row (Front) must be painted over the others"
+        );
+        app.move_composition_source_relative(back, scene_id, front, LayerDropPlacement::InFront);
+        assert_eq!(
+            composed_center(&app, scene_id),
+            rivulet_core::layer_tile_color(&rivulet_core::SourceKind::Color),
+            "Back is now in front of Front and must win in the composed picture"
         );
     }
 
@@ -21609,7 +24378,7 @@ mod composition_menu_tests {
         let (mut app, scene, [back, middle, _front]) = app_with_layers();
         app.source_manager.set_locked(middle, scene, true);
         app.apply_composition_menu(CompositionMenuAction::ToFront, middle, scene);
-        app.move_composition_source_before(middle, scene, back);
+        app.move_composition_source_relative(middle, scene, back, LayerDropPlacement::InFront);
         assert_eq!(
             order(&app, scene),
             vec![back, middle, order(&app, scene)[2]]
@@ -21663,13 +24432,20 @@ mod composition_menu_tests {
         harness.run();
         harness.root().get_by_label_contains("Order").click();
         harness.run();
-        harness.root().get_by_label("Bring to front").click();
+        // The properties panel has the same button; the context menu is the
+        // node drawn last, in the popup layer.
+        harness
+            .root()
+            .get_all_by_label("Bring to front")
+            .last()
+            .expect("context menu entry")
+            .click();
         harness.run();
         assert_eq!(order(harness.state(), scene), vec![middle, front, back]);
     }
 
     #[test]
-    fn dragging_a_layer_onto_another_reorders_it() {
+    fn dragging_a_layer_onto_the_upper_half_of_a_row_puts_it_in_front() {
         use egui_kittest::kittest::Queryable;
 
         let (app, scene, [back, middle, front]) = app_with_layers();
@@ -21679,11 +24455,37 @@ mod composition_menu_tests {
             .get_by_label_contains("Front ·")
             .rect()
             .center();
-        let to = harness
+        let back_rect = harness.root().get_by_label_contains("Back ·").rect();
+        let to = egui::pos2(back_rect.center().x, back_rect.top() + 2.0);
+        harness.drag_at(from);
+        harness.run();
+        harness.hover_at(from + egui::vec2(0.0, 6.0));
+        harness.run();
+        harness.hover_at(to);
+        harness.run();
+        harness.drop_at(to);
+        harness.run();
+        harness.run();
+        assert_eq!(order(harness.state(), scene), vec![back, front, middle]);
+        assert!(
+            harness.state().scene_status.is_some(),
+            "a drop must say that the order changed"
+        );
+    }
+
+    #[test]
+    fn dragging_a_layer_onto_the_lower_half_of_a_row_puts_it_behind() {
+        use egui_kittest::kittest::Queryable;
+
+        let (app, scene, [back, middle, front]) = app_with_layers();
+        let mut harness = composition_harness(app);
+        let from = harness
             .root()
-            .get_by_label_contains("Back ·")
+            .get_by_label_contains("Front ·")
             .rect()
             .center();
+        let back_rect = harness.root().get_by_label_contains("Back ·").rect();
+        let to = egui::pos2(back_rect.center().x, back_rect.bottom() - 2.0);
         harness.drag_at(from);
         harness.run();
         harness.hover_at(from + egui::vec2(0.0, 6.0));
@@ -21694,6 +24496,52 @@ mod composition_menu_tests {
         harness.run();
         harness.run();
         assert_eq!(order(harness.state(), scene), vec![front, back, middle]);
+    }
+
+    #[test]
+    fn the_layer_list_shows_the_front_layer_in_the_top_row() {
+        use egui_kittest::kittest::Queryable;
+
+        let (app, scene, [back, middle, front]) = app_with_layers();
+        let mut harness = composition_harness(app);
+        let front_rect = harness.root().get_by_label_contains("Front · Text").rect();
+        let middle_rect = harness
+            .root()
+            .get_by_label_contains("Middle · Image")
+            .rect();
+        let back_rect = harness.root().get_by_label_contains("Back · Color").rect();
+        assert!(
+            front_rect.top() < middle_rect.top() && middle_rect.top() < back_rect.top(),
+            "top row must be the front layer, then middle, then back"
+        );
+        assert_eq!(order(harness.state(), scene), vec![back, middle, front]);
+
+        // The order buttons change both the list and the paint order.
+        harness.root().get_by_label_contains("Back · Color").click();
+        harness.run();
+        harness.root().get_by_label("Bring forward").click();
+        harness.run();
+        harness.run();
+        assert_eq!(order(harness.state(), scene), vec![middle, back, front]);
+        let front_rect = harness.root().get_by_label_contains("Front ·").rect();
+        let back_rect = harness.root().get_by_label_contains("Back ·").rect();
+        let middle_rect = harness.root().get_by_label_contains("Middle ·").rect();
+        assert!(
+            front_rect.top() < back_rect.top() && back_rect.top() < middle_rect.top(),
+            "after Bring forward, Back must sit directly below Front"
+        );
+
+        // Bring to front moves it to the top row.
+        harness.root().get_by_label("Bring to front").click();
+        harness.run();
+        harness.run();
+        assert_eq!(order(harness.state(), scene), vec![middle, front, back]);
+        let back_rect = harness.root().get_by_label_contains("Back ·").rect();
+        let front_rect = harness.root().get_by_label_contains("Front ·").rect();
+        assert!(
+            back_rect.top() < front_rect.top(),
+            "Back must be the top row after Bring to front"
+        );
     }
 
     #[test]
@@ -22157,6 +25005,274 @@ mod autosave_tests {
 }
 
 #[cfg(test)]
+#[cfg(test)]
+mod scene_surface_tests {
+    use super::*;
+    use egui_kittest::kittest::Queryable;
+
+    /// Two healthy scenes, one scene with no source, and one component scene.
+    fn app_with_scenes() -> (RivuletApp, uuid::Uuid, uuid::Uuid, uuid::Uuid) {
+        let mut app = RivuletApp::default();
+        let game = app.scenes.add(rivulet_core::Scene::new("Game".to_owned()));
+        let logo = app.source_manager.add_source(rivulet_core::Source::new(
+            "Logo".to_owned(),
+            rivulet_core::SourceKind::Image,
+        ));
+        app.source_manager.bind_source(logo, game, None);
+        app.scenes.switch_to(game);
+        let ready = app.scenes.add(rivulet_core::Scene::new("Ready".to_owned()));
+        let cam = app.source_manager.add_source(rivulet_core::Source::new(
+            "Cam".to_owned(),
+            rivulet_core::SourceKind::Image,
+        ));
+        app.source_manager.bind_source(cam, ready, None);
+        let empty = app.scenes.add(rivulet_core::Scene::new("Break".to_owned()));
+        let mut component = rivulet_core::Scene::new("Lower third".to_owned());
+        component.kind = rivulet_core::SceneKind::Component;
+        app.scenes.add(component);
+        (app, game, ready, empty)
+    }
+
+    #[test]
+    fn the_multiview_shows_every_switching_scene_and_marks_the_unready_one() {
+        let (mut app, _, _, _) = app_with_scenes();
+        app.multi_view_enabled = true;
+        let mut harness = egui_kittest::Harness::new_ui_state(
+            |ui, app: &mut RivuletApp| app.draw_multiview_window(ui.ctx()),
+            app,
+        );
+        harness.set_size(egui::vec2(900.0, 600.0));
+        harness.run();
+
+        assert!(harness.query_by_label("Game").is_some());
+        assert!(harness.query_by_label("Ready").is_some());
+        assert!(
+            harness.query_by_label_contains("Break ⚠").is_some(),
+            "a scene with no source is marked in its own label"
+        );
+        assert!(
+            harness.query_by_label_contains("Lower third").is_none(),
+            "a component scene is not a switch target"
+        );
+    }
+
+    #[test]
+    fn a_request_to_switch_a_ready_scene_goes_live_at_once() {
+        let (mut app, game, ready, _) = app_with_scenes();
+
+        app.request_scene_switch(ready);
+
+        assert_eq!(app.scenes.active(), Some(ready));
+        assert!(app.pending_scene_warning.is_none());
+        assert_eq!(app.scenes.active(), Some(ready));
+        assert_ne!(app.scenes.active(), Some(game));
+    }
+
+    #[test]
+    fn a_switch_to_a_scene_with_no_source_asks_first() {
+        let (mut app, game, _, empty) = app_with_scenes();
+
+        app.request_scene_switch(empty);
+
+        assert_eq!(app.scenes.active(), Some(game), "nothing went on air yet");
+        let pending = app.pending_scene_warning.as_ref().expect("the question");
+        assert_eq!(pending.id, empty);
+        assert_eq!(pending.name, "Break");
+        assert_eq!(
+            pending.problems,
+            vec![rivulet_core::SceneProblem::NoSources]
+        );
+    }
+
+    #[test]
+    fn switching_anyway_puts_the_scene_on_air() {
+        let (mut app, game, _, empty) = app_with_scenes();
+        app.request_scene_switch(empty);
+        let mut harness = egui_kittest::Harness::new_ui_state(
+            |ui, app: &mut RivuletApp| app.draw_scene_warning_modal(ui.ctx()),
+            app,
+        );
+        harness.set_size(egui::vec2(800.0, 400.0));
+        harness.run();
+
+        assert!(
+            harness.query_by_label_contains("not ready").is_some(),
+            "the modal names the problem"
+        );
+        harness.get_by_label("Switch anyway").click();
+        harness.run();
+
+        assert_eq!(harness.state().scenes.active(), Some(empty));
+        assert!(harness.state().pending_scene_warning.is_none());
+        assert_ne!(harness.state().scenes.active(), Some(game));
+    }
+
+    #[test]
+    fn cancelling_the_question_leaves_the_scene_on_air() {
+        let (mut app, game, _, empty) = app_with_scenes();
+        app.request_scene_switch(empty);
+        let mut harness = egui_kittest::Harness::new_ui_state(
+            |ui, app: &mut RivuletApp| app.draw_scene_warning_modal(ui.ctx()),
+            app,
+        );
+        harness.set_size(egui::vec2(800.0, 400.0));
+        harness.run();
+
+        harness.get_by_label("Cancel").click();
+        harness.run();
+
+        assert_eq!(harness.state().scenes.active(), Some(game));
+        assert!(harness.state().pending_scene_warning.is_none());
+    }
+
+    #[test]
+    fn a_tile_click_in_studio_mode_only_previews() {
+        let (mut app, game, ready, _) = app_with_scenes();
+        app.studio_mode.set_enabled(true, Some(game));
+
+        app.activate_from_multiview(ready, false);
+
+        assert_eq!(app.studio_mode.preview(), Some(ready));
+        assert_eq!(app.scenes.active(), Some(game));
+    }
+
+    #[test]
+    fn a_tile_double_click_in_studio_mode_takes_the_preview() {
+        let (mut app, game, ready, _) = app_with_scenes();
+        app.studio_mode.set_enabled(true, Some(game));
+
+        app.activate_from_multiview(ready, true);
+
+        assert_eq!(app.scenes.active(), Some(ready));
+        assert_eq!(app.studio_mode.program(), Some(ready));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn game_window(id: u64, title: &str) -> rivulet_core::GameWindow {
+        rivulet_core::GameWindow {
+            id,
+            title: title.to_owned(),
+            width: 1920,
+            height: 1080,
+        }
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn a_game_source_previews_the_window_its_device_names() {
+        let (mut app, ..) = app_with_scenes();
+        app.game_windows = vec![game_window(4242, "RDR2")];
+
+        assert_eq!(
+            app.preview_target_for_source(&rivulet_core::SourceKind::GameCapture, "game:4242"),
+            Some(SourcePreviewTarget::Window("RDR2".to_owned()))
+        );
+        assert_eq!(
+            app.preview_target_for_source(
+                &rivulet_core::SourceKind::GameCapture,
+                "game:steam:1174180"
+            ),
+            None,
+            "a catalog entry names no window"
+        );
+        assert_eq!(
+            app.preview_target_for_source(&rivulet_core::SourceKind::GameCapture, ""),
+            None,
+            "a source without a device keeps its layout tile"
+        );
+        assert_eq!(
+            app.preview_target_for_source(&rivulet_core::SourceKind::Webcam, "camera:/dev/video0"),
+            None,
+            "a camera is not previewed through the window capture"
+        );
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn the_active_scene_names_the_capture_to_preview() {
+        let (mut app, game, ..) = app_with_scenes();
+        app.game_windows = vec![game_window(7, "RDR2")];
+        let source =
+            rivulet_core::Source::new("RDR2".to_owned(), rivulet_core::SourceKind::GameCapture)
+                .with_device_id("game:7");
+        let source_id = app.source_manager.add_source(source);
+        app.source_manager.bind_source(source_id, game, None);
+        app.scenes.switch_to(game);
+
+        assert_eq!(
+            app.scene_preview_target(),
+            Some(SourcePreviewTarget::Window("RDR2".to_owned()))
+        );
+
+        app.source_manager.set_visibility(source_id, game, false);
+
+        assert_eq!(
+            app.scene_preview_target(),
+            None,
+            "a hidden layer does not start a capture"
+        );
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn a_recording_films_the_window_the_scene_names() {
+        let (mut app, game, ..) = app_with_scenes();
+        app.game_windows = vec![game_window(7, "RDR2"), game_window(9, "Record pick")];
+        app.selected_game_window_idx = Some(1);
+        let source =
+            rivulet_core::Source::new("RDR2".to_owned(), rivulet_core::SourceKind::GameCapture)
+                .with_device_id("game:7");
+        let source_id = app.source_manager.add_source(source);
+        app.source_manager.bind_source(source_id, game, None);
+        app.scenes.switch_to(game);
+
+        let window = app
+            .recording_game_window()
+            .expect("the scene names a window");
+        assert_eq!(window.id, 7, "the scene's window wins over the Record pick");
+        assert_eq!(
+            app.scene_preview_target(),
+            Some(SourcePreviewTarget::Window("RDR2".to_owned())),
+            "the preview and the recording name the same window"
+        );
+
+        // A source without a device leaves the Record view's pick in charge.
+        app.source_manager.set_device_id(source_id, "");
+        let window = app
+            .recording_game_window()
+            .expect("the Record pick is the fallback");
+        assert_eq!(window.id, 9);
+        assert_eq!(app.scene_preview_target(), None);
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn a_capture_layer_without_a_device_falls_back_to_the_record_pick() {
+        let (mut app, game, ..) = app_with_scenes();
+        let source =
+            rivulet_core::Source::new("RDR2".to_owned(), rivulet_core::SourceKind::GameCapture);
+        let source_id = app.source_manager.add_source(source);
+        app.source_manager.bind_source(source_id, game, None);
+        app.scenes.switch_to(game);
+
+        assert_eq!(app.scene_preview_target(), None);
+        app.use_game_capture = true;
+        assert_eq!(app.record_preview_target(), None);
+    }
+
+    #[test]
+    fn the_picture_of_an_empty_scene_has_no_layer() {
+        let (app, _, _, empty) = app_with_scenes();
+        let scene = app.scenes.get(empty).expect("the scene exists");
+
+        let tile = rivulet_core::SceneTile::of_scene(scene, &app.source_manager);
+
+        assert!(tile.layers.is_empty());
+        assert!(!tile.is_ready());
+    }
+}
+
+#[cfg(test)]
 mod stats_tests {
     use super::*;
     use rivulet_core::{RecordingMetrics, StreamStats};
@@ -22428,5 +25544,345 @@ mod obs_merge_gui_tests {
             "apply merged, got {names:?}"
         );
         assert_eq!(harness.state().scenes.collection(), "Default");
+    }
+
+    // ── Re-reading the imported file (#367) ─────────────────────────────
+
+    /// The collection at import time.
+    const IMPORTED: &str = r#"{
+        "name": "OBS",
+        "current_scene": "Main",
+        "scene_order": [{"name": "Main"}],
+        "sources": [
+            {"id": "scene", "name": "Main", "settings": {"items": [{"name": "Logo"}]}},
+            {"id": "image_source", "name": "Logo", "settings": {}}
+        ]
+    }"#;
+
+    /// The same file after a session in OBS: a new scene and a renamed image.
+    const CHANGED: &str = r#"{
+        "name": "OBS main",
+        "current_scene": "Main",
+        "scene_order": [{"name": "Main"}, {"name": "Intro"}],
+        "sources": [
+            {"id": "scene", "name": "Main", "settings": {"items": [{"name": "Logo Big"}]}},
+            {"id": "scene", "name": "Intro", "settings": {"items": [{"name": "Logo Big"}]}},
+            {"id": "image_source", "name": "Logo Big", "settings": {}}
+        ]
+    }"#;
+
+    fn write_recheck_fixture(name: &str, json: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "rivulet_obs_recheck_{}_{name}.json",
+            std::process::id()
+        ));
+        std::fs::write(&path, json).expect("write the OBS fixture");
+        path
+    }
+
+    /// Import a fixture through the ordinary path, the way the modal does.
+    fn app_with_import(name: &str, json: &str) -> (RivuletApp, std::path::PathBuf) {
+        let mut app = RivuletApp::default();
+        let path = write_recheck_fixture(name, json);
+        app.stage_obs_import(&path);
+        let pending = app.pending_obs_import.clone().expect("staged import");
+        app.apply_obs_import(pending.import, pending.path);
+        (app, path)
+    }
+
+    #[test]
+    fn an_applied_import_remembers_the_file_and_what_it_delivered() {
+        let (app, path) = app_with_import("record", IMPORTED);
+
+        let record = app.last_obs_import.as_ref().expect("the record is kept");
+        assert_eq!(record.path, path);
+        assert_eq!(record.collection, "OBS");
+        assert_eq!(record.scenes, vec!["Main"]);
+        assert_eq!(record.sources, vec!["Logo"]);
+    }
+
+    #[test]
+    fn a_merge_also_remembers_the_file() {
+        let (mut app, _, _) = app_with_live_collection();
+        let path = write_recheck_fixture("merge_record", IMPORTED);
+        app.stage_obs_import(&path);
+        let pending = app.pending_obs_import.clone().expect("staged import");
+        app.merge_obs_import(pending.import, pending.path);
+
+        assert!(
+            app.last_obs_import.is_some(),
+            "a merge imports the same file, so the re-read must work for it too"
+        );
+    }
+
+    #[test]
+    fn the_recheck_names_what_changed_in_the_file() {
+        use egui_kittest::kittest::Queryable;
+
+        let (mut app, path) = app_with_import("changed", IMPORTED);
+        std::fs::write(&path, CHANGED).expect("edit the collection file");
+        app.check_obs_import_file();
+
+        let pending = app
+            .obs_recheck
+            .clone()
+            .expect("the re-read opens the report");
+        assert_eq!(pending.diff.scenes_added, vec!["Intro"]);
+        assert_eq!(pending.diff.sources_added, vec!["Logo Big"]);
+        assert_eq!(pending.diff.sources_removed, vec!["Logo"]);
+
+        let scenes_added = app.tr("obs_recheck_scenes_added").to_owned();
+        let mut harness = egui_kittest::Harness::new_ui_state(
+            |ui: &mut egui::Ui, app: &mut RivuletApp| {
+                let ctx = ui.ctx().clone();
+                app.draw_obs_recheck_modal(&ctx);
+            },
+            app,
+        );
+        harness.set_size(egui::vec2(900.0, 700.0));
+        harness.run();
+
+        assert!(
+            harness.root().query_by_label(&scenes_added).is_some(),
+            "the modal groups the added scene under its heading"
+        );
+        assert!(
+            harness.root().query_by_label_contains("Intro").is_some(),
+            "the added scene is named"
+        );
+    }
+
+    #[test]
+    fn an_unchanged_file_says_so() {
+        let (mut app, _) = app_with_import("same", IMPORTED);
+
+        app.check_obs_import_file();
+
+        let pending = app
+            .obs_recheck
+            .clone()
+            .expect("the re-read opens the report");
+        assert!(
+            pending.diff.is_empty(),
+            "re-reading the same bytes must report no change"
+        );
+    }
+
+    #[test]
+    fn import_again_stages_the_file_in_the_ordinary_modal() {
+        use egui_kittest::kittest::Queryable;
+
+        let (mut app, path) = app_with_import("again", IMPORTED);
+        std::fs::write(&path, CHANGED).expect("edit the collection file");
+        app.check_obs_import_file();
+        let import_label = app.tr("obs_recheck_import").to_owned();
+
+        let mut harness = egui_kittest::Harness::new_ui_state(
+            |ui: &mut egui::Ui, app: &mut RivuletApp| {
+                let ctx = ui.ctx().clone();
+                app.draw_obs_recheck_modal(&ctx);
+            },
+            app,
+        );
+        harness.set_size(egui::vec2(900.0, 700.0));
+        harness.run();
+        harness.root().get_by_label(&import_label).click();
+        harness.run();
+
+        let state = harness.state();
+        assert!(state.obs_recheck.is_none(), "the report closes");
+        let pending = state
+            .pending_obs_import
+            .as_ref()
+            .expect("the file is staged for the usual Replace/Merge choice");
+        assert_eq!(pending.path, path);
+        assert!(!state.obs_import_merge, "staging starts in replace mode");
+    }
+
+    #[test]
+    fn a_deleted_file_reports_through_the_status_line() {
+        let (mut app, path) = app_with_import("deleted", IMPORTED);
+        std::fs::remove_file(&path).expect("remove the collection file");
+
+        app.check_obs_import_file();
+
+        assert!(app.obs_recheck.is_none(), "there is nothing to report");
+        let status = app.scene_status.clone().expect("the failure is named");
+        assert!(
+            status.contains(&path.display().to_string()),
+            "the status must name the file that could not be read: {status}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod recording_readback_tests {
+    use super::*;
+
+    fn check(
+        video: usize,
+        audio: usize,
+        seconds: f64,
+    ) -> Result<rivulet_core::RecordingCheck, String> {
+        Ok(rivulet_core::RecordingCheck {
+            video_streams: video,
+            audio_streams: audio,
+            duration_seconds: Some(seconds),
+        })
+    }
+
+    fn unknown_duration(
+        video: usize,
+        audio: usize,
+    ) -> Result<rivulet_core::RecordingCheck, String> {
+        Ok(rivulet_core::RecordingCheck {
+            video_streams: video,
+            audio_streams: audio,
+            duration_seconds: None,
+        })
+    }
+
+    #[test]
+    fn a_peak_is_the_loudest_sample_and_never_above_full_scale() {
+        assert_eq!(audio_peak_of(&[]), 0.0, "an empty frame is silent");
+        assert_eq!(audio_peak_of(&[0.0, -0.25, 0.5, -0.125]), 0.5);
+        assert_eq!(
+            audio_peak_of(&[0.0, -2.5]),
+            1.0,
+            "a clipped sample reads as full scale, not above it"
+        );
+    }
+
+    #[test]
+    fn a_meter_follows_a_peak_and_falls_after_it() {
+        assert_eq!(meter_level(0.0, 0.8), 0.8, "a new peak sets the bar");
+        let fallen = meter_level(0.8, 0.0);
+        assert!(
+            fallen < 0.8 && fallen > 0.0,
+            "a silent frame decays: {fallen}"
+        );
+        assert!(
+            meter_level(0.8, 0.6) > 0.6,
+            "a decay that is still above the new peak wins"
+        );
+        assert!(
+            (meter_level(0.2, 0.0) - 0.172).abs() < 0.001,
+            "the decay step is fixed"
+        );
+    }
+
+    #[test]
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    fn a_removed_source_leaves_no_meter_state_behind() {
+        let mut app = RivuletApp::default();
+        let kept = AudioSource::output_device("Game", "wasapi-out:{0.0.0.00000000}.{abc}");
+        let gone = AudioSource::output_device("Gone", "wasapi-out:{0.0.0.00000000}.{def}");
+        app.audio_sources = vec![kept.clone(), gone.clone()];
+        let _ = app.audio_source_peak_slot(kept.id);
+        let _ = app.audio_source_peak_slot(gone.id);
+        assert_eq!(app.source_levels.len(), 2, "both sources have a meter");
+
+        app.audio_sources.retain(|source| source.id == kept.id);
+        app.sync_audio_routing();
+
+        assert_eq!(
+            app.source_levels.len(),
+            1,
+            "the removed source leaves no meter state behind"
+        );
+        assert!(app.source_levels.contains_key(&kept.id));
+    }
+
+    #[test]
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    fn a_session_without_audio_names_it_before_the_take() {
+        let warning = session_audio_warning(Locale::En, &[]);
+        assert!(
+            warning
+                .as_deref()
+                .is_some_and(|text| text.contains("no audio source")),
+            "an empty session warns before the take: {warning:?}"
+        );
+        let source = AudioSource::output_device("Game", "wasapi-out:{0.0.0.00000000}.{abc}");
+        assert!(
+            session_audio_warning(Locale::En, std::slice::from_ref(&source)).is_none(),
+            "a routed source needs no warning"
+        );
+        let german = session_audio_warning(Locale::De, &[]);
+        assert!(
+            german
+                .as_deref()
+                .is_some_and(|text| text.contains("keine Tonquelle")),
+            "the German warning is translated: {german:?}"
+        );
+    }
+
+    #[test]
+    fn a_dropped_frame_note_names_the_count() {
+        let note = dropped_note(Locale::En, 123);
+        assert!(note.contains("123"), "the count is named: {note}");
+        let german = dropped_note(Locale::De, 7);
+        assert!(
+            german.contains('7') && german.contains("verworfen"),
+            "the German note is translated: {german}"
+        );
+    }
+
+    #[test]
+    fn the_status_line_names_what_the_file_holds() {
+        let ok = recording_check_text(Locale::En, check(1, 1, 12.25));
+        assert!(ok.contains("12.2"), "the duration is named: {ok}");
+        assert!(
+            ok.contains("video and audio"),
+            "both streams are named: {ok}"
+        );
+
+        let video_only = recording_check_text(Locale::En, check(1, 0, 5.0));
+        assert!(
+            video_only.contains("video only"),
+            "a file without sound says so: {video_only}"
+        );
+
+        let no_video = recording_check_text(Locale::En, check(0, 1, 5.0));
+        assert!(
+            no_video.contains("no video track"),
+            "a file without picture says so: {no_video}"
+        );
+
+        let unknown = recording_check_text(Locale::En, unknown_duration(1, 1));
+        assert!(
+            unknown.contains("duration not reported") && !unknown.contains("0.0s"),
+            "a container without a duration says so instead of 0.0s: {unknown}"
+        );
+
+        let unknown_video_only = recording_check_text(Locale::En, unknown_duration(1, 0));
+        assert!(
+            unknown_video_only.contains("video only") && !unknown_video_only.contains("0.0s"),
+            "the missing track still reaches the status: {unknown_video_only}"
+        );
+
+        let zero = recording_check_text(Locale::En, check(1, 1, 0.0));
+        assert!(
+            zero.contains("duration not reported"),
+            "a zero duration is no duration: {zero}"
+        );
+
+        let german_unknown = recording_check_text(Locale::De, unknown_duration(1, 1));
+        assert!(
+            german_unknown.contains("Dauer unbekannt") && !german_unknown.contains("0.0s"),
+            "the German status is translated: {german_unknown}"
+        );
+
+        let failed = recording_check_text(Locale::En, Err("Invalid mdhd time scale 0".to_string()));
+        assert!(
+            failed.contains("Invalid mdhd time scale 0"),
+            "the reason reaches the status: {failed}"
+        );
+
+        let german = recording_check_text(Locale::De, Err("defekt".to_string()));
+        assert!(
+            german.contains("nicht lesbar") && german.contains("defekt"),
+            "the German status is translated: {german}"
+        );
     }
 }

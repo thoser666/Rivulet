@@ -181,6 +181,18 @@ impl RivuletApp {
             if obs_import.clicked() {
                 self.import_obs_collection();
             }
+            // Only meaningful once a collection was imported: it reads the
+            // same file again and reports what changed in OBS since then.
+            let obs_recheck = ui
+                .add_enabled(
+                    self.last_obs_import.is_some(),
+                    egui::Button::new(self.tr("scenes_obs_recheck")),
+                )
+                .on_hover_text(self.tr("scenes_obs_recheck_hint"));
+            theme::paint_interaction_stroke(ui, &obs_recheck);
+            if obs_recheck.clicked() {
+                self.check_obs_import_file();
+            }
         });
         ui.label(format!(
             "{} / {}",
@@ -366,12 +378,16 @@ impl RivuletApp {
             self.scenes.collection(),
             self.scenes.profile(),
         );
-        // Attach native browser pixels (if the browser source has produced a
-        // frame) so exported snapshots render real content for Browser layers.
-        snapshot.attach_frames(&|_source_id| {
-            self.browser_source.latest_frame().and_then(|frame| {
-                rivulet_core::SnapshotFrame::new(frame.width, frame.height, frame.rgba.clone())
-            })
+        // Attach native browser pixels per source, so exported snapshots render
+        // each browser layer from its own source's newest frame.
+        snapshot.attach_frames(&|source_id| {
+            let frame = self
+                .source_manager
+                .get_source(source_id)?
+                .browser
+                .as_ref()?
+                .latest_frame()?;
+            rivulet_core::SnapshotFrame::new(frame.width, frame.height, frame.rgba.clone())
         });
         let Some(path) = rfd::FileDialog::new()
             .add_filter("PNG image", &["png"])

@@ -113,24 +113,24 @@ const PINNED_ACTIONS: &[(&str, &str)] = &[
         "stable",
     ),
     (
-        "softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60",
-        "v3.0.5",
+        "softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3",
+        "v3.1.0",
     ),
     (
-        "github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3",
-        "v4.39.6",
+        "github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c",
+        "v4.39.7",
     ),
     (
-        "github/codeql-action/autobuild@819595899d1cfe1cc8699600736abce75d59edb3",
-        "v4.39.6",
+        "github/codeql-action/autobuild@536ab0cf61cdc964bbc218ac93b5274e7c297b2c",
+        "v4.39.7",
     ),
     (
-        "github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3",
-        "v4.39.6",
+        "github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c",
+        "v4.39.7",
     ),
     (
-        "github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3",
-        "v4.39.6",
+        "github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c",
+        "v4.39.7",
     ),
     (
         "actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec",
@@ -1247,7 +1247,7 @@ fn m6_audio_routing_phase2_gui_surface_is_pinned() {
         "fn draw_audio_source_filter_panel",
         "fn draw_audio_filter_fields",
         "fn audio_routing_badges",
-        "self.engine.set_audio_sources(self.audio_sources.clone())",
+        "self.engine.set_audio_sources(self.engine_audio_sources())",
         "audio_mixer_needs_sync",
         "audio_mixer_filter_source",
     ] {
@@ -1790,9 +1790,10 @@ fn wasmtime_cache_feature_stays_disabled_so_the_zstd_advisories_stay_gone() {
 }
 
 /// The patched bands moved again with the December advisories
-/// (`RUSTSEC-2026-0633` and the rest of the Wasmtime 49 set): the 49 line has no
-/// patched release, and the bands are `>= 50.0.4, < 51.0.0` and `>= 51.0.1`. A
-/// plain minimum comparison would accept 51.0.0, which is still vulnerable,
+/// (`RUSTSEC-2026-0633` and the rest of the Wasmtime 49 set, then
+/// `RUSTSEC-2026-0691` through `-0693`): the 49 line has no patched release,
+/// and the bands are `>= 50.0.4, < 51.0.0` and `>= 51.0.2`. A plain minimum
+/// comparison would accept 51.0.0 and 51.0.1, which are still vulnerable,
 /// which is why the release line is part of the check.
 fn wasmtime_version_is_patched(version: &str) -> bool {
     let mut parts = version.split('.').map(|part| part.parse::<u64>().ok());
@@ -1803,7 +1804,7 @@ fn wasmtime_version_is_patched(version: &str) -> bool {
     match major {
         0..=49 => false,
         50 => (minor, patch) >= (0, 4),
-        51 => (minor, patch) >= (0, 1),
+        51 => (minor, patch) >= (0, 2),
         _ => true,
     }
 }
@@ -1817,8 +1818,9 @@ fn wasmtime_stays_on_a_patched_release_for_the_2026_advisories() {
     // `Security` check failed on every commit until the workspace moved to the
     // patched release, then 49.0.7. On 2026-12-04/05 RustSec published fourteen
     // more against 49.0.7 and left the 49 line without a patched release, so the
-    // workspace moved to 51.0.1 (bands `>= 50.0.4` and `>= 51.0.1`). The
-    // manifest requirement is raised too, but a caret range cannot express which
+    // workspace moved to 51.0.1 (bands `>= 50.0.4` and `>= 51.0.1`), and on
+    // 2026-12-17 three advisories against 51.0.1 moved the 51 line to 51.0.2.
+    // The manifest requirement is raised too, but a caret range cannot express which
     // releases are excluded, so this
     // guard still pins the patched bands for the advised pair in both lockfiles
     // (the workspace one and the fuzz one, which is a separate workspace and
@@ -1839,15 +1841,15 @@ fn wasmtime_stays_on_a_patched_release_for_the_2026_advisories() {
                 wasmtime_version_is_patched(version),
                 "{lockfile} locks {crate_name} {version}, which is outside the patched \
                  bands for the 2026 advisories (`>= 50.0.4, < 51.0.0` \
-                 or `>= 51.0.1`); bump it instead of ignoring the advisories"
+                 or `>= 51.0.2`); bump it instead of ignoring the advisories"
             );
         }
     }
 
     // The band logic is exercised directly as well, so a future refactor cannot
-    // quietly turn it back into a plain minimum: 51.0.0 sits above the patched
-    // 50 line and still carries the December advisories, and the 49 line has no
-    // patched release at all.
+    // quietly turn it back into a plain minimum: 51.0.0 and 51.0.1 sit above
+    // the patched 50 line and still carry the December advisories, and the 49
+    // line has no patched release at all.
     for (version, patched) in [
         ("49.0.4", false),
         ("49.0.5", false),
@@ -1858,7 +1860,8 @@ fn wasmtime_stays_on_a_patched_release_for_the_2026_advisories() {
         ("50.0.4", true),
         ("50.9.9", true),
         ("51.0.0", false),
-        ("51.0.1", true),
+        ("51.0.1", false),
+        ("51.0.2", true),
         ("52.0.0", true),
     ] {
         assert_eq!(
@@ -1880,6 +1883,9 @@ fn wasmtime_stays_on_a_patched_release_for_the_2026_advisories() {
         "RUSTSEC-2026-0566",
         "RUSTSEC-2026-0573",
         "RUSTSEC-2026-0587",
+        "RUSTSEC-2026-0691",
+        "RUSTSEC-2026-0692",
+        "RUSTSEC-2026-0693",
         "wasmtime_stays_on_a_patched_release_for_the_2026_advisories",
     ] {
         assert!(
@@ -3256,7 +3262,7 @@ fn code_signing_automation_is_wired_up() {
         );
     }
     assert!(
-        build.contains("signpath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b"),
+        build.contains("signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb"),
         "build-package.yml must pin the SignPath action to the reviewed SHA"
     );
     assert!(
@@ -3292,7 +3298,7 @@ fn code_signing_automation_is_wired_up() {
 
     let signpath_check = read("scripts/test-signpath-config.py");
     assert!(
-        signpath_check.contains("a2c5b60d9c75f073142b653c354b632eedce097b")
+        signpath_check.contains("f6fab66967157cd0cb21458b70a4dcf0d0c273eb")
             && signpath_check.contains("signpath_enabled")
             && signpath_check.contains("--self-test"),
         "test-signpath-config.py must pin the action SHA and offer --self-test"
@@ -12058,11 +12064,18 @@ fn live_scene_composition_reaches_the_output() {
             continue;
         }
         pushes += 1;
-        let start = index.saturating_sub(20);
+        let start = index.saturating_sub(30);
+        // Composition happens right here for the UI-thread drains, or on the
+        // capture worker, whose frame the UI only hands to the encoder to start
+        // the pipeline.
+        let composed_nearby = lines[start..index]
+            .iter()
+            .any(|line| line.contains("compose_output_frame("));
+        let from_capture_worker = lines[start..index]
+            .iter()
+            .any(|line| line.contains("game_feed.as_mut()"));
         assert!(
-            lines[start..index]
-                .iter()
-                .any(|line| line.contains("compose_output_frame(")),
+            composed_nearby || from_capture_worker,
             "a capture frame reaches the encoder without composition at app.rs:{}",
             index + 1
         );
@@ -12132,6 +12145,14 @@ fn scene_to_stream_tutorial_connects_scene_authoring_to_the_output() {
         ("scenes_add", "Szene hinzufügen"),
         ("composition_add_source", "Quelle hinzufügen"),
         ("composition_layers", "Ebenen"),
+        (
+            "composition_layers_hint",
+            "Die oberste Zeile ist die vordere Ebene.",
+        ),
+        ("composition_menu_back", "Ganz nach hinten"),
+        ("composition_lower", "Nach hinten"),
+        ("composition_raise", "Nach vorne"),
+        ("composition_menu_front", "Ganz nach vorn"),
         ("composition_delete_source", "Quelle löschen"),
         ("scenes_save_snapshot", "Szenen-Snapshot speichern"),
         (

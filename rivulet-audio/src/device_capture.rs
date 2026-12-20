@@ -261,11 +261,30 @@ impl AudioDeviceCapture {
     /// Output targets open the endpoint in shared-mode loopback; input
     /// targets open it as a plain capture client.
     pub fn start_for_target(target: &DeviceTarget, on_frame: AudioFrameCallback) -> Result<Self> {
+        // A persisted source can outlive its endpoint: the capture thread
+        // would fail only after `start` returned `Ok`, so the caller could not
+        // tell a dead source from a quiet one. Probe here instead.
+        Self::probe_target(target)?;
         let (endpoint_id, is_output) = resolve_target(target)?;
         if endpoint_id.is_empty() {
             bail!("empty WASAPI endpoint id");
         }
         Self::start(endpoint_id, is_output, on_frame)
+    }
+
+    /// Check that the target's endpoint opens, without capturing.
+    ///
+    /// Returns an error when the endpoint id is unknown (`GetDevice` fails) or
+    /// its audio client cannot be activated. A caller that gets an error can
+    /// keep the source out of the running mix: an audio branch that never
+    /// receives a frame makes the muxer write a track without a sample
+    /// description, and the recording is unreadable.
+    pub fn probe_target(target: &DeviceTarget) -> Result<()> {
+        let (endpoint_id, _is_output) = resolve_target(target)?;
+        if endpoint_id.is_empty() {
+            bail!("empty WASAPI endpoint id");
+        }
+        open_endpoint_client(&endpoint_id).map(|_| ())
     }
 
     /// Start capturing the endpoint `endpoint_id` (loopback when

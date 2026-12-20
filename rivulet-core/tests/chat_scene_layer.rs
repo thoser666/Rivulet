@@ -92,7 +92,7 @@ fn a_chat_layer_lands_in_the_composed_frame() {
         "Default",
         "Default",
         None,
-        None,
+        &std::collections::HashMap::new(),
         Some(&overlay),
     )
     .expect("the scene has a picture layer");
@@ -146,8 +146,15 @@ fn a_chat_layer_without_a_rendered_frame_keeps_its_tile() {
     // frame yet (an empty dock, a closed worker): the layer falls back to the
     // same stable tile the editor paints.
     let (scene, sources) = scene_with_chat_layer();
-    let composed = compose_scene(&scene, &sources, "Default", "Default", None, None)
-        .expect("the scene has a picture layer");
+    let composed = compose_scene(
+        &scene,
+        &sources,
+        "Default",
+        "Default",
+        None,
+        &std::collections::HashMap::new(),
+    )
+    .expect("the scene has a picture layer");
     assert_eq!(
         pixel(
             &composed.rgba,
@@ -182,7 +189,7 @@ fn an_empty_chat_still_composes_a_visible_panel() {
         "Default",
         "Default",
         None,
-        None,
+        &std::collections::HashMap::new(),
         Some(&overlay),
     )
     .expect("the scene has a picture layer");
