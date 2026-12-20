@@ -113,24 +113,24 @@ const PINNED_ACTIONS: &[(&str, &str)] = &[
         "stable",
     ),
     (
-        "softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60",
-        "v3.0.5",
+        "softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3",
+        "v3.1.0",
     ),
     (
-        "github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3",
-        "v4.39.6",
+        "github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c",
+        "v4.39.7",
     ),
     (
-        "github/codeql-action/autobuild@819595899d1cfe1cc8699600736abce75d59edb3",
-        "v4.39.6",
+        "github/codeql-action/autobuild@536ab0cf61cdc964bbc218ac93b5274e7c297b2c",
+        "v4.39.7",
     ),
     (
-        "github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3",
-        "v4.39.6",
+        "github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c",
+        "v4.39.7",
     ),
     (
-        "github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3",
-        "v4.39.6",
+        "github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c",
+        "v4.39.7",
     ),
     (
         "actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec",
@@ -3256,7 +3256,7 @@ fn code_signing_automation_is_wired_up() {
         );
     }
     assert!(
-        build.contains("signpath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b"),
+        build.contains("signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb"),
         "build-package.yml must pin the SignPath action to the reviewed SHA"
     );
     assert!(
@@ -3292,7 +3292,7 @@ fn code_signing_automation_is_wired_up() {
 
     let signpath_check = read("scripts/test-signpath-config.py");
     assert!(
-        signpath_check.contains("a2c5b60d9c75f073142b653c354b632eedce097b")
+        signpath_check.contains("f6fab66967157cd0cb21458b70a4dcf0d0c273eb")
             && signpath_check.contains("signpath_enabled")
             && signpath_check.contains("--self-test"),
         "test-signpath-config.py must pin the action SHA and offer --self-test"
