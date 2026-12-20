@@ -254,8 +254,13 @@ release channel only describes *how* the tag is built and published.
 
 The core concept of OBS: scenes, sources, and transitions. Core scene
 organisation, collections/profiles, duplication, and source transforms are now
-implemented. Remaining M2 work is focused on composition UX, transitions,
-and multi-view/projectors. Studio Mode is now implemented with separate Preview/Program roles and a transition-aware Take action.
+implemented. M2 follow-up work is focused on composition UX and transitions
+(stinger, luma-wipe and slide transitions remain open in
+[#485](https://github.com/thoser666/Rivulet/issues/485)). Studio Mode is
+implemented with separate Preview/Program roles and a transition-aware Take
+action, and [#488](https://github.com/thoser666/Rivulet/pull/488) added the
+persisted multi-view scene grid; native fullscreen projector routing remains a
+platform follow-up.
 
 **Priority for gaming streamers:**
 
@@ -299,7 +304,7 @@ and multi-view/projectors. Studio Mode is now implemented with separate Preview/
 - [x] **Scene overlays** — optional text overlay with localized controls in the Scenes view; image/PiP overlays remain follow-up work
 - [x] **Chroma key / green screen** — per-source enablement and similarity/smoothness controls; renderer-specific activation remains documented as a follow-up
 - [x] **Studio mode (preview/program)** — separate Preview and Program scene roles with a Take action using Cut/Fade transitions; composition edits target Preview while Program remains live
-- [x] **Multi-view & projectors** — optional scene-grid mode and projector-preview lifecycle controls; native fullscreen second-display routing remains a platform follow-up
+- [x] **Multi-view & projectors** — scene-grid multi-view and scene tiles shipped in [#488](https://github.com/thoser666/Rivulet/pull/488): the Scenes view persists a *Show multi-view scene grid* toggle whose 16:9 tiles preview on click in Studio Mode and take on double click (without Studio Mode a click switches the scene); the projector-preview lifecycle controls remain, while native fullscreen second-display routing remains a platform follow-up
 - [x] **Scene snapshot** — one-click export of the active scene or Studio Mode Preview as a PNG layout snapshot. Visible layers, scene-local transforms, opacity, visibility, z-order, collection, and profile are captured deterministically; native source-pixel rendering remains a follow-up when platform source renderers are connected. *Done: `rivulet-core/src/scene_snapshot.rs` + localized Scenes-view export button; unit tests cover ordering, visibility, dimensions, and alpha blending.*
 - [x] **Live scene composition** — the active scene is composited into the frames that reach recording and streaming (toggle in the Scenes and Live views, on by default). Screen, game, webcam and browser layers carry real pixels; image/text/media/color/audio layers keep their layout tile until their renderers land (#217). *Done: `rivulet-core/src/live_compositor.rs`, axis-aligned fast path in `scene_snapshot.rs`, `submit_output_frame` in the GUI, DE/EN i18n, docs and a `ci_pinning` guard.* Tutorial: [`docs/scene-to-stream-tutorial.md`](docs/scene-to-stream-tutorial.md).
 
@@ -404,6 +409,8 @@ must not be implied by beta parity.
 - [x] **Multi-track audio routing** — capture individual app audio streams (game, Spotify, Discord) as separate named sources with independent filters and volume; route each source independently to Record and/or Stream outputs via a checkbox matrix; persists across restarts with i18n (EN+DE); per-platform capture: WASAPI per-app (Windows), PipeWire/PulseAudio per-app (Linux), system loopback fallback (macOS) — **engine core + GUI mixer + Windows WASAPI, Linux PipeWire and macOS system-loopback fallback per-app capture implemented (Phases 1–5, issue [#154](https://github.com/thoser666/Rivulet/issues/154))**: source/routing/filter types, per-source engine API with live volume/mute, versioned `audio_routing_v1` persistence, routing-aware pipelines for record (per-source tracks), stream (mixed FLV track), and dual output, the Mixer-view routing matrix with per-source filter panel, shared inline mixers in the Record/Stream views, the Windows process-loopback backend and the Linux PipeWire backend (capture stream targeted at the app's sink-input node) with a unified process/node picker, and the macOS fallback (the system loopback mix delivered to every routed Application source, with a Mixer hint about the sharing semantics); resource budget verified with 6 routed sources + full filter chains (push p99 ≤ 60 µs, CPU delta ≈ 0, memory growth ≤ 3.2 MiB — [`docs/m6-audio-resource-report.md`](docs/m6-audio-resource-report.md)); all quality-gate criteria checked; see [`docs/m6-audio-routing.md`](docs/m6-audio-routing.md); **per-track buses (issue [#242](https://github.com/thoser666/Rivulet/issues/242))**: OBS-style track model — up to 6 independently editable mixing buses (master gain/mute applied live without restart), per-source track membership, a streaming send-track selection, one AAC track per member bus in every container (MP4/MKV/MOV/TS, including the crash-safe remux), and the dedicated `audio_tracks_v1` persistence
 - [x] **Mobile & HTTP remote companion** — drive scenes, record, and stream from the phone or a browser on the LAN, building on the shipped obs-websocket v5 server (M5) with optional auth; self-contained mobile page (no CDN) served over HTTP with explicit LAN bind, LAN-requires-password policy, and a permission gate for remote stream start/stop (see [`docs/remote-companion.md`](docs/remote-companion.md))
 
+**Accepted follow-up:** [Advanced Audio Properties (#486)](https://github.com/thoser666/Rivulet/issues/486) — sync offset, per-source monitoring, pan and an ordered filter-chain UI; tracked in [`docs/obs-vision-roadmap.md`](docs/obs-vision-roadmap.md).
+
 **Goal:** The creator workflows that make a streamer choose Rivulet — clips appear when chat pops off, the stream reaches every platform at once, and the setup is controllable from the couch.
 
 ---
@@ -475,7 +482,7 @@ must not be implied by beta parity.
 
 ### ⚡ M9 – Modern Architecture
 
-**Status: Planned** — workstream issues opened: [#360](https://github.com/thoser666/Rivulet/issues/360) (WebGPU renderer), [#361](https://github.com/thoser666/Rivulet/issues/361) (compute filters), [#362](https://github.com/thoser666/Rivulet/issues/362) (zero-copy capture), [#363](https://github.com/thoser666/Rivulet/issues/363) (resource metrics), [#364](https://github.com/thoser666/Rivulet/issues/364) (egui foundation). Scene-management follow-ups: [#366](https://github.com/thoser666/Rivulet/issues/366) (multi-select and bulk move), [#367](https://github.com/thoser666/Rivulet/issues/367) (OBS collection import), [#368](https://github.com/thoser666/Rivulet/issues/368) (per-folder default transition).
+**Status: Planned** — workstream issues opened: [#360](https://github.com/thoser666/Rivulet/issues/360) (WebGPU renderer), [#361](https://github.com/thoser666/Rivulet/issues/361) (compute filters), [#362](https://github.com/thoser666/Rivulet/issues/362) (zero-copy capture), [#363](https://github.com/thoser666/Rivulet/issues/363) (resource metrics), [#364](https://github.com/thoser666/Rivulet/issues/364) (egui foundation). Scene-management follow-ups: [#366](https://github.com/thoser666/Rivulet/issues/366) (multi-select and bulk move), [#367](https://github.com/thoser666/Rivulet/issues/367) (OBS collection import), [#368](https://github.com/thoser666/Rivulet/issues/368) (per-folder default transition); accepted OBS-import follow-up: [#461](https://github.com/thoser666/Rivulet/issues/461) (placeholder sources for unsupported OBS source types).
 
 *Differentiation pillar #3: a modern render path from the ground up instead of OpenGL/D3D legacy.*
 
@@ -575,6 +582,7 @@ then adds declarative plugins before considering sandboxed WASM execution.
 
 - [ ] **P1 – Persistable UI layout** — versioned workspace/layout state, safe defaults, migrations, and no secrets or runtime handles.
 - [ ] **P2 – View registry** — stable view IDs for built-in and optional views; navigation, Help, and accessibility derive from the registry.
+- [ ] **Dockable and floating panels with saved layouts** — drag docks to any side or float them, save/switch layouts, and add local-only custom browser docks through `rivulet-browser` ([#484](https://github.com/thoser666/Rivulet/issues/484)); builds on P1 and P2.
 - [ ] **P3 – Declarative UI plugins** — manifest-defined panels, menu items, help pages, enable/disable state, and API compatibility.
 - [ ] **P4 – Permission model** — explicit UI/network/filesystem/capture/audio/secrets capabilities; sensitive permissions denied by default.
 - [ ] **P5 – Isolated plugin execution** — preferably WASM, with timeouts, resource limits, and crash isolation. (The WASM runtime itself shipped early as M5 RFC Phases 1–3 — see the M5 section.)
@@ -596,9 +604,9 @@ then adds declarative plugins before considering sandboxed WASM execution.
 | Image & text sources | Done (S2 + S3 + S4 done) |
 | Browser sources | S5b contract/configuration done + Windows adapter (#227); Linux/macOS follow-up |
 | Audio sources (microphone, per-app, devices) | Done (S8 done) |
-| Scenes & transitions | In progress (scene management, collections/profiles, duplicate scene, Cut/Fade transitions, Studio Mode; stinger/multi-view open, M2) |
+| Scenes & transitions | In progress (scene management, collections/profiles, duplicate scene, Cut/Fade transitions, Studio Mode, scene-grid multi-view (#488); stinger/luma/slide transitions open, #485) |
 | Scene collections & profiles | Partial (named collection/profile context; import/export and per-profile settings open, M2) |
-| Studio mode & multi-view | Partial (Studio Mode done; multi-view/projectors open, M2) |
+| Studio mode & multi-view | Partial (Studio Mode and scene-grid multi-view done (#488); native fullscreen projector routing remains a platform follow-up) |
 | Source transforms & composition | ✅ Done (M2 S1) |
 | Hotkeys (incl. remapping, global) | Done (M5: record/pause/mute/save-replay/scene hotkeys, each rebindable in Settings → Hotkeys and persisted across restarts; OS-registered so bindings keep working while Rivulet is unfocused on Windows, in-app on macOS/Linux — Linux OS-level grab still open, see [`docs/hotkeys.md`](docs/hotkeys.md)) |
 | Source delete hotkey | Done (M5: `delete_source` action with OBS 32.2 parity, rebindable, default `Delete`; deliberately in-app only — never OS-registered, text-input-guarded, locked sources kept — see [`docs/hotkeys.md`](docs/hotkeys.md)) |

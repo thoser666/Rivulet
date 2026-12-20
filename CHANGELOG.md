@@ -1,5 +1,13 @@
 ## [Unreleased]
 
+- docs(readme): **the README and OBS vision roadmap now reflect #488 and the
+  accepted triage points.** Multi-view is described as delivered (persisted
+  scene-grid toggle and scene tiles; click previews in Studio Mode, double
+  click takes, click switches otherwise) with native projector routing left as
+  a platform follow-up. Advanced Audio Properties (#486), OBS placeholder
+  sources (#461), dockable/floating panels with browser docks (#484) and the
+  live translation showcase plugin (#252) move into Approved roadmap
+  candidates with their milestone, status and definition of done.
 - feat(capture): **new camera devices now fall back to a supported frame rate
   (#260).** GStreamer device caps feed `CameraDevice::supported_frame_rates`,
   and `CameraConfig::effective_fps()` keeps a requested rate only when the
