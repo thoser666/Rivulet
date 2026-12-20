@@ -22869,10 +22869,15 @@ type = {{ kind = "ui_panel", entry_point = "plugin.wasm" }}
 
     #[test]
     fn legacy_browser_source_inherits_the_template_once() {
-        let mut app = RivuletApp::default();
-        app.browser_source =
-            rivulet_core::BrowserSource::new("https://legacy.example/overlay", 640, 360)
-                .expect("valid template");
+        let mut app = RivuletApp {
+            browser_source: rivulet_core::BrowserSource::new(
+                "https://legacy.example/overlay",
+                640,
+                360,
+            )
+            .expect("valid template"),
+            ..RivuletApp::default()
+        };
         let scene = rivulet_core::Scene::new("Live".to_string());
         let scene_id = scene.id;
         app.scenes.add(scene);
