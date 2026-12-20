@@ -5,7 +5,7 @@
 //! platform webview (`wry`)
 //! as a [`BrowserSourceBackend`](rivulet_core::browser_source::BrowserSourceBackend), replacing the deterministic
 //! [`SyntheticBrowserBackend`](rivulet_core::browser_source::SyntheticBrowserBackend) from `rivulet-core` where real pixels are
-//! needed. The GUI spawns [`WryBrowserBackend`] on Windows.
+//! needed. The GUI spawns `WryBrowserBackend` on Windows.
 //!
 //! The spike targets Windows (WebView2) first; on other platforms the native
 //! backend does not exist yet and the crate exposes no code, so building the
