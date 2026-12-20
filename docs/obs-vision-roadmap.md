@@ -24,6 +24,10 @@ vision rather than merely copying OBS.
 | Alerts (follows/subs/donations) | Streamer engagement: surface events without coupling to a platform SDK | M5 | **Done** — native event ingestion contract in `rivulet-core::alerts_ingest` (`AlertEvent`/`AlertKind`, `AlertIngest` bounded local queue, Streamlabs donation + Twitch EventSub follow/subscribe/gift/raid parsers, EventSub HMAC-SHA-256 signature verification with pinned test vector) surfaced as localized entries in the chat dock, with an opt-in loopback webhook receiver in `rivulet-core::alerts_webhook` (HTTP/1.1 on `127.0.0.1`, Streamlabs donation + Twitch EventSub routes, HMAC check, bounded bodies, honest status codes) **and** a native outbound EventSub WebSocket transport in `rivulet-core::alerts_eventsub` (`wss://eventsub.wss.twitch.tv/ws` via tungstenite + rustls, four alert subscriptions created against the Helix API, automatic reconnect — forwarder-free for Twitch, no shared secret, no port), honest scope documented (webhook receiver loopback-only by design; public HTTPS webhook delivery still needs a forwarder/HTTPS terminator or tunnel in front — documented follow-up, like OAuth token acquisition for EventSub), redaction/privacy tests (no `Serialize` on events, `Debug` never leaks entry contents, name/message sanitization, secrets never embedded/logged), i18n DE/EN, pinned by `m5_alerts_ingest_is_native_localized_and_pinned` (see `docs/alerts-ingest.md`) |
 | Scene-item copy/paste API | Determinism and embeddability: scriptable scene composition, OBS 32.2 frontend-API parity | M7 | Engine-level duplicate/paste of scene items within and across scenes (deterministic offset placement, source reuse, undo integration), exposed through a scriptable API and covered by deterministic unit tests; no GUI-only coupling |
 | Source delete hotkey | Automation and cross-platform parity: OBS 32.2 added delete-as-hotkey on macOS; the action should exist on every platform | M5 | **Done** — `delete_source` action in the existing hotkey registry, rebindable in Settings → Hotkeys, default `Delete`; in-app-only by design (destructive action, never OS-registered, text-input-guarded, locked sources kept), platform matrix updated honestly, deterministic action-dispatch and lock-guard tests (`docs/hotkeys.md`, tests in `rivulet-gui/src/app.rs`) |
+| Advanced Audio Properties | Direct streamer value and user control: per-source audio offset, monitoring, pan and an ordered filter chain | M6 | **Accepted — implementation ready (M6 follow-up)** — add `AudioAdvanced` (sync offset, monitoring mode, pan/balance), wire offset/monitoring/pan into the pipeline, add the *Advanced audio* dialog with an ordered, editable filter chain, and carry or report the OBS fields on import; i18n EN/DE, `docs/m6-audio-routing.md` and `CHANGELOG.md` updates required — [#486](https://github.com/thoser666/Rivulet/issues/486) |
+| OBS placeholder sources for unsupported source types | Cross-platform parity and honest OBS migration: keep scene layout when a plugin source has no Rivulet counterpart | M9 | **Accepted — ready to schedule (M9 follow-up)** — add a placeholder `SourceKind` carrying the original OBS type, import unknown types as visible placeholders, distinguish them from skipped input in the report, keep transforms/crop/visibility, and update `docs/scene-management.md`, `docs/api-overview.md`, `docs/api-migration.md`, `CHANGELOG.md` and pinning guards — [#461](https://github.com/thoser666/Rivulet/issues/461) |
+| Dockable and floating panels, custom browser docks | Cross-platform parity and extensible UI: saved workspace layouts and local-only browser docks | M11 | **Accepted — planned (M11)** — add the layout model in `rivulet-core` (dock tree, split/tabs, sizes, floating rects), GUI drag-to-dock/float/layout menu, restart persistence with display clamping, and custom browser docks through `rivulet-browser` (local-only, browser-source privacy defaults); overlaps M11 P1/P2 — [#484](https://github.com/thoser666/Rivulet/issues/484) |
+| Live translation showcase plugin | Deterministic, embeddable plugin platform showcase with explicit privacy gates | M11 | **Accepted — planned (M11)** — host-side STT transcript stream feeds a WASM plugin that translates with a capability-gated network import and renders bilingual subtitles burnable into stream and recording; requires `host_transcript_subscribe`, overlay subtitle channel, i18n, docs and `CHANGELOG.md` updates — [#252](https://github.com/thoser666/Rivulet/issues/252) |
 
 ## OBS switcher gaps (not yet scheduled)
 
@@ -36,9 +40,7 @@ has a named milestone, a testable definition of done, and an issue.
 
 | Gap | What an OBS user does today | Rivulet today | Tracking |
 | --- | --- | --- | --- |
-| Dockable and floating panels, custom browser docks | drags a dock to any side or out as a window, saves layouts, adds browser docks | fixed workspaces; only the scene dock collapses; a web page must be a scene source | [#484](https://github.com/thoser666/Rivulet/issues/484) |
 | Transitions beyond Cut and Fade | stingers, luma wipes, slides, a transition per scene, per-source show/hide transitions | `TransitionKind` has `Cut` and `Fade`; folders can override; import reports the collection transition as not carried | [#485](https://github.com/thoser666/Rivulet/issues/485) |
-| Advanced Audio Properties | sync offset, monitoring, pan, and an ordered per-source filter chain | volume, mute, meters and track assignment; no offset, monitoring or pan, and no filter list in the mixer | [#486](https://github.com/thoser666/Rivulet/issues/486) |
 | Statistics dock | dropped frames, render and encode time, bandwidth | **delivered** — a floating dock formats the engine's recording and stream metrics (`docs/statistics.md`) | done |
 | Video filter chain on sources | colour correction, crop/pad, sharpen, LUT, chained and reorderable | chroma key only, configured in the composition panel | engine [#361](https://github.com/thoser666/Rivulet/issues/361), import [#462](https://github.com/thoser666/Rivulet/issues/462) |
 | Source groups in the sources list | groups sources in place and collapses them | OBS groups become folders that hold scenes; the sources list has no nesting | none yet |
@@ -47,12 +49,15 @@ has a named milestone, a testable definition of done, and an issue.
 
 Delivered in the OBS switcher batch: the first-start welcome step, the import
 checklist (the differences as fix hints), the close guard while an output runs
-(`docs/session-safety.md`), autosave with restore after a crash, and the
-statistics dock.
+(`docs/session-safety.md`), autosave with restore after a crash, the
+statistics dock, and scene tiles with the persisted scene-grid multi-view
+([#488](https://github.com/thoser666/Rivulet/pull/488)).
 
-Already covered and deliberately not listed as gaps: multiview and projector
-windows (view toggles), studio mode, undo/redo, global hotkeys, the
-obs-websocket control surface and the OBS collection import itself.
+Already covered and deliberately not listed as gaps: scene-grid multi-view
+([#488](https://github.com/thoser666/Rivulet/pull/488)) and projector previews
+(view toggles; native fullscreen projector routing remains a platform
+follow-up), studio mode, undo/redo, global hotkeys, the obs-websocket control
+surface and the OBS collection import itself.
 
 ## Decision rules
 
