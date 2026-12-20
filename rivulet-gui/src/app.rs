@@ -15623,6 +15623,110 @@ mod tests {
         )
     }
 
+    /// Pseudo-Helix stub for the EventSub GUI test: answers every subscription
+    /// POST with `202 Accepted` immediately. A dead port looks tempting, but
+    /// Windows takes about two seconds per refused loopback connect, so four
+    /// sequential subscription POSTs already burn over eight seconds of the
+    /// test's ten-second wait budget before the queued notification is read.
+    struct EventsubApiStub {
+        addr: std::net::SocketAddr,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for EventsubApiStub {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    fn spawn_eventsub_api_stub() -> EventsubApiStub {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        const RESPONSE: &[u8] =
+            b"HTTP/1.1 202 Accepted\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+
+        /// Drain one request fully before answering: closing while the client
+        /// still writes surfaces as `WSAECONNRESET` on Windows. The accepted
+        /// socket also inherits the listener's non-blocking mode there, so
+        /// restore blocking mode and poll with a read timeout.
+        fn drain_request(stream: &mut std::net::TcpStream) -> bool {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(header_end) = buf
+                    .windows(4)
+                    .position(|window| window == b"\r\n\r\n")
+                    .map(|pos| pos + 4)
+                {
+                    let head = String::from_utf8_lossy(&buf[..header_end]).to_lowercase();
+                    let content_length = head
+                        .lines()
+                        .find_map(|line| {
+                            line.strip_prefix("content-length:")
+                                .and_then(|value| value.trim().parse::<usize>().ok())
+                        })
+                        .unwrap_or(0);
+                    if buf.len() >= header_end + content_length {
+                        return true;
+                    }
+                }
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                match stream.read(&mut chunk) {
+                    Ok(0) => return false,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::WouldBlock
+                                | std::io::ErrorKind::TimedOut
+                                | std::io::ErrorKind::Interrupted
+                        ) => {}
+                    Err(_) => return false,
+                }
+            }
+        }
+
+        let listener =
+            std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind EventSub API stub");
+        let addr = listener.local_addr().expect("EventSub API stub addr");
+        listener
+            .set_nonblocking(true)
+            .expect("EventSub API stub nonblocking");
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let thread = std::thread::Builder::new()
+            .name("test-eventsub-gui-api-stub".into())
+            .spawn(move || {
+                while !thread_stop.load(Ordering::SeqCst) {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    };
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                    if drain_request(&mut stream) {
+                        let _ = stream.write_all(RESPONSE);
+                    }
+                }
+            })
+            .expect("spawn EventSub API stub");
+        EventsubApiStub {
+            addr,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
     #[test]
     fn alerts_eventsub_defaults_to_off_and_empty() {
         let app = RivuletApp::default();
@@ -15723,9 +15827,10 @@ mod tests {
 
     #[test]
     fn alerts_eventsub_starts_and_surfaces_a_follow_notification_in_the_chat_dock() {
-        // Static payloads bound to the local puppet (a real Helix stub is not
-        // needed for the GUI test: subscription POSTs hit api_base, which
-        // points at a dead port, and the worker just counts those failures).
+        // Static payloads bound to the local puppet. The subscriptions POST to
+        // a local stub that accepts them at once: a dead api_base can stall the
+        // worker for about two seconds per refused connect on Windows, which
+        // made this test depend on free machine load.
         const WELCOME: &str = r#"{
             "metadata": {"message_type": "session_welcome"},
             "payload": {"session": {"id": "SES_gui", "keepalive_timeout_seconds": 10}}
@@ -15737,13 +15842,14 @@ mod tests {
                                   "user_name": "Ada", "followed_at": "2026-09-10T00:00:00Z"}}
         }"#;
         let ws_addr = spawn_eventsub_ws_puppet(WELCOME, NOTIFICATION);
+        let api_stub = spawn_eventsub_api_stub();
         let mut app = RivuletApp {
             alerts_eventsub_enabled: true,
             alerts_eventsub_client_id: "test-client".to_owned(),
             alerts_eventsub_token: "test-token".to_owned(),
             alerts_eventsub_broadcaster_id: "123".to_owned(),
             alerts_eventsub_ws_endpoint: format!("ws://{ws_addr}"),
-            alerts_eventsub_api_base: "http://127.0.0.1:9".to_owned(),
+            alerts_eventsub_api_base: format!("http://{}", api_stub.addr),
             ..Default::default()
         };
         app.reconcile_chat();
