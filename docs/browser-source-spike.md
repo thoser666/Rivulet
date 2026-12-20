@@ -169,14 +169,36 @@ A platform adapter can complete S5b when it:
 A proof of concept in `rivulet-browser` (described in `rivulet-browser/src/wry_backend.rs`)
 proves all remaining #215 risk items on Windows:
 
-- **Embedding:** a real WebView2 viewport is created with `wry` 0.57 inside a
-  dedicated `winit` 0.30 event-loop thread. `EventLoop` and `WebView` are
-  `!Send`, so the loop + app are built in the thread and the GUI side only
-  holds an `EventLoopProxy` + HWND. `EventLoopBuilderExtWindows::with_any_thread`
-  is required because the loop does not live on the main thread.
+- **Embedding:** a real WebView2 viewport is created with `wry` 0.57 on a
+  dedicated webview thread that owns a small Win32 host window of its own
+  (`CreateWindowExW` with `WS_POPUP` and no `WS_VISIBLE`: the window is never
+  shown, so nothing appears on the desktop). The thread pumps that window with
+  `GetMessageW`/`TranslateMessage`/`DispatchMessageW`; `wry` builds the
+  webview as a child of the host window via `build_as_child` and a
+  `raw-window-handle` wrapper around the HWND. No `winit` event loop is
+  involved. Earlier the adapter created a second `winit` 0.30 `EventLoop` on
+  the thread; winit allows only one event loop per process and eframe already
+  owns a winit loop on the main thread, so `EventLoopBuilder` failed with
+  `EventLoop can't be recreated` and the backend never started inside the GUI.
+  A plain Win32 window has no such limit.
 - **Decoupled contract:** commands (`navigate`, `resize`, `zoom`, `evaluate`)
-  flow one way through the proxy; frames come back the other way through the
-  existing `BrowserSourceBackend` contract (`BrowserFrame::new(w, h, rgba, seq)`).
+  flow one way over a channel; each queued command posts a private `WM_APP`
+  message to the host window so the pump wakes and drains the channel. Frames
+  come back the other way through the existing `BrowserSourceBackend`
+  contract (`BrowserFrame::new(w, h, rgba, seq)`).
+- **Startup failures have their own error kinds:** `spawn` waits for the first
+  report of the webview thread. A reported creation failure (host window or
+  webview) is `BrowserSourceError::BackendUnavailable(reason)`, a thread that
+  ended before reporting is `BackendExited`, and no answer within 5 s is
+  `BackendTimeout`. A capture whose PNG cannot be decoded is `FrameDecode`.
+  Before this split all of them surfaced as
+  `InvalidDimensions { width: 320, height: 180 }` - the size of the spike
+  surface, not the user's viewport.
+- **Resize is DPI independent:** the resize command sets the WebView2
+  controller bounds and sizes the container and host windows in physical
+  pixels directly, instead of going through wry's logical `set_bounds`, so a
+  capture always has exactly the configured pixel size even on a scaled
+  display.
 - **Frame capture via `ICoreWebView2::CapturePreview`:** renders PNG into an
   `IStream` (`CreateStreamOnHGlobal`), read back with `Stat`→`cbSize`,
   `Seek(STREAM_SEEK_SET)` and `Read`, then decoded to RGBA on the calling
@@ -185,8 +207,13 @@ proves all remaining #215 risk items on Windows:
   window DC — the experiment is kept in the git history of the module.
 - **Verified end-to-end:** the `#[ignore]` spike test serves a pink
   (`#ca3b7f`) page from a local HTTP server and asserts the captured centre
-  pixel matches, with the correct 320×180 size, several runs in a row. Run
-  with `cargo test -p rivulet-browser -- --ignored`.
+  pixel matches, with the correct 320×180 size, several runs in a row. Two
+  more `#[ignore]` desktop tests pin the app condition: one creates a winit
+  event loop first and then spawns the backend (it must still capture - the
+  regression that broke the GUI), the other runs two backends in one process
+  and checks each captures its own page. The non-ignored test
+  `wait_ready_names_each_startup_failure` pins the three startup error kinds.
+  Run the desktop tests with `cargo test -p rivulet-browser -- --ignored`.
 
 Issue #227 turns the POC into the first production-adapter slice:
 
@@ -232,6 +259,50 @@ Implementation notes from the spike that a production adapter must keep:
 The remaining #227 scope is on the roadmap: the WebView2 composition
 controller route for direct texture sharing, and Linux/macOS adapters that run
 the same contract tests.
+
+### Per-source browser settings and frames
+
+Each browser source is its own page: two browser layers never share a picture.
+
+- **Settings on the source**: `Source::browser` (`Option<BrowserSource>`)
+  carries that source's URL, viewport, FPS, zoom, transparency, interaction
+  flag and custom CSS. It serializes with the collection and copies with
+  `SourceManager::duplicate_source` and paste. Sources saved before this
+  change have `browser: None` and inherit the persisted app template
+  (`RivuletApp::browser_source`) on their first tick or panel edit; a newly
+  added browser source starts from that template.
+- **Frames keyed by source id**: `compose_scene` and `compose_scene_with_chat`
+  take a `HashMap<Uuid, SnapshotFrame>` of newest browser frames, and every
+  `Browser` layer is filled from the entry for its own `source_id` (a missing
+  entry keeps the layout tile, never another layer's frame). The Live picture
+  looks up each browser layer's preview texture by source id for the same
+  reason.
+- **One runtime per visible source**: the GUI keeps
+  `browser_runtimes: HashMap<Uuid, BrowserRuntime>` with the backend, the
+  applied-settings diff state and the preview texture for each browser source
+  that is needed right now: the visible browser layers of the composed active
+  scene and of the Live/Studio preview scene. Backends spawn lazily per
+  source; hiding a layer or deleting the source drops its runtime, which
+  closes that WebView2, and clears its cached frame. The Scenes panel still
+  edits a hidden source's settings; it shows the pending preview until the
+  source is visible again.
+- **Cheap snapshots**: `BrowserSource::latest_frame` is an `Arc<BrowserFrame>`,
+  so the capture worker's scene snapshot every 250 ms shares the frame buffer
+  instead of copying it.
+- **Panel**: the Scenes browser panel edits the selected browser source (else
+  the first browser source of the active scene, else the first in the
+  collection). Alert overlay import loads the built widget URL into that same
+  source, or into the template when the collection has no browser source.
+- **Tests**: `rivulet-core` covers serialization, legacy JSON without the
+  field, duplication and the two-overlay composition; `rivulet-gui` tests two
+  synthetic backends rendering into two layers, runtime teardown on hide,
+  template inheritance, panel/alert targeting and one preview texture per
+  source. The existing ignored desktop test `two_backends_capture_independently`
+  still proves two native backends in one process.
+
+> Note: the composed picture is still painted in z-order, so a full-canvas
+> opaque layer above a browser layer (for example a game-capture tile) covers
+> it. That is a scene layout matter, not a shared-frame issue.
 
 
 ## References

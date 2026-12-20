@@ -2,7 +2,9 @@
 
 A small floating window with the numbers the engine already measures. It is
 switched on with the **Statistics** checkbox in the scene view's view row and
-stays open across restarts.
+stays open across restarts. The first open lands at the bottom right of the
+work area, clear of the navigation rail and the top bar; wherever you drag it
+is remembered from then on.
 
 | Row | Source | Meaning |
 | --- | --- | --- |

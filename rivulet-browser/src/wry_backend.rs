@@ -1,28 +1,35 @@
-//! Windows wry spike backend (issue #215, M6.9).
+//! Windows WebView2 backend (issue #215, M6.9; own window since the
+//! event-loop fix).
 //!
-//! This is a **proof of concept**, not production code. It proves the
-//! remaining #215 pieces are achievable with the stack already chosen in
-//! `docs/browser-source-spike.md`:
+//! This is the native [`BrowserSourceBackend`] for Windows. It embeds a real
+//! WebView2 viewport via [`wry`] and ships each rendered frame as RGBA pixels
+//! through the core contract ([`BrowserSourceBackend`], [`BrowserFrame`]).
 //!
-//! 1. embed a real WebView2 viewport via [`wry`] inside a dedicated
-//!    [`winit`] event loop thread,
-//! 2. capture each rendered frame as RGBA pixels and ship it through the
-//!    existing core contract ([`BrowserSourceBackend`], [`BrowserFrame`]),
-//! 3. keep the GUI thread fully decoupled (commands one way, frames the
-//!    other) exactly like the GUI's own capture threads already do.
+//! The webview lives on its own thread, in a small Win32 host window that the
+//! thread owns: `CreateWindowExW` creates it, `GetMessageW`/`DispatchMessageW`
+//! pump its messages, and the thread exits when the backend is dropped. The
+//! host window is deliberately **not** a `winit` window: winit allows only
+//! one `EventLoop` per process and eframe already owns it on the main thread,
+//! so a second winit loop failed with `EventLoop can't be recreated` and the
+//! backend never started inside the app. A plain window needs no event loop
+//! and leaves the GUI thread fully decoupled: commands go out over a channel
+//! and wake the pump with a posted `WM_APP` message, frames come back over a
+//! second channel that [`WryBrowserBackend::poll_frame`] only `try_recv`s.
 //!
-//! Frame capture uses the oficial WebView2 [`CapturePreview`] API
+//! Frame capture uses the official WebView2 [`CapturePreview`] API
 //! (`ICoreWebView2::CapturePreview`) which yields composited pixels even when
 //! the window is off-screen. GDI (`PrintWindow` / `BitBlt`) was tried first
 //! but only ever produced white frames, because WebView2 composites through
-//! DirectComposition rather than the window DC — that experiment is kept in
+//! DirectComposition rather than the window DC - that experiment is kept in
 //! the git history of this file. `CapturePreview` is also what a production
-//! adapter would use, so the spike exercises the real API instead of a
-//! shortcut. The PNG is decoded back to RGBA on the calling (GUI) thread, so
-//! the COM stream stays confined to the webview thread.
+//! adapter would use. The PNG is decoded back to RGBA on the calling (GUI)
+//! thread, so the COM stream stays confined to the webview thread.
 
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::ffi::c_void;
+use std::num::NonZeroIsize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
+use std::time::Duration;
 
 use rivulet_core::browser_source::{
     BrowserFrame, BrowserInput, BrowserMouseButton, BrowserSource, BrowserSourceBackend,
@@ -33,28 +40,36 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2, ICoreWebView2Controller, ICoreWebView2Controller2,
     COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG, COREWEBVIEW2_COLOR,
 };
-use windows::core::Interface;
-use windows::Win32::Foundation::{HGLOBAL, HWND, LPARAM, RECT, WPARAM};
+use windows::core::{w, Interface, PCWSTR};
+use windows::Win32::Foundation::{HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::Com::IStream;
 use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindow, GetWindowRect, PostMessageW, GW_CHILD, WM_CHAR, WM_KEYDOWN, WM_KEYUP,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, GetWindow,
+    GetWindowRect, LoadCursorW, PostMessageW, RegisterClassExW, SetWindowPos, TranslateMessage,
+    CS_HREDRAW, CS_VREDRAW, GW_CHILD, IDC_ARROW, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+    WINDOW_EX_STYLE, WM_APP, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WNDCLASSEXW, WS_POPUP,
 };
-use winit::application::ApplicationHandler;
-use winit::event::WindowEvent;
-use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
-use winit::window::{Window, WindowAttributes};
-
-#[cfg(windows)]
-use winit::platform::windows::EventLoopBuilderExtWindows;
+use wry::raw_window_handle::{
+    HandleError, HasWindowHandle, RawWindowHandle, Win32WindowHandle, WindowHandle,
+};
+use wry::WebViewExtWindows;
 
 /// Size of the "browser surface" the spike creates.
 const SPIKE_WIDTH: u32 = 320;
 const SPIKE_HEIGHT: u32 = 180;
+/// Window class of the backend's own host window.
+const HOST_CLASS_NAME: PCWSTR = w!("RivuletBrowserHost");
+/// Private message posted to the host window to wake the message pump after a
+/// command was queued in the channel.
+const WM_APP_WAKE: u32 = WM_APP + 1;
+/// How long [`WryBrowserBackend::spawn`] waits for the webview to be ready.
+const READY_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Commands the GUI thread sends to the webview event-loop thread.
+/// Commands the GUI thread sends to the webview thread.
 #[derive(Debug)]
 enum Command {
     Navigate(String),
@@ -75,15 +90,119 @@ enum Command {
     Shutdown,
 }
 
-/// Event-loop side of the spike: owns the window + webview.
-struct WryWindowState {
-    window: Window,
-    webview: wry::WebView,
+/// The host window handed to `wry` as the webview's parent.
+///
+/// `wry::WebViewBuilder::build_as_child` accepts any type that exposes its
+/// HWND through `raw-window-handle`; this wrapper provides that for the
+/// Win32 window the webview thread created.
+struct HostWindow(HWND);
+
+impl HasWindowHandle for HostWindow {
+    fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
+        let hwnd = NonZeroIsize::new(self.0 .0 as isize).ok_or(HandleError::NotSupported)?;
+        let raw = RawWindowHandle::Win32(Win32WindowHandle::new(hwnd));
+        // SAFETY: the host window outlives this borrow; `HostWindow` only
+        // exists while `run_webview_thread` owns the created window.
+        Ok(unsafe { WindowHandle::borrow_raw(raw) })
+    }
 }
 
-struct WryApp {
-    hwnd: Arc<AtomicIsize>,
-    state: Option<WryWindowState>,
+/// Window procedure of the host window. The window has no client painting of
+/// its own; the webview is a child window, and commands are drained from the
+/// channel after the pump returns from `GetMessageW`.
+unsafe extern "system" fn host_window_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+/// Create the backend's own top-level host window. It is never shown: no
+/// `WS_VISIBLE`, so nothing appears on the desktop. The webview child keeps
+/// its controller visible, so WebView2 still paints and `CapturePreview`
+/// still returns frames.
+fn create_host_window(width: u32, height: u32) -> Result<HWND, String> {
+    unsafe {
+        let module = GetModuleHandleW(None).map_err(|error| error.to_string())?;
+        let instance = HINSTANCE(module.0);
+        let class = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(host_window_proc),
+            hInstance: instance,
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            lpszClassName: HOST_CLASS_NAME,
+            ..Default::default()
+        };
+        // A second backend in the same process finds the class already
+        // registered; the name is fixed, so that is fine.
+        RegisterClassExW(&class);
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            HOST_CLASS_NAME,
+            w!("Rivulet Browser"),
+            WS_POPUP,
+            0,
+            0,
+            width as i32,
+            height as i32,
+            None,
+            None,
+            Some(instance),
+            None,
+        )
+        .map_err(|error| format!("host window: {error}"))
+    }
+}
+
+/// Resize the host window, the webview's container window and the WebView2
+/// controller to `width`x`height` physical pixels. Going through wry's
+/// `set_bounds` would scale the size by the display DPI, and a capture must
+/// have exactly the configured pixel size to pass the core frame check.
+fn resize_webview(
+    webview: &wry::WebView,
+    host: HWND,
+    width: u32,
+    height: u32,
+) -> windows::core::Result<()> {
+    let container = WebViewExtWindows::hwnd(webview);
+    let controller: ICoreWebView2Controller = WebViewExtWindows::controller(webview);
+    let bounds = RECT {
+        left: 0,
+        top: 0,
+        right: width as i32,
+        bottom: height as i32,
+    };
+    unsafe {
+        controller.SetBounds(bounds)?;
+        SetWindowPos(
+            container,
+            None,
+            0,
+            0,
+            width as i32,
+            height as i32,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+        )?;
+        SetWindowPos(
+            host,
+            None,
+            0,
+            0,
+            width as i32,
+            height as i32,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+        )?;
+    }
+    Ok(())
+}
+
+/// State owned by the webview thread.
+struct WebViewState {
+    host: HWND,
+    webview: wry::WebView,
     /// Mirrors `BrowserSource::interaction_enabled`; while disabled, posted
     /// input events are dropped instead of forwarded.
     interaction_enabled: bool,
@@ -95,113 +214,148 @@ struct WryApp {
     frame_tx: mpsc::Sender<Result<Vec<u8>, String>>,
 }
 
-impl WryApp {
-    fn webview_hwnd(&self) -> Option<HWND> {
-        self.state.as_ref().map(|state| {
-            // wry's `hwnd()` is the container window; the real WebView2
-            // surface is its first child (Chrome_WidgetWin). Input messages
-            // must reach that child window.
-            let container = WebViewExtWindows::hwnd(&state.webview);
-            unsafe { GetWindow(container, GW_CHILD) }
-                .ok()
-                .unwrap_or(container)
-        })
-    }
-}
-
-impl ApplicationHandler<Command> for WryApp {
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.state.is_some() {
-            return;
-        }
-        let attributes = WindowAttributes::default()
-            .with_inner_size(winit::dpi::PhysicalSize::new(SPIKE_WIDTH, SPIKE_HEIGHT))
-            .with_position(winit::dpi::PhysicalPosition::new(100, 100))
-            .with_visible(true);
-        let window = event_loop.create_window(attributes).expect("create window");
-        let builder = wry::WebViewBuilder::new()
-            .with_url("about:blank")
-            .with_visible(true);
-        let webview = builder.build(&window).expect("build webview");
-        let hwnd = WebViewExtWindows::hwnd(&webview).0 as isize;
-        self.hwnd.store(hwnd, Ordering::SeqCst);
-        self.state = Some(WryWindowState { window, webview });
+impl WebViewState {
+    /// Child window of the webview container that receives the input
+    /// messages: wry's `hwnd()` is the container window; the real WebView2
+    /// surface is its first child (Chrome_WidgetWin).
+    fn webview_hwnd(&self) -> HWND {
+        let container = WebViewExtWindows::hwnd(&self.webview);
+        unsafe { GetWindow(container, GW_CHILD) }.unwrap_or(container)
     }
 
-    fn window_event(
-        &mut self,
-        _event_loop: &ActiveEventLoop,
-        _window_id: winit::window::WindowId,
-        _event: WindowEvent,
-    ) {
-    }
-
-    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: Command) {
-        match event {
+    /// Apply one command. Returns `false` when the thread must stop.
+    fn apply(&mut self, command: Command) -> bool {
+        match command {
             Command::Navigate(url) => {
-                if let Some(state) = self.state.as_ref() {
-                    let _ = state.webview.load_url(&url);
-                }
+                let _ = self.webview.load_url(&url);
             }
             Command::Resize { width, height } => {
-                if let Some(state) = self.state.as_ref() {
-                    let _ = state
-                        .window
-                        .request_inner_size(winit::dpi::PhysicalSize::new(width, height));
-                }
+                let _ = resize_webview(&self.webview, self.host, width, height);
             }
             Command::SetTransparent(transparent) => {
-                if let Some(state) = self.state.as_ref() {
-                    let _ = set_webview_transparent(&state.webview, transparent);
-                }
+                let _ = set_webview_transparent(&self.webview, transparent);
             }
             Command::SetInteractionEnabled(enabled) => {
                 self.interaction_enabled = enabled;
             }
             Command::SetZoom(zoom) => {
-                if let Some(state) = self.state.as_ref() {
-                    let _ = state.webview.zoom(zoom);
-                }
+                let _ = self.webview.zoom(zoom);
             }
             Command::EvaluateJavaScript(script) => {
-                if let Some(state) = self.state.as_ref() {
-                    let _ = state.webview.evaluate_script(&script);
-                }
+                let _ = self.webview.evaluate_script(&script);
             }
             Command::SendInput(input) => {
                 if self.interaction_enabled {
-                    if let Some(hwnd) = self.webview_hwnd() {
-                        let _ = forward_browser_input(hwnd, &input);
-                    }
+                    let _ = forward_browser_input(self.webview_hwnd(), &input);
                 }
             }
             Command::Capture => {
-                if let Some(state) = self.state.as_ref() {
-                    // Never stack concurrent CapturePreview calls; the
-                    // completion handler clears the flag.
-                    if self.capture_busy.swap(true, Ordering::SeqCst) {
-                        return;
-                    }
+                // Never stack concurrent CapturePreview calls; the
+                // completion handler clears the flag.
+                if !self.capture_busy.swap(true, Ordering::SeqCst) {
                     let busy = Arc::clone(&self.capture_busy);
-                    let tx = self.frame_tx.clone();
-                    capture_preview(&state.webview, busy, tx);
+                    capture_preview(&self.webview, busy, self.frame_tx.clone());
                 }
             }
-            Command::Shutdown => event_loop.exit(),
+            Command::Shutdown => return false,
+        }
+        true
+    }
+}
+
+/// Drain the command channel in order. Returns `false` when the thread must
+/// stop (shutdown requested or the backend handle is gone).
+fn drain_commands(state: &mut WebViewState, cmd_rx: &mpsc::Receiver<Command>) -> bool {
+    loop {
+        match cmd_rx.try_recv() {
+            Ok(command) => {
+                if !state.apply(command) {
+                    return false;
+                }
+            }
+            Err(mpsc::TryRecvError::Empty) => return true,
+            Err(mpsc::TryRecvError::Disconnected) => return false,
         }
     }
+}
 
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {}
+/// Body of the webview thread: create the host window and the webview, report
+/// readiness, then pump Windows messages until shutdown.
+fn run_webview_thread(
+    ready_tx: mpsc::Sender<Result<isize, String>>,
+    cmd_rx: mpsc::Receiver<Command>,
+    frame_tx: mpsc::Sender<Result<Vec<u8>, String>>,
+) {
+    let host = match create_host_window(SPIKE_WIDTH, SPIKE_HEIGHT) {
+        Ok(host) => host,
+        Err(reason) => {
+            let _ = ready_tx.send(Err(reason));
+            return;
+        }
+    };
+    let builder = wry::WebViewBuilder::new()
+        .with_url("about:blank")
+        .with_visible(true);
+    let webview = match builder.build_as_child(&HostWindow(host)) {
+        Ok(webview) => webview,
+        Err(error) => {
+            let _ = ready_tx.send(Err(format!("webview: {error}")));
+            unsafe {
+                let _ = DestroyWindow(host);
+            }
+            return;
+        }
+    };
+    let _ = resize_webview(&webview, host, SPIKE_WIDTH, SPIKE_HEIGHT);
+    let mut state = WebViewState {
+        host,
+        webview,
+        interaction_enabled: true,
+        capture_busy: Arc::new(AtomicBool::new(false)),
+        frame_tx,
+    };
+    // If the caller stopped waiting, nobody can reach this webview anymore;
+    // the teardown below still runs.
+    if ready_tx.send(Ok(host.0 as isize)).is_ok() {
+        pump_messages(&mut state, &cmd_rx);
+    }
+    // Drop the webview before its parent window; it is `!Send` and must be
+    // dropped on the thread that created it.
+    let host = state.host;
+    drop(state);
+    unsafe {
+        let _ = DestroyWindow(host);
+    }
+}
+
+/// Pump Windows messages for the host window and apply queued commands after
+/// each message, until shutdown, a closed channel or a quit message.
+fn pump_messages(state: &mut WebViewState, cmd_rx: &mpsc::Receiver<Command>) {
+    let mut message = MSG::default();
+    loop {
+        let received = unsafe { GetMessageW(&mut message, None, 0, 0) };
+        if received.0 <= 0 {
+            return;
+        }
+        unsafe {
+            let _ = TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+        if !drain_commands(state, cmd_rx) {
+            return;
+        }
+    }
 }
 
 /// Handle handed to the GUI thread after [`WryBrowserBackend::spawn`].
 /// Implements the core [`BrowserSourceBackend`] contract on top of the
-/// event-loop thread.
+/// webview thread.
 #[derive(Debug)]
 pub struct WryBrowserBackend {
-    proxy: EventLoopProxy<Command>,
-    width: u32,
-    height: u32,
+    /// Host-window HWND as an integer because `HWND` is not `Send`; the
+    /// wake-up message is posted here.
+    host: isize,
+    commands: mpsc::Sender<Command>,
     sequence: u64,
     /// PNG frames come back over this channel; the GUI poll loop only ever
     /// does `try_recv`, so it never blocks on a slow webview thread.
@@ -209,84 +363,62 @@ pub struct WryBrowserBackend {
 }
 
 impl WryBrowserBackend {
-    /// Spawn the webview event-loop thread and the WebView2 viewport.
-    /// Waits until the webview HWND is published (or ~5s elapse).
+    /// Spawn the webview thread, which creates its own Win32 host window and
+    /// the WebView2 viewport. Waits until the thread reports ready (or
+    /// `READY_TIMEOUT` elapses); every startup failure has its own error
+    /// variant.
     pub fn spawn() -> Result<Self, BrowserSourceError> {
-        let hwnd = Arc::new(AtomicIsize::new(0));
-        let (proxy_tx, proxy_rx) = std::sync::mpsc::channel::<EventLoopProxy<Command>>();
-        // Frames flow from the webview thread to the poll loop over their own
-        // bounded-free channel; `poll_frame` only ever does `try_recv`.
+        let (command_tx, command_rx) = mpsc::channel::<Command>();
         let (frame_tx, frame_rx) = mpsc::channel::<Result<Vec<u8>, String>>();
-        let spawned_hwnd = Arc::clone(&hwnd);
-        let spawned_frame_tx = frame_tx;
-        std::thread::spawn(move || {
-            // `EventLoop` and `WebView` are `!Send`, so the whole loop must
-            // be created and owned inside this thread.
-            let mut builder = EventLoop::<Command>::with_user_event();
-            builder.with_any_thread(true);
-            let event_loop = match builder.build() {
-                Ok(event_loop) => event_loop,
-                Err(_) => return,
-            };
-            let proxy = event_loop.create_proxy();
-            let _ = proxy_tx.send(proxy);
-            let mut app = WryApp {
-                hwnd: spawned_hwnd,
-                state: None,
-                interaction_enabled: true,
-                capture_busy: Arc::new(AtomicBool::new(false)),
-                frame_tx: spawned_frame_tx,
-            };
-            let _ = event_loop.run_app(&mut app);
-        });
-        let proxy = proxy_rx
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .map_err(|_| BrowserSourceError::InvalidDimensions {
-                width: SPIKE_WIDTH,
-                height: SPIKE_HEIGHT,
-            })?;
-        for _ in 0..500 {
-            if hwnd.load(Ordering::SeqCst) != 0 {
-                return Ok(Self {
-                    proxy,
-                    width: SPIKE_WIDTH,
-                    height: SPIKE_HEIGHT,
-                    sequence: 0,
-                    frame_rx,
-                });
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        Err(BrowserSourceError::InvalidDimensions {
-            width: SPIKE_WIDTH,
-            height: SPIKE_HEIGHT,
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<isize, String>>();
+        std::thread::Builder::new()
+            .name("rivulet-browser".to_owned())
+            .spawn(move || run_webview_thread(ready_tx, command_rx, frame_tx))
+            .map_err(|error| BrowserSourceError::BackendUnavailable(format!("thread: {error}")))?;
+        let host = wait_ready(&ready_rx, READY_TIMEOUT)?;
+        Ok(Self {
+            host,
+            commands: command_tx,
+            sequence: 0,
+            frame_rx,
         })
     }
 
     fn send(&self, command: Command) -> Result<(), BrowserSourceError> {
-        self.proxy
-            .send_event(command)
-            .map_err(|_| BrowserSourceError::InvalidUrl("webview event loop closed".to_owned()))
+        self.commands
+            .send(command)
+            .map_err(|_| BrowserSourceError::BackendExited)?;
+        // Wake the message pump so the thread drains the channel at once.
+        unsafe {
+            PostMessageW(
+                Some(HWND(self.host as *mut c_void)),
+                WM_APP_WAKE,
+                WPARAM(0),
+                LPARAM(0),
+            )
+        }
+        .map_err(|_| BrowserSourceError::BackendExited)
     }
 
     /// Capture the current WebView2 pixels via `CapturePreview` (PNG) and
     /// decode back to RGBA for the core [`BrowserFrame`]. The capture is
     /// requested asynchronous; PNGs arrive on `frame_rx` and are consumed
     /// with `try_recv`, so this never blocks the GUI thread. Returns `None`
-    /// when no frame is ready yet (the poll loop retries later).
+    /// when no frame is ready yet (the poll loop retries later); a capture
+    /// that fails while the page is still loading is also "not yet".
     fn capture_frame(&mut self) -> Result<Option<BrowserFrame>, BrowserSourceError> {
         self.send(Command::Capture)?;
         let png = match self.frame_rx.try_recv() {
             Ok(Ok(png)) => png,
-            _ => return Ok(None),
+            Ok(Err(_)) | Err(mpsc::TryRecvError::Empty) => return Ok(None),
+            Err(mpsc::TryRecvError::Disconnected) => {
+                return Err(BrowserSourceError::BackendExited);
+            }
         };
         // Decode back to RGBA. The dimensions are authoritative from the PNG,
         // so we do not claim a client-rect size that might disagree.
         let image = image::load_from_memory(&png)
-            .map_err(|_| BrowserSourceError::InvalidDimensions {
-                width: SPIKE_WIDTH,
-                height: SPIKE_HEIGHT,
-            })?
+            .map_err(|error| BrowserSourceError::FrameDecode(error.to_string()))?
             .to_rgba8();
         let width = image.width();
         let height = image.height();
@@ -302,7 +434,24 @@ impl WryBrowserBackend {
 
 impl Drop for WryBrowserBackend {
     fn drop(&mut self) {
-        let _ = self.proxy.send_event(Command::Shutdown);
+        let _ = self.send(Command::Shutdown);
+    }
+}
+
+/// Wait for the webview thread's first report and translate it into the
+/// matching error: a reported failure is
+/// [`BrowserSourceError::BackendUnavailable`], a closed channel means the
+/// thread died before ready ([`BrowserSourceError::BackendExited`]), and
+/// silence until `timeout` is [`BrowserSourceError::BackendTimeout`].
+fn wait_ready(
+    ready_rx: &mpsc::Receiver<Result<isize, String>>,
+    timeout: Duration,
+) -> Result<isize, BrowserSourceError> {
+    match ready_rx.recv_timeout(timeout) {
+        Ok(Ok(host)) => Ok(host),
+        Ok(Err(reason)) => Err(BrowserSourceError::BackendUnavailable(reason)),
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(BrowserSourceError::BackendTimeout),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(BrowserSourceError::BackendExited),
     }
 }
 
@@ -318,8 +467,6 @@ impl BrowserSourceBackend for WryBrowserBackend {
         if !(1..=8192).contains(&width) || !(1..=8192).contains(&height) {
             return Err(BrowserSourceError::InvalidDimensions { width, height });
         }
-        self.width = width;
-        self.height = height;
         self.send(Command::Resize { width, height })
     }
 
@@ -496,9 +643,8 @@ fn post_wheel(hwnd: HWND, msg: u32, delta: i32) {
 }
 
 /// `WM_MOUSEWHEEL`/`WM_MOUSEHWHEEL` deltas live in units of `WHEEL_DELTA`
-/// (120 = one notch). winit's scroll events arrive in physical pixels, so
-/// scale one notch to 120 shares (a pixel-per-notch mapping is the browser
-/// convention).
+/// (120 = one notch). The core scroll deltas arrive in pixels, so scale one
+/// pixel to 120 shares (a pixel-per-notch mapping is the browser convention).
 fn wheel_delta_from_scroll(scroll: f32) -> i32 {
     (scroll * 120.0)
         .round()
@@ -685,36 +831,119 @@ mod input_bridge_tests {
     }
 }
 
-/// Platform extension for [`wry::WebView`] that exposes the child HWND.
-use wry::WebViewExtWindows;
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
-    /// Skip the spike in CI/headless runs: it needs a desktop session with
-    /// WebView2 Runtime. Run locally with `cargo test -p rivulet-browser
-    /// -- --ignored --nocapture`.
+    #[test]
+    fn wait_ready_names_each_startup_failure() {
+        // Creation failed: the thread reported a reason.
+        let (ready_tx, ready_rx) = mpsc::channel();
+        ready_tx
+            .send(Err("host window: access denied".to_owned()))
+            .unwrap();
+        match wait_ready(&ready_rx, Duration::from_millis(50)) {
+            Err(BrowserSourceError::BackendUnavailable(reason)) => {
+                assert!(reason.contains("host window"), "got {reason}");
+            }
+            other => panic!("expected BackendUnavailable, got {other:?}"),
+        }
+
+        // The thread died before it reported ready.
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<isize, String>>();
+        drop(ready_tx);
+        assert_eq!(
+            wait_ready(&ready_rx, Duration::from_millis(50)),
+            Err(BrowserSourceError::BackendExited)
+        );
+
+        // Nobody answered in time.
+        let (_ready_tx, ready_rx) = mpsc::channel::<Result<isize, String>>();
+        let started = Instant::now();
+        assert_eq!(
+            wait_ready(&ready_rx, Duration::from_millis(50)),
+            Err(BrowserSourceError::BackendTimeout)
+        );
+        assert!(started.elapsed() >= Duration::from_millis(40));
+    }
+
+    /// Skip the desktop tests in CI/headless runs: they need a desktop session
+    /// with WebView2 Runtime. Run locally with
+    /// `cargo test -p rivulet-browser -- --ignored --nocapture`.
     #[test]
     #[ignore]
     fn spike_wry_renders_offscreen_and_yields_browser_frames() {
+        let mut backend = WryBrowserBackend::spawn().expect("spawn webview thread");
+        let (width, height, (r, g, b)) = wait_for_pink_frame(&mut backend);
+        println!("captured frame {width}x{height} centre pixel #{r:02X}{g:02X}{b:02X}");
+        assert_eq!(width, SPIKE_WIDTH);
+        assert_eq!(height, SPIKE_HEIGHT);
+        // The page background is #ca3b7f -> red 0xca, no tint from the browser
+        // chrome defaults.
+        assert!((r as i32 - 0xca).abs() <= 40, "expected pink, got {r:02X}");
+        assert!(g < 0x80, "expected pink, got green {g:02X}");
+    }
+
+    /// A process can hold only one winit `EventLoop`, and the GUI app (eframe)
+    /// owns it on the main thread. This test recreates that condition: create
+    /// a winit event loop first, then spawn the backend and take a frame. A
+    /// second winit loop used to make this fail with
+    /// `EventLoop can't be recreated`.
+    #[test]
+    #[ignore]
+    fn spawns_beside_an_existing_winit_event_loop() {
+        use winit::event_loop::EventLoop;
+        use winit::platform::windows::EventLoopBuilderExtWindows;
+
+        let mut builder = EventLoop::<()>::with_user_event();
+        builder.with_any_thread(true);
+        let existing = builder.build().expect("first winit event loop");
+        let mut backend =
+            WryBrowserBackend::spawn().expect("backend must not need a second winit event loop");
+        let (width, height, (r, _g, _b)) = wait_for_pink_frame(&mut backend);
+        assert_eq!((width, height), (SPIKE_WIDTH, SPIKE_HEIGHT));
+        assert!((r as i32 - 0xca).abs() <= 40, "expected pink, got {r:02X}");
+        drop(backend);
+        drop(existing);
+    }
+
+    /// Two backends in one process must not collide over the host window
+    /// class; each one captures its own page.
+    #[test]
+    #[ignore]
+    fn two_backends_capture_independently() {
+        let mut first = WryBrowserBackend::spawn().expect("first backend");
+        let mut second = WryBrowserBackend::spawn().expect("second backend");
+        let (w1, h1, (r1, _, _)) = wait_for_pink_frame(&mut first);
+        let (w2, h2, (r2, _, _)) = wait_for_pink_frame(&mut second);
+        assert_eq!((w1, h1), (SPIKE_WIDTH, SPIKE_HEIGHT));
+        assert_eq!((w2, h2), (SPIKE_WIDTH, SPIKE_HEIGHT));
+        assert!(
+            (r1 as i32 - 0xca).abs() <= 40,
+            "expected pink, got {r1:02X}"
+        );
+        assert!(
+            (r2 as i32 - 0xca).abs() <= 40,
+            "expected pink, got {r2:02X}"
+        );
+    }
+
+    /// Serve the pink spike page, navigate there and poll until a frame with
+    /// the pink centre pixel arrives (30 s deadline).
+    fn wait_for_pink_frame(backend: &mut WryBrowserBackend) -> (u32, u32, (u8, u8, u8)) {
         // Deterministic, offline page with a recognisable background so we can
         // tell a real frame from the initial blank/white paint. Served over
         // plain HTTP so the core URL validation accepts it.
         let (addr, _server) =
             local_http_server(r#"<html><body style="background:#ca3b7f;margin:0"></body></html>"#);
         let url = format!("http://{addr}");
-
-        let mut backend = WryBrowserBackend::spawn().expect("spawn webview thread");
         let mut source = BrowserSource::new(&url, SPIKE_WIDTH, SPIKE_HEIGHT).expect("source");
         backend
             .navigate(&url)
             .expect("navigate to local spike page");
-
-        let mut seen = None;
-        let t0 = std::time::Instant::now();
-        let deadline = t0 + std::time::Duration::from_secs(30);
-        while std::time::Instant::now() < deadline {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline {
             if let Some(frame) = backend.poll_frame().expect("poll") {
                 source.submit_frame(frame).expect("core accepts frame");
                 let frame = source.latest_frame().expect("latest frame");
@@ -723,21 +952,12 @@ mod tests {
                 let row = &frame.rgba[(cy * frame.width as usize) * 4..];
                 let centre = &row[(frame.width as usize / 2) * 4..];
                 if centre[0] > 0x90 && centre[1] < 0x80 && centre[2] > 0x20 {
-                    seen = Some((frame.width, frame.height, (centre[0], centre[1], centre[2])));
-                    break;
+                    return (frame.width, frame.height, (centre[0], centre[1], centre[2]));
                 }
             }
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(100));
         }
-
-        let (width, height, (r, g, b)) = seen.expect("got a pink-ish frame within 30s");
-        println!("captured frame {width}x{height} centre pixel #{r:02X}{g:02X}{b:02X}");
-        assert_eq!(width, SPIKE_WIDTH);
-        assert_eq!(height, SPIKE_HEIGHT);
-        // The page background is #ca3b7f → red 0xca, no tint from the browser
-        // chrome defaults.
-        assert!((r as i32 - 0xca).abs() <= 40, "expected pink, got {r:02X}");
-        assert!(g < 0x80, "expected pink, got green {g:02X}");
+        panic!("got no pink frame within 30s");
     }
 
     /// Minimal single-request HTTP server that serves `html` once and then

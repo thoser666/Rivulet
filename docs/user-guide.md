@@ -120,7 +120,9 @@ Unter **Filters** im Mixer kannst du je Quelle (System/Mikrofon) folgende Filter
 
 Unter **Scenes** kannst du Szenen anlegen, umbenennen, duplizieren und löschen. Quellen werden pro Szene verwaltet und können:
 
-- in der Reihenfolge verschoben werden,
+- in der Reihenfolge verschoben werden (oberste Zeile = vordere Ebene, per
+  Ziehen oder mit **Ganz nach hinten**, **Nach hinten**, **Nach vorne** und
+  **Ganz nach vorn**),
 - ein- und ausgeblendet oder gesperrt werden,
 - transformiert und zugeschnitten werden,
 - mit Chroma-Key-Einstellungen versehen werden,
