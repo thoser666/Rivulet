@@ -341,7 +341,7 @@ impl SceneSnapshot {
     /// stable source-kind color so the layout stays legible.
     ///
     /// The bottom-most picture layer is painted by the separable scale of
-    /// [`scale_frame_into`] when it is one full-canvas capture: that layer is
+    /// `scale_frame_into` when it is one full-canvas capture: that layer is
     /// the whole picture there, and one filtered row per output row is much
     /// cheaper than a four-texel sample per canvas pixel.
     pub fn render_rgba(&self) -> Vec<u8> {

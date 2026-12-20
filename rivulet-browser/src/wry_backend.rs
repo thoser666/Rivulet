@@ -365,7 +365,7 @@ pub struct WryBrowserBackend {
 impl WryBrowserBackend {
     /// Spawn the webview thread, which creates its own Win32 host window and
     /// the WebView2 viewport. Waits until the thread reports ready (or
-    /// [`READY_TIMEOUT`] elapses); every startup failure has its own error
+    /// `READY_TIMEOUT` elapses); every startup failure has its own error
     /// variant.
     pub fn spawn() -> Result<Self, BrowserSourceError> {
         let (command_tx, command_rx) = mpsc::channel::<Command>();
