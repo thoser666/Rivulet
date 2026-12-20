@@ -1,11 +1,11 @@
 #![warn(missing_docs)]
 //! Native browser-source backend for Rivulet.
 //!
-//! **Status: spike / proof of concept (M6.9, issue #215).** This crate
-//! evaluates embedding a real platform webview (`wry`)
+//! **Status: Windows adapter (M6.9, issue #215).** This crate embeds a real
+//! platform webview (`wry`)
 //! as a [`BrowserSourceBackend`](rivulet_core::browser_source::BrowserSourceBackend), replacing the deterministic
 //! [`SyntheticBrowserBackend`](rivulet_core::browser_source::SyntheticBrowserBackend) from `rivulet-core` where real pixels are
-//! needed.
+//! needed. The GUI spawns `WryBrowserBackend` on Windows.
 //!
 //! The spike targets Windows (WebView2) first; on other platforms the native
 //! backend does not exist yet and the crate exposes no code, so building the

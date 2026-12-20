@@ -108,6 +108,43 @@ under the record controls — "Finalizing recording…" while the teardown/remux
 upload runs, flipping to "Recording saved." the moment it completes (i18n
 `recording_finalizing` / `recording_saved`, both EN and DE).
 
+## Read-back after a stop
+
+A file that exists is not yet a recording: a muxer that never received a
+sample, an audio branch without a sample description, or an index that never
+landed all leave a file on disk that no player can open. After the teardown has
+finished, the GUI reads the file back with `rivulet_core::check_recording`: the
+GStreamer discoverer opens the container and reports the number of video and
+audio streams plus the duration, and a missing, empty or unreadable file comes
+back as a reason instead of a summary.
+
+The check runs on its own worker thread, so the container parser never blocks
+the UI. The record status then says what the file holds — "Recording saved:
+12.3s, video and audio.", a note that the file is video only, or that it has no
+video track, and a file that cannot be read keeps the parser's reason next to
+the "saved" message (i18n `recording_check_ok`,
+`recording_check_video_only`, `recording_check_no_video` and
+`recording_check_failed`, EN and DE).
+
+A container that declares no duration, or a duration of zero, gets its own
+sentence instead of a made-up "0.0s": `recording_check_ok_no_duration` and
+`recording_check_video_only_no_duration` say that the duration was not
+reported and keep the stream count.
+
+## Frames the capture lost
+
+The capture side keeps its own counter next to the read-back. The one-frame
+slot between the capture thread and the compose worker drops a frame whenever
+the worker is still busy with the previous one, and `GameCaptureFeed::dropped_frames`
+reads that counter. The record view shows it while the take runs and keeps the
+final value as a note under the status after the stop
+(`record_dropped_note`, EN and DE), so a file that plays slower than the game
+names its own cause instead of leaving it to the stop log.
+
+A take that runs with the audio branch off says so before it starts
+(`record_no_audio_source`); see [m6-audio-routing.md](m6-audio-routing.md). The engine's own path is cleared by the
+stop, so the GUI remembers it in `begin_background_stop` before it stops.
+
 ## Status
 
 - [x] Container model + validation + GUI picker

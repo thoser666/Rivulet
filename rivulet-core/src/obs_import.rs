@@ -74,7 +74,7 @@ const OBS_GROUP: &str = "group";
 ///
 /// Every variant names the OBS object it is about, so a user can find it in
 /// OBS and decide what to do, instead of discovering a gap months later.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ObsImportNote {
     /// An OBS source type Rivulet has no counterpart for. The source is
@@ -218,7 +218,7 @@ impl ObsImportNote {
 }
 
 /// What an import produced, beyond the two managers.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObsImportReport {
     /// The OBS collection name (`"Untitled"` in a fresh OBS install).
     pub collection: String,
@@ -303,7 +303,166 @@ impl ObsMergePreview {
     }
 }
 
+/// What a collection file held when it was imported.
+///
+/// An OBS collection keeps changing in OBS after the import: a scene is added,
+/// a source is renamed, an effect is removed. Rivulet cannot read OBS's live
+/// state, so it keeps this small summary of the file it read and compares a
+/// fresh read with it ([`ObsImportRecord::diff`]). Only names and the report
+/// are kept, not the mapped managers: a name is what the user sees in both
+/// apps, and a rename is the change a silent re-import gets wrong.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObsImportRecord {
+    /// The file the import read.
+    pub path: PathBuf,
+    /// Collection name the file carried.
+    pub collection: String,
+    /// Scene and folder names the import created, in file order.
+    pub scenes: Vec<String>,
+    /// Source names the import mapped, in file order.
+    pub sources: Vec<String>,
+    /// The report the import produced.
+    pub report: ObsImportReport,
+}
+
+/// What changed in a collection file since it was imported.
+///
+/// A rename shows up as one removed and one added name: the file carries no
+/// identity that survives an OBS edit, so guessing a rename from a similar
+/// name would report a change that did not happen.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ObsImportDiff {
+    /// `(then, now)` when the collection name changed.
+    pub collection: Option<(String, String)>,
+    /// Scenes and folders the file now has and the import did not.
+    pub scenes_added: Vec<String>,
+    /// Scenes and folders the import had and the file no longer has.
+    pub scenes_removed: Vec<String>,
+    /// Sources the file now has and the import did not.
+    pub sources_added: Vec<String>,
+    /// Sources the import had and the file no longer has.
+    pub sources_removed: Vec<String>,
+    /// Differences the current file reports and the import did not.
+    pub notes_added: usize,
+    /// Differences the import reported and the current file does not.
+    pub notes_resolved: usize,
+}
+
+impl ObsImportDiff {
+    /// Whether the file still matches what was imported.
+    pub fn is_empty(&self) -> bool {
+        self.collection.is_none()
+            && self.scenes_added.is_empty()
+            && self.scenes_removed.is_empty()
+            && self.sources_added.is_empty()
+            && self.sources_removed.is_empty()
+            && self.notes_added == 0
+            && self.notes_resolved == 0
+    }
+
+    /// The change as plain lines, one per item, for the CLI and for tests.
+    ///
+    /// The GUI builds its own localized lines from the same fields.
+    pub fn describe(&self) -> String {
+        if self.is_empty() {
+            return "the collection file is unchanged since the import".to_string();
+        }
+        let mut out = String::new();
+        if let Some((then, now)) = &self.collection {
+            out.push_str(&format!("collection renamed: {then:?} -> {now:?}\n"));
+        }
+        for (label, names) in [
+            ("scenes added", &self.scenes_added),
+            ("scenes removed", &self.scenes_removed),
+            ("sources added", &self.sources_added),
+            ("sources removed", &self.sources_removed),
+        ] {
+            if !names.is_empty() {
+                out.push_str(&format!("  {label}: {}\n", names.join(", ")));
+            }
+        }
+        if self.notes_added > 0 {
+            out.push_str(&format!("  new differences: {}\n", self.notes_added));
+        }
+        if self.notes_resolved > 0 {
+            out.push_str(&format!(
+                "  resolved differences: {}\n",
+                self.notes_resolved
+            ));
+        }
+        out
+    }
+}
+
+impl ObsImportRecord {
+    /// Compare a fresh read of the same file with this record.
+    pub fn diff(&self, current: &ObsImport) -> ObsImportDiff {
+        let now = current.record(&self.path);
+        let before_scenes: HashSet<&str> = self.scenes.iter().map(String::as_str).collect();
+        let now_scenes: HashSet<&str> = now.scenes.iter().map(String::as_str).collect();
+        let before_sources: HashSet<&str> = self.sources.iter().map(String::as_str).collect();
+        let now_sources: HashSet<&str> = now.sources.iter().map(String::as_str).collect();
+        ObsImportDiff {
+            collection: (self.collection != now.collection)
+                .then(|| (self.collection.clone(), now.collection.clone())),
+            scenes_added: now
+                .scenes
+                .iter()
+                .filter(|name| !before_scenes.contains(name.as_str()))
+                .cloned()
+                .collect(),
+            scenes_removed: self
+                .scenes
+                .iter()
+                .filter(|name| !now_scenes.contains(name.as_str()))
+                .cloned()
+                .collect(),
+            sources_added: now
+                .sources
+                .iter()
+                .filter(|name| !before_sources.contains(name.as_str()))
+                .cloned()
+                .collect(),
+            sources_removed: self
+                .sources
+                .iter()
+                .filter(|name| !now_sources.contains(name.as_str()))
+                .cloned()
+                .collect(),
+            notes_added: now
+                .report
+                .notes
+                .iter()
+                .filter(|note| !self.report.notes.contains(note))
+                .count(),
+            notes_resolved: self
+                .report
+                .notes
+                .iter()
+                .filter(|note| !now.report.notes.contains(note))
+                .count(),
+        }
+    }
+}
+
 impl ObsImport {
+    /// The summary this import leaves behind for [`ObsImportRecord::diff`].
+    pub fn record(&self, path: &Path) -> ObsImportRecord {
+        let (sources, _) = self.sources.current_collection();
+        ObsImportRecord {
+            path: path.to_owned(),
+            collection: self.collection.clone(),
+            scenes: self
+                .scenes
+                .scenes()
+                .iter()
+                .map(|s| s.name.clone())
+                .collect(),
+            sources: sources.iter().map(|s| s.name.clone()).collect(),
+            report: self.report.clone(),
+        }
+    }
+
     /// The plan a merge into `live` would apply, without touching anything.
     ///
     /// Names are compared exactly, the same way the rename rule and the model
@@ -1547,5 +1706,128 @@ mod obs_merge_tests {
             second.sources_added, 0,
             "the same staged import carries the same source ids, so the source is already there"
         );
+    }
+}
+
+#[cfg(test)]
+mod obs_recheck_tests {
+    use super::*;
+
+    /// The collection at import time: one scene, one group, one image.
+    const IMPORTED: &str = r#"{
+        "name": "OBS",
+        "current_scene": "Game",
+        "scene_order": [{"name": "Game"}, {"name": "Overlays"}],
+        "groups": [{"name": "Overlays", "items": [{"name": "Logo"}]}],
+        "sources": [
+            {"id": "scene", "name": "Game", "settings": {"items": [{"name": "Logo"}]}},
+            {"id": "group", "name": "Overlays", "settings": {"items": [{"name": "Logo"}]}},
+            {"id": "image_source", "name": "Logo", "settings": {}}
+        ]
+    }"#;
+
+    /// The same file after a session in OBS: renamed collection, a new scene,
+    /// the image renamed, and a denoiser Rivulet cannot map.
+    const LATER: &str = r#"{
+        "name": "OBS main",
+        "current_scene": "Game",
+        "scene_order": [{"name": "Game"}, {"name": "Intro"}, {"name": "Overlays"}],
+        "groups": [{"name": "Overlays", "items": [{"name": "Logo Big"}]}],
+        "sources": [
+            {"id": "scene", "name": "Game", "settings": {"items": [{"name": "Logo Big"}]}},
+            {"id": "scene", "name": "Intro", "settings": {"items": [{"name": "Logo Big"}]}},
+            {"id": "group", "name": "Overlays", "settings": {"items": [{"name": "Logo Big"}]}},
+            {"id": "image_source", "name": "Logo Big", "settings": {}},
+            {"id": "obs_nvidia_denoiser", "name": "Denoise", "settings": {}}
+        ]
+    }"#;
+
+    fn imported(json: &str) -> ObsImport {
+        import_collection(json).expect("the fixture imports")
+    }
+
+    fn record(json: &str) -> ObsImportRecord {
+        imported(json).record(Path::new("C:/obs/basic/scenes/OBS.json"))
+    }
+
+    #[test]
+    fn a_record_keeps_the_names_and_the_report_of_the_import() {
+        let record = record(IMPORTED);
+
+        assert_eq!(record.path, PathBuf::from("C:/obs/basic/scenes/OBS.json"));
+        assert_eq!(record.collection, "OBS");
+        assert_eq!(record.scenes, vec!["Game", "Overlays"]);
+        assert_eq!(record.sources, vec!["Logo"]);
+        assert_eq!(record.report.scenes, 1);
+        assert_eq!(record.report.folders, 1);
+        assert_eq!(record.report.sources, 1);
+        assert_eq!(
+            record.report.bindings, 3,
+            "the scene binds the image, the group binds it, and the folder sits in the scene"
+        );
+    }
+
+    #[test]
+    fn reading_the_same_file_again_reports_no_change() {
+        let record = record(IMPORTED);
+
+        let diff = record.diff(&imported(IMPORTED));
+
+        assert!(diff.is_empty(), "got {:?}", diff.describe());
+        assert!(diff.describe().contains("unchanged"));
+    }
+
+    #[test]
+    fn a_changed_file_reports_what_was_added_renamed_and_dropped() {
+        let record = record(IMPORTED);
+
+        let diff = record.diff(&imported(LATER));
+
+        assert_eq!(
+            diff.collection,
+            Some(("OBS".to_string(), "OBS main".to_string()))
+        );
+        assert_eq!(diff.scenes_added, vec!["Intro"]);
+        assert!(diff.scenes_removed.is_empty(), "no scene left the file");
+        assert_eq!(
+            diff.sources_added,
+            vec!["Logo Big"],
+            "the image was renamed in OBS"
+        );
+        assert_eq!(
+            diff.sources_removed,
+            vec!["Logo"],
+            "a rename is one removed and one added name, never a guess"
+        );
+        // The denoiser is a difference the import could not report, and the
+        // renamed image no longer produces the note the old name produced.
+        let denoise = ObsImportNote::UnsupportedSource {
+            name: "Denoise".to_string(),
+            obs_id: "obs_nvidia_denoiser".to_string(),
+        };
+        assert!(imported(LATER).report.notes.contains(&denoise));
+        assert!(
+            diff.notes_added >= 1,
+            "the denoiser is a difference the import did not report: {diff:?}"
+        );
+        assert!(
+            diff.notes_resolved >= 1,
+            "the notes that named the old image do not apply any more: {diff:?}"
+        );
+        assert!(!diff.is_empty());
+        let text = diff.describe();
+        assert!(text.contains("Intro"), "{text}");
+        assert!(text.contains("Logo Big"), "{text}");
+    }
+
+    #[test]
+    fn a_record_survives_a_round_trip_through_json() {
+        let record = record(LATER);
+
+        let json = serde_json::to_string(&record).expect("the record serializes");
+        let back: ObsImportRecord =
+            serde_json::from_str(&json).expect("a stored record reads back");
+
+        assert_eq!(back, record, "the GUI persists this across restarts");
     }
 }

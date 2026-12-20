@@ -453,6 +453,9 @@ const UI_TEXT_SINKS: &[(&str, usize)] = &[
     // The explicit widgets behind `ui.label`/`ui.button`.
     ("egui::Button::new", 0),
     ("egui::Label::new", 0),
+    // A slider's track label is user-visible text (`Slider::text`); the mixer's
+    // gain sliders showed a hard-coded "Sys"/"Mic" there.
+    (".text", 0),
 ];
 
 /// Bindings whose value is UI text, so a literal block value in one is visible.
@@ -1016,6 +1019,16 @@ fn ui_text_literal_scan_catches_the_record_view_regression() {
     assert!(found
         .iter()
         .any(|offender| offender.literal == "\"⏹ Stop Recording\""));
+
+    // A slider track label is visible text too, not a widget title.
+    let slider = r#"ui.add(egui::Slider::new(&mut gain, -30.0..=30.0).text("Sys"));"#;
+    let found = scan_ui_text_literals("sample.rs", slider);
+    assert_eq!(
+        found.len(),
+        1,
+        "the scan must flag a hard-coded slider track label"
+    );
+    assert_eq!(found[0].literal, "\"Sys\"");
 
     // The fixed form: translated text, optional glyph prefixes and a comment
     // that merely mentions a literal are all allowed.

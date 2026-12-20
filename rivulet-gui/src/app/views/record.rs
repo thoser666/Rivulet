@@ -586,6 +586,16 @@ impl RivuletApp {
         if let Some(signal) = &self.stop_signal {
             signal.store(true, Ordering::SeqCst);
         }
+        #[cfg(target_os = "windows")]
+        {
+            // Read the counter before the feed is dropped: the note under the
+            // status outlives the session it describes.
+            self.last_dropped = Some(self.feed_dropped());
+            // Stop the capture worker before the teardown pushes EOS: it holds
+            // its own pipeline handle and must not push into a finalizing
+            // session.
+            self.game_feed = None;
+        }
         // Teardown runs on a background thread so the UI never freezes for the
         // EOS wait / auto-remux / cloud upload (see stop_recording_background).
         self.begin_background_stop();
@@ -630,6 +640,35 @@ impl RivuletApp {
         // start/stop never requires a view switch. The routing matrix stays
         // in the Mixer view; here the sources show volume/mute + badges.
         self.draw_inline_audio_mixer(ui);
+    }
+
+    /// Frames the capture slot dropped this session.
+    ///
+    /// Live while a feed runs, zero without a feed. The value the stop keeps in
+    /// `last_dropped` is what the note under the status shows afterwards.
+    fn feed_dropped(&self) -> u64 {
+        #[cfg(target_os = "windows")]
+        {
+            self.game_feed
+                .as_ref()
+                .map_or(0, |feed| feed.dropped_frames())
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            0
+        }
+    }
+
+    /// Draw the session notes under the record status: a warning when the take
+    /// runs without sound, and the frames the capture slot dropped.
+    pub(crate) fn draw_record_notes(&self, ui: &mut egui::Ui, colors: &theme::StatusColors) {
+        if let Some(warning) = &self.audio_warning {
+            ui.colored_label(colors.warning, warning);
+        }
+        let dropped = self.last_dropped.unwrap_or_else(|| self.feed_dropped());
+        if dropped > 0 {
+            ui.colored_label(colors.warning, dropped_note(self.locale, dropped));
+        }
     }
 
     /// Live performance metrics line for the recording UI
@@ -1101,6 +1140,7 @@ impl RivuletApp {
             if let Some(status) = &self.record_status {
                 ui.colored_label(colors.info, status);
             }
+            self.draw_record_notes(ui, colors);
         }
 
         #[cfg(target_os = "linux")]
@@ -1449,6 +1489,7 @@ impl RivuletApp {
             if let Some(status) = &self.record_status {
                 ui.colored_label(colors.info, status);
             }
+            self.draw_record_notes(ui, colors);
         }
 
         #[cfg(target_os = "macos")]

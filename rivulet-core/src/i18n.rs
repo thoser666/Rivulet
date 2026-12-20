@@ -146,6 +146,39 @@ impl Locale {
                 ("recording_preview_select_source", "Select a source to preview it."),
                 ("recording_saved", "Recording saved."),
                 ("recording_finalizing", "Finalizing recording…"),
+                (
+                    "recording_check_ok",
+                    "Recording saved: {0}s, video and audio."
+                ),
+                (
+                    "recording_check_video_only",
+                    "Recording saved: {0}s, video only (no audio track)."
+                ),
+                (
+                    "recording_check_ok_no_duration",
+                    "Recording saved: video and audio, duration not reported."
+                ),
+                (
+                    "recording_check_video_only_no_duration",
+                    "Recording saved: video only (no audio track), duration not reported."
+                ),
+                (
+                    "recording_check_no_video",
+                    "Recording saved, but the file has no video track."
+                ),
+                (
+                    "recording_check_failed",
+                    "Recording saved, but the file could not be read: {0}"
+                ),
+                (
+                    "record_no_audio_source",
+                    "This take records no audio: no audio source is active or reachable."
+                ),
+                (
+                    "record_dropped_note",
+                    "The capture dropped {0} frames: the game ran faster than the file could take."
+                ),
+                ("audio_source_level", "Level"),
                 ("mac_permission_hint", "Enable Screen Recording for Rivulet in System Settings → Privacy & Security → Screen Recording, then reopen Rivulet to list monitors and windows."),
                 ("mac_video_only_hint", "Video-only recording (no system/mic audio capture yet)."),
                 ("mac_audio_hint", "Audio: system via loopback driver (BlackHole/Soundflower/VB-Cable) + microphone, recorded on separate tracks."),
@@ -260,6 +293,7 @@ impl Locale {
                 ("browser_css", "Custom CSS"),
                 ("browser_frame_ready", "Browser frame ready: {0}×{1} (#{2})"),
                 ("browser_preview_pending", "Waiting for the webview renderer…"),
+                ("browser_no_source", "Add or select a browser source to configure it."),
                 ("alert_overlay_title", "Alert overlay import"),
                 ("alert_provider_streamlabs", "Streamlabs"),
                 ("alert_provider_streamelements", "StreamElements"),
@@ -422,6 +456,8 @@ impl Locale {
                 ("filter_noise_gate", "Gate (System)"),
                 ("filter_expander", "Exp (System)"),
                 ("filter_gain", "Gain (dB)"),
+                ("filter_track_system", "Sys"),
+                ("filter_track_microphone", "Mic"),
                 ("filter_eq", "10-band EQ"),
                 ("eq_system", "System"),
                 ("eq_microphone", "Mic"),
@@ -906,6 +942,42 @@ Discord Rich Presence. Never includes stream keys, URLs, paths or window titles.
                     "obs_import_applied_notes",
                     "OBS collection imported from {0} ({1} difference(s) noted).",
                 ),
+                ("scenes_obs_recheck", "Check the OBS file"),
+                (
+                    "scenes_obs_recheck_hint",
+                    "Read the collection file this import came from again and show what changed in OBS since then",
+                ),
+                ("obs_recheck_title", "OBS file changed"),
+                ("obs_recheck_path", "File: {0}"),
+                (
+                    "obs_recheck_unchanged",
+                    "Nothing changed in this file since the import.",
+                ),
+                (
+                    "obs_recheck_collection",
+                    "The collection is now called {1} (it was {0}).",
+                ),
+                ("obs_recheck_scenes_added", "Scenes added in OBS:"),
+                ("obs_recheck_scenes_removed", "Scenes no longer in the file:"),
+                ("obs_recheck_sources_added", "Sources added in OBS:"),
+                ("obs_recheck_sources_removed", "Sources no longer in the file:"),
+                (
+                    "obs_recheck_notes_added",
+                    "{0} difference(s) the import did not report.",
+                ),
+                (
+                    "obs_recheck_notes_resolved",
+                    "{0} difference(s) the import reported are gone.",
+                ),
+                ("obs_recheck_import", "Import again"),
+                (
+                    "obs_recheck_failed",
+                    "Could not read the OBS collection again: {0}",
+                ),
+                (
+                    "obs_recheck_none",
+                    "There is no imported OBS collection to check.",
+                ),
                 ("scenes_hotkey", "Scene hotkey"),
                 ("scene_overlay", "Scene overlay"),
                 ("scene_overlay_enabled", "Enable overlay"),
@@ -918,6 +990,18 @@ Discord Rich Presence. Never includes stream keys, URLs, paths or window titles.
                 ("chroma_key_similarity", "Similarity"),
                 ("chroma_key_smoothness", "Smoothness"),
                 ("multi_view_enabled", "Show multi-view scene grid"),
+                ("multiview_title", "Multi-view"),
+                ("multiview_preview_badge", "Preview"),
+                ("multiview_not_ready", "Not ready"),
+                ("scene_health_no_sources", "The scene has no source."),
+                ("scene_health_all_hidden", "Every source in the scene is hidden."),
+                (
+                    "scene_health_no_device",
+                    "{0} has no capture device chosen."
+                ),
+                ("scene_warning_title", "This scene is not ready"),
+                ("scene_warning_body", "Switch to {0} anyway?"),
+                ("scene_warning_switch", "Switch anyway"),
                 ("projector_open", "Open projector preview"),
                 ("projector_close", "Close projector preview"),
                 ("projector_fallback", "Projector preview is available in this window; a separate-display backend is pending."),
@@ -1010,6 +1094,7 @@ Discord Rich Presence. Never includes stream keys, URLs, paths or window titles.
                 ("composition_device_attached", "Source added with device \"{0}\"."),
                 ("composition_empty", "No sources in this scene yet."),
                 ("composition_layers", "Layers"),
+                ("composition_layers_hint", "Top row is the front layer."),
                 ("composition_properties", "Source properties"),
                 ("composition_visible", "Visible"),
                 ("composition_locked", "Locked"),
@@ -1017,8 +1102,8 @@ Discord Rich Presence. Never includes stream keys, URLs, paths or window titles.
                 ("composition_size", "Size"),
                 ("composition_opacity", "Opacity"),
                 ("composition_crop", "Crop"),
-                ("composition_lower", "Lower"),
-                ("composition_raise", "Raise"),
+                ("composition_lower", "Send backward"),
+                ("composition_raise", "Bring forward"),
                 ("composition_duplicate_source", "Duplicate source"),
                 ("composition_copy", "Copy item"),
                 ("composition_filters_window", "Filters"),
@@ -1030,7 +1115,7 @@ Discord Rich Presence. Never includes stream keys, URLs, paths or window titles.
                 ("composition_menu_order", "Order"),
                 ("composition_menu_front", "Bring to front"),
                 ("composition_menu_back", "Send to back"),
-                ("composition_drag_hint", "Drag a layer onto another to change the order."),
+                ("composition_drag_hint", "Drag a layer onto another. The upper half puts it in front, the lower half behind."),
                 ("composition_order_changed", "Layer order changed."),
                 ("obs_welcome_title", "Welcome to Rivulet"),
                 ("obs_welcome_intro", "You can take over your OBS scene collection. Rivulet reads the file OBS saves and keeps your scene order, sources and item positions."),
@@ -1209,6 +1294,39 @@ Discord Rich Presence. Never includes stream keys, URLs, paths or window titles.
                 ("recording_preview_select_source", "Wähle eine Quelle für die Vorschau aus."),
                 ("recording_saved", "Aufnahme gespeichert."),
                 ("recording_finalizing", "Aufnahme wird finalisiert…"),
+                (
+                    "recording_check_ok",
+                    "Aufnahme gespeichert: {0}s, Bild und Ton."
+                ),
+                (
+                    "recording_check_video_only",
+                    "Aufnahme gespeichert: {0}s, nur Bild (keine Tonspur)."
+                ),
+                (
+                    "recording_check_ok_no_duration",
+                    "Aufnahme gespeichert: Bild und Ton, Dauer unbekannt."
+                ),
+                (
+                    "recording_check_video_only_no_duration",
+                    "Aufnahme gespeichert: nur Bild (keine Tonspur), Dauer unbekannt."
+                ),
+                (
+                    "recording_check_no_video",
+                    "Aufnahme gespeichert, aber die Datei hat keine Bildspur."
+                ),
+                (
+                    "recording_check_failed",
+                    "Aufnahme gespeichert, aber die Datei ist nicht lesbar: {0}"
+                ),
+                (
+                    "record_no_audio_source",
+                    "Diese Aufnahme hat keinen Ton: keine Tonquelle ist aktiv oder erreichbar."
+                ),
+                (
+                    "record_dropped_note",
+                    "Die Aufnahme hat {0} Bilder verworfen: das Spiel lief schneller, als die Datei aufnehmen konnte."
+                ),
+                ("audio_source_level", "Pegel"),
                 ("mac_permission_hint", "Aktiviere Bildschirmaufnahme für Rivulet in Systemeinstellungen → Datenschutz & Sicherheit → Bildschirmaufnahme und starte Rivulet danach neu, um Monitore und Fenster aufzulisten."),
                 ("mac_video_only_hint", "Nur-Video-Aufnahme (noch keine System-/Mikrofon-Audioaufnahme)."),
                 ("mac_audio_hint", "Audio: System über Loopback-Treiber (BlackHole/Soundflower/VB-Cable) + Mikrofon, als getrennte Spuren aufgenommen."),
@@ -1320,6 +1438,7 @@ Discord Rich Presence. Never includes stream keys, URLs, paths or window titles.
                 ("browser_css", "Benutzerdefiniertes CSS"),
                 ("browser_frame_ready", "Browser-Frame bereit: {0}×{1} (#{2})"),
                 ("browser_preview_pending", "Warte auf den Webview-Renderer…"),
+                ("browser_no_source", "Füge eine Browserquelle hinzu oder wähle eine aus, um sie einzurichten."),
                 ("alert_overlay_title", "Alert-Overlay importieren"),
                 ("alert_provider_streamlabs", "Streamlabs"),
                 ("alert_provider_streamelements", "StreamElements"),
@@ -1482,6 +1601,8 @@ Discord Rich Presence. Never includes stream keys, URLs, paths or window titles.
                 ("filter_noise_gate", "Gate (System)"),
                 ("filter_expander", "Exp (System)"),
                 ("filter_gain", "Verstärkung (dB)"),
+                ("filter_track_system", "System"),
+                ("filter_track_microphone", "Mikro"),
                 ("filter_eq", "10-Band-EQ"),
                 ("eq_system", "System"),
                 ("eq_microphone", "Mikro"),
@@ -1969,6 +2090,48 @@ Discord Rich Presence. Enthält nie Stream-Keys, URLs, Pfade oder Fenstertitel."
                     "obs_import_applied_notes",
                     "OBS-Sammlung importiert aus {0} ({1} Abweichung(en) vermerkt).",
                 ),
+                ("scenes_obs_recheck", "OBS-Datei prüfen"),
+                (
+                    "scenes_obs_recheck_hint",
+                    "Die Szenensammlungsdatei, aus der importiert wurde, erneut lesen und zeigen, was sich in OBS geändert hat",
+                ),
+                ("obs_recheck_title", "OBS-Datei hat sich geändert"),
+                ("obs_recheck_path", "Datei: {0}"),
+                (
+                    "obs_recheck_unchanged",
+                    "In dieser Datei hat sich seit dem Import nichts geändert.",
+                ),
+                (
+                    "obs_recheck_collection",
+                    "Die Sammlung heißt jetzt {1} (vorher {0}).",
+                ),
+                ("obs_recheck_scenes_added", "In OBS hinzugefügte Szenen:"),
+                (
+                    "obs_recheck_scenes_removed",
+                    "Szenen nicht mehr in der Datei:",
+                ),
+                ("obs_recheck_sources_added", "In OBS hinzugefügte Quellen:"),
+                (
+                    "obs_recheck_sources_removed",
+                    "Quellen nicht mehr in der Datei:",
+                ),
+                (
+                    "obs_recheck_notes_added",
+                    "{0} Abweichung(en), die der Import nicht gemeldet hat.",
+                ),
+                (
+                    "obs_recheck_notes_resolved",
+                    "{0} gemeldete Abweichung(en) sind behoben.",
+                ),
+                ("obs_recheck_import", "Erneut importieren"),
+                (
+                    "obs_recheck_failed",
+                    "OBS-Sammlung konnte nicht erneut gelesen werden: {0}",
+                ),
+                (
+                    "obs_recheck_none",
+                    "Es wurde noch keine OBS-Sammlung importiert.",
+                ),
                 ("scenes_hotkey", "Szenen-Hotkey"),
                 ("scene_overlay", "Szenen-Overlay"),
                 ("scene_overlay_enabled", "Overlay aktivieren"),
@@ -1981,6 +2144,21 @@ Discord Rich Presence. Enthält nie Stream-Keys, URLs, Pfade oder Fenstertitel."
                 ("chroma_key_similarity", "Ähnlichkeit"),
                 ("chroma_key_smoothness", "Weichheit"),
                 ("multi_view_enabled", "Szenen-Multiview anzeigen"),
+                ("multiview_title", "Multiview"),
+                ("multiview_preview_badge", "Vorschau"),
+                ("multiview_not_ready", "Nicht bereit"),
+                ("scene_health_no_sources", "Die Szene hat keine Quelle."),
+                (
+                    "scene_health_all_hidden",
+                    "Alle Quellen der Szene sind ausgeblendet."
+                ),
+                (
+                    "scene_health_no_device",
+                    "Für {0} ist kein Aufnahmegerät gewählt."
+                ),
+                ("scene_warning_title", "Diese Szene ist nicht bereit"),
+                ("scene_warning_body", "Trotzdem zu {0} wechseln?"),
+                ("scene_warning_switch", "Trotzdem wechseln"),
                 ("projector_open", "Projektorvorschau öffnen"),
                 ("projector_close", "Projektorvorschau schließen"),
                 ("projector_fallback", "Die Projektorvorschau ist in diesem Fenster verfügbar; ein Backend für separate Displays folgt."),
@@ -2073,6 +2251,7 @@ Discord Rich Presence. Enthält nie Stream-Keys, URLs, Pfade oder Fenstertitel."
                 ("composition_device_attached", "Quelle mit Gerät \"{0}\" hinzugefügt."),
                 ("composition_empty", "Diese Szene enthält noch keine Quellen."),
                 ("composition_layers", "Ebenen"),
+                ("composition_layers_hint", "Die oberste Zeile ist die vordere Ebene."),
                 ("composition_properties", "Quelleneigenschaften"),
                 ("composition_visible", "Sichtbar"),
                 ("composition_locked", "Gesperrt"),
@@ -2080,8 +2259,8 @@ Discord Rich Presence. Enthält nie Stream-Keys, URLs, Pfade oder Fenstertitel."
                 ("composition_size", "Größe"),
                 ("composition_opacity", "Deckkraft"),
                 ("composition_crop", "Beschnitt"),
-                ("composition_lower", "Nach unten"),
-                ("composition_raise", "Nach oben"),
+                ("composition_lower", "Nach hinten"),
+                ("composition_raise", "Nach vorne"),
                 ("composition_duplicate_source", "Quelle duplizieren"),
                 ("composition_copy", "Element kopieren"),
                 ("composition_filters_window", "Filter"),
@@ -2093,7 +2272,7 @@ Discord Rich Presence. Enthält nie Stream-Keys, URLs, Pfade oder Fenstertitel."
                 ("composition_menu_order", "Reihenfolge"),
                 ("composition_menu_front", "Ganz nach vorn"),
                 ("composition_menu_back", "Ganz nach hinten"),
-                ("composition_drag_hint", "Ziehe eine Ebene auf eine andere, um die Reihenfolge zu ändern."),
+                ("composition_drag_hint", "Ziehe eine Ebene auf eine andere. Die obere Hälfte setzt sie nach vorn, die untere nach hinten."),
                 ("composition_order_changed", "Ebenen-Reihenfolge geändert."),
                 ("obs_welcome_title", "Willkommen bei Rivulet"),
                 ("obs_welcome_intro", "Du kannst deine OBS-Szenensammlung übernehmen. Rivulet liest die Datei, die OBS speichert, und behält Szenen-Reihenfolge, Quellen und Positionen bei."),
