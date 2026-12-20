@@ -155,9 +155,10 @@ The top bar and navigation use the shared translucent `theme::glass_frame()`.
     of the encoded frame.
   - *Tiles*: `rivulet_core::layer_tile_color` is the one colour table for layers
     without live pixels. Screen, game and webcam layers carry the capture
-    texture, browser layers the newest `BrowserFrame` (uploaded once per
-    renderer sequence, and only while the composed scene has a browser layer);
-    a browser layer with no frame yet keeps its tile; audio layers paint
+    texture, browser layers the newest `BrowserFrame` of their own source
+    (one preview texture per active browser source, uploaded once per renderer
+    sequence while that source is on screen); a browser layer with no frame
+    yet keeps its tile; audio layers paint
     nothing, and a rotated tile is drawn as the rotated quad the rasterizer
     fills.
 
@@ -203,14 +204,14 @@ The top bar and navigation use the shared translucent `theme::glass_frame()`.
   hard-coded alpha color. Component fills and text colors should derive from
   this palette or `StatusColors`; image white is only valid as a texture tint.
 - **Scene management**: keep the active collection and profile visible near scene controls. Duplication must create a fresh identity and must not implicitly bind the copy to existing scenes; provide explicit feedback for the resulting action. Collections/profiles expose named context and JSON import/export; imported state starts with empty undo/redo history, while applying profile-specific settings remains a follow-up.
-- **Composition**: scene bindings own their transform, crop, visibility, lock, and z-order. Composition edits must target the binding—not the source default—so the same source can be laid out differently per scene. The Scenes view exposes these properties in a layer/source editor; native media rendering, transform copy/paste, and binding-level undo history remain follow-up work.
+- **Composition**: scene bindings own their transform, crop, visibility, lock, and z-order. Composition edits must target the binding—not the source default—so the same source can be laid out differently per scene. The Scenes view exposes these properties in a layer/source editor; its layer list shows the front layer in the top row (matching paint order), drops a dragged row in front of or behind another row based on the hovered half, and offers explicit back, backward, forward and front buttons. Native media rendering, transform copy/paste, and binding-level undo history remain follow-up work.
 - **Transitions**: expose Cut and Fade beside scene controls. Fade duration is bounded and shown in
   milliseconds; scene switches start a transition without blocking the egui frame loop. Use
   `request_repaint_after` for progress updates rather than a busy loop. Stinger transitions are a later extension.
 - **Studio Mode**: keep Preview and Program roles explicit. Selecting a scene changes Preview only;
   `Take` promotes it to Program through the configured Cut/Fade transition. Composition editing in
   Studio Mode targets Preview, while the live Program scene remains unchanged until Take.
-- **Scene snapshots**: keep the export action beside scene context controls and clearly state what is exported. The current cross-platform snapshot is a deterministic 1920×1080 layout PNG with visible layers, scene-local transforms, opacity, visibility, and z-order. Layers that supply a real RGBA frame (e.g. the browser source) are composited as actual source pixels; the remaining source kinds fall back to stable source-kind tiles until their native renderers are connected (#217).
+- **Scene snapshots**: keep the export action beside scene context controls and clearly state what is exported. The current cross-platform snapshot is a deterministic 1920×1080 layout PNG with visible layers, scene-local transforms, opacity, visibility, and z-order. Layers that supply a real RGBA frame (each browser layer from its own source's newest frame) are composited as actual source pixels; the remaining source kinds fall back to stable source-kind tiles until their native renderers are connected (#217).
 - **M2 reviewability**: every new scene/source workflow must have a visible active state,
   immediate success/error feedback, keyboard/focus behavior, and a documented failure path.
   Validate it across the profiles and workflows in [`m2-ui-ux-review.md`](m2-ui-ux-review.md)
@@ -236,7 +237,7 @@ The contract is **bilinear on both sides**:
 
 - The picture uploads capture and browser frames with
   `egui::TextureOptions::LINEAR` (`RecordingPreview::update`,
-  `upload_browser_preview`), so scaling happens in the GPU filter.
+  `upload_browser_previews`), so scaling happens in the GPU filter.
 - `SceneSnapshot::render_rgba` — the compositor behind recording, streaming,
   export and `rivulet render` — interpolates bilinearly with the same mapping: a
   canvas pixel centre maps onto the source as

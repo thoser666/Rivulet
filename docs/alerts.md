@@ -14,19 +14,20 @@ Supported providers (any https widget URL works, these two are guided):
 
 ## Importing an alert overlay
 
-1. Open the **Scenes** view (browser source panel).
+1. Open the **Scenes** view and select the browser source to edit (the panel
+   edits the selected browser source).
 2. Under **Alert overlay import**, pick the provider (**Streamlabs**,
    **StreamElements**, or **Custom URL**).
 3. Paste the **widget token** from your dashboard (for Streamlabs /
    StreamElements) or the full https URL (for Custom).
 4. Click **Import overlay** — the widget URL is built, validated, and loaded
-   into the browser source. The token is cleared immediately and is never
+   into that browser source. The token is cleared immediately and is never
    logged.
 
 The provider dropdown and token field are purely import helpers: they build
-the URL and hand it to the existing browser source. You can still edit the
-URL manually afterwards (Apply URL), or paste any other https widget URL
-directly.
+the URL and hand it to the panel's browser source (or to the browser template
+when the collection has no browser source yet). You can still edit the URL
+manually afterwards (Apply URL), or paste any other https widget URL directly.
 
 > **Tip:** after importing, disable **Allow interaction** on the browser
 > source so the alert overlay never steals pointer/keyboard focus.
