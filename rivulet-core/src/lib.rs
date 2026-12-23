@@ -351,6 +351,16 @@ pub use source::{
     ChromaKey, Crop, SceneItemClipboard, SceneSource, Source, SourceKind, SourceManager, Transform,
 };
 
+/// Guided Gaming scene creation (#495): plan validation and scene assembly.
+pub mod gaming_setup;
+pub use gaming_setup::{
+    create_gaming_scene, gaming_capture_transform, gaming_webcam_pip_transform,
+    unique_gaming_scene_name, GamingAudioSelection, GamingCaptureKind, GamingCaptureSelection,
+    GamingDeviceKind, GamingSetupError, GamingSetupOutcome, GamingSetupPlan, GamingWebcamSelection,
+    GAMING_CANVAS_HEIGHT, GAMING_CANVAS_WIDTH, GAMING_SCENE_NAME, GAMING_WEBCAM_HEIGHT,
+    GAMING_WEBCAM_MARGIN, GAMING_WEBCAM_WIDTH,
+};
+
 /// Import an OBS Studio scene collection into the scene and source model.
 pub mod obs_import;
 pub use obs_import::{
