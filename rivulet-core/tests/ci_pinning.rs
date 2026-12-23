@@ -3476,9 +3476,16 @@ fn dependabot_auto_merge_workflow_is_wired_up() {
     let security = read("docs/security.md");
     assert!(
         security.contains("Alert #100")
+            && security.contains("Alert #101")
             && security.contains("dismissed as *won't fix*")
             && security.contains("the workflow can enable auto-merge without"),
-        "docs/security.md must document the Alert #100 dismissal and its revisit condition"
+        "docs/security.md must document the Alert #100/#101 dismissal and its revisit condition"
+    );
+    assert!(
+        security.contains("| #101 | `TokenPermissionsID` | `won't fix` |")
+            && security
+                .contains("text-missing:.github/workflows/dependabot-auto-merge.yml:contents: write"),
+        "the dismissed-alert register must re-check Alert #101 so the accepted write scope cannot drift silently"
     );
     assert!(
         !code.contains("actions/checkout") && !code.contains("git checkout"),
@@ -12213,6 +12220,7 @@ fn dismissed_alerts_are_registered_and_rechecked() {
     for marker in [
         "derive-debug:rivulet-core/src/chat.rs:ChatConfig",
         "derive-debug:rivulet-core/src/stream.rs:StreamSettings",
+        "text-missing:.github/workflows/dependabot-auto-merge.yml:contents: write",
         "Revisit when",
         "grandfathered",
     ] {
@@ -12221,6 +12229,8 @@ fn dismissed_alerts_are_registered_and_rechecked() {
     let checker = read("scripts/check-dismissed-alerts.py");
     for marker in [
         "derive-debug",
+        "text-missing",
+        "text-present",
         "state=dismissed",
         "REGISTER_HEADING",
         "REGISTER_ENFORCED_FROM",

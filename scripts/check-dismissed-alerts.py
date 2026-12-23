@@ -27,6 +27,8 @@ evaluate mechanically is prose with a table around it:
 
   derive-debug:<path>:<Type>   true when `<Type>` in `<path>` carries
                                `#[derive(.., Debug, ..)]` again.
+  text-missing:<path>:<text>   true when `<text>` is absent from `<path>`.
+  text-present:<path>:<text>   true when `<text>` is present in `<path>`.
 
 Usage:
   scripts/check-dismissed-alerts.py [--repo OWNER/NAME] [--json | --comment]
@@ -59,6 +61,9 @@ SECURITY_DOC = "docs/security.md"
 REGISTER_HEADING = "### Dismissed alert register"
 REGISTER_COLUMNS = ["alert", "rule", "reason", "revisit when", "machine check"]
 DERIVE_CHECK = "derive-debug"
+TEXT_MISSING_CHECK = "text-missing"
+TEXT_PRESENT_CHECK = "text-present"
+CHECK_KINDS = (DERIVE_CHECK, TEXT_MISSING_CHECK, TEXT_PRESENT_CHECK)
 
 # Dismissals that predate the register are grandfathered: they were made
 # before there was a place to record a revisit condition, and demanding a row
@@ -162,12 +167,16 @@ def split_checks(cell: str) -> list[str]:
 
 
 def parse_check(spec: str) -> tuple[str, str, str]:
-    """Split a machine check into (kind, path, symbol)."""
-    parts = spec.split(":")
-    if len(parts) != 3 or parts[0] != DERIVE_CHECK or not parts[1] or not parts[2]:
+    """Split a machine check into (kind, path, symbol).
+
+    `spec.split(":", 2)` keeps colons inside the needle intact, so a text check
+    can name workflow lines such as `contents: write`.
+    """
+    parts = spec.split(":", 2)
+    if len(parts) != 3 or parts[0] not in CHECK_KINDS or not parts[1] or not parts[2]:
+        supported = ", ".join(f"'{kind}:<path>:<symbol>'" for kind in CHECK_KINDS)
         raise RegisterError(
-            f"unknown machine check {spec!r}; the supported kind is "
-            f"'{DERIVE_CHECK}:<path>:<Type>'"
+            f"unknown machine check {spec!r}; the supported kinds are {supported}"
         )
     return parts[0], parts[1], parts[2]
 
@@ -274,25 +283,32 @@ def evaluate(
             except RegisterError as error:
                 failures.append(f"#{number}: {error}")
                 continue
-            if kind != DERIVE_CHECK:
-                failures.append(f"#{number}: unsupported machine check kind '{kind}'")
-                continue
-
             source = read_source(path)
             if source is None:
                 failures.append(
                     f"#{number} machine check points at a file that does not exist: {path}"
                 )
                 continue
-            try:
-                back = derives_debug(source, type_name)
-            except RegisterError as error:
-                failures.append(f"#{number}: {error}")
-                continue
+
+            if kind == TEXT_MISSING_CHECK:
+                back = type_name not in source
+                detail = f"`{path}` no longer contains `{type_name}`"
+            elif kind == TEXT_PRESENT_CHECK:
+                back = type_name in source
+                detail = f"`{path}` contains `{type_name}` again"
+            else:
+                try:
+                    back = derives_debug(source, type_name)
+                except RegisterError as error:
+                    failures.append(f"#{number}: {error}")
+                    continue
+                detail = (
+                    f"`{type_name}` in {path} derives `Debug` again"
+                )
             if back:
                 failures.append(
-                    f"#{number} revisit condition is back: `{type_name}` in {path} derives "
-                    "`Debug` again - re-triage the alert before dismissing it again"
+                    f"#{number} revisit condition is back: {detail} - "
+                    "re-triage the alert before dismissing it again"
                 )
 
     return failures, legacy
@@ -378,6 +394,7 @@ def self_test() -> None:
             "| --- | --- | --- | --- | --- |",
             "| #93 | `rust/cleartext-logging` | `false positive` | a chat config derives `Debug` again | `derive-debug:rivulet-core/src/chat.rs:ChatConfig` |",
             "| #7 | `RuleID` | `used in tests` | the fixture is removed | `derive-debug:src/x.rs:Thing` |",
+            "| #8 | `TokenPermissionsID` | `won't fix` | the workflow still needs its write scope | `text-missing:.github/workflows/wf.yml:contents: write; text-present:.github/workflows/wf.yml:actions/checkout` |",
             "",
             "### Dependabot alert management",
             "",
@@ -385,12 +402,12 @@ def self_test() -> None:
         ]
     )
     rows = parse_register(doc)
-    assert [row["alert"] for row in rows] == [93, 7], rows
+    assert [row["alert"] for row in rows] == [93, 7, 8], rows
     assert rows[0]["reason"] == "false positive", rows[0]
     assert rows[0]["machine check"] == "derive-debug:rivulet-core/src/chat.rs:ChatConfig"
     # The register stops at the next heading: an unrelated table below must not
     # be parsed as register rows.
-    assert len(rows) == 2
+    assert len(rows) == 3
 
     # A missing section, a wrong header and a malformed row all fail loudly.
     for broken in (
@@ -438,8 +455,39 @@ def self_test() -> None:
         },
     }
     source_other = "#[derive(Clone)]" + chr(10) + "pub struct Thing {}" + chr(10)
-    sources = {"rivulet-core/src/chat.rs": source_manual, "src/x.rs": source_other}
+    workflow = "permissions:\n  contents: write\n"
+    sources = {
+        "rivulet-core/src/chat.rs": source_manual,
+        "src/x.rs": source_other,
+        ".github/workflows/wf.yml": workflow,
+    }
+    dismissed[8] = {
+        "number": 8,
+        "rule": {"id": "TokenPermissionsID"},
+        "dismissed_reason": "won't fix",
+        "dismissed_at": "2026-12-23T12:00:00Z",
+    }
     assert evaluate(rows, dismissed, sources.get)[0] == []
+
+    # Text checks keep colons in the needle and fail when the revisit
+    # condition returns: required text vanished or forbidden text came back.
+    assert parse_check("text-missing:.github/workflows/wf.yml:contents: write") == (
+        "text-missing",
+        ".github/workflows/wf.yml",
+        "contents: write",
+    )
+    text_back, _ = evaluate(
+        rows,
+        dismissed,
+        {**sources, ".github/workflows/wf.yml": "permissions:\n  contents: read\n"}.get,
+    )
+    assert any("#8 revisit condition is back" in failure for failure in text_back), text_back
+    present_back, _ = evaluate(
+        rows,
+        dismissed,
+        {**sources, ".github/workflows/wf.yml": workflow + "- uses: actions/checkout@v4\n"}.get,
+    )
+    assert any("#8 revisit condition is back" in failure for failure in present_back), present_back
 
     # The revisit condition coming back is the failure this script exists for.
     back, _ = evaluate(rows, dismissed, {**sources, "rivulet-core/src/chat.rs": source_derived}.get)
@@ -477,6 +525,7 @@ def self_test() -> None:
         {
             93: dismissed[93],
             7: dismissed[7],
+            8: dismissed[8],
             5: {
                 "number": 5,
                 "rule": {"id": "Old"},
@@ -487,7 +536,7 @@ def self_test() -> None:
     )
     assert old_failures == [] and legacy == 1, (old_failures, legacy)
     # A dismissal with no timestamp cannot be placed and is a failure.
-    no_stamp, _ = evaluate(rows, {93: dismissed[93], 7: dismissed[7], 4: {"number": 4, "rule": {"id": "R"}}}, sources.get)
+    no_stamp, _ = evaluate(rows, {93: dismissed[93], 7: dismissed[7], 8: dismissed[8], 4: {"number": 4, "rule": {"id": "R"}}}, sources.get)
     assert any("#4" in failure and "timestamp" in failure for failure in no_stamp), no_stamp
 
     # A cell may carry several checks separated by ';'.
@@ -512,6 +561,8 @@ def self_test() -> None:
     # Unknown checks and missing files are failures, never silent passes.
     bad_check = [{**rows[0], "machine check": "grep-for:whatever"}]
     assert any("unknown machine check" in failure for failure in evaluate(bad_check, dismissed, sources.get)[0])
+    empty_text = [{**rows[0], "machine check": "text-missing:src/x.rs:"}]
+    assert any("unknown machine check" in failure for failure in evaluate(empty_text, dismissed, sources.get)[0])
     missing_file, _ = evaluate(rows, dismissed, lambda path: None)
     assert any("does not exist" in failure for failure in missing_file), missing_file
 

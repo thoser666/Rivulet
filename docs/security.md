@@ -179,7 +179,8 @@ Current state:
   (`dependabot-auto-merge.yml` and `weekly-promotion.yml`) and failed the
   `Scorecard` code-scanning check, which blocked the merge.
   `.github/workflows/dependabot-auto-merge.yml` carries the same pattern
-  (Alert #56 on `develop`, and Alert #100 on PR #507).
+  (Alert #56 on `develop`, Alert #100 on PR #507, and Alert #101 on `develop`
+  after PR #507 merged).
   This is accepted deliberately: the `promote` job genuinely has to move the
   `weekly-latest` tag, so no narrower correct configuration exists, and
   Scorecard's heuristic cannot tell a needed write from an unneeded one.
@@ -194,6 +195,21 @@ Current state:
   head commit, never checks out PR code, and the `develop` ruleset remains the
   final merge gate. The dismissal applies to the PR ref; the accepted pattern
   on `develop` is Alert #56 (grandfathered before the register).
+  **Revisit when:** the workflow can enable auto-merge without
+  `contents: write`/`pull-requests: write`, stops being limited to Dependabot
+  PRs, or starts checking out PR code.
+- **Alert #101 (`TokenPermissionsID`, high, dismissed as *won't fix*):**
+  the same Scorecard `Token-Permissions` finding on `develop` for
+  `.github/workflows/dependabot-auto-merge.yml` after PR #507 merged. The root
+  fix was already tried and rejected for #85: narrowing the scopes to the job
+  level still emits the finding, and `gh pr merge --auto` needs both
+  `contents: write` and `pull-requests: write`. The workflow keeps the #100
+  firewall: it runs only after a successful `CI` run for same-repository
+  `dependabot/` PRs, verifies the PR author is `dependabot[bot]`, targets
+  `develop` at the CI-tested head commit, never checks out PR code, and the
+  `develop` ruleset remains the final merge gate. Registered below with
+  machine checks so the dismissal is re-triaged if the write scopes disappear,
+  the Dependabot-only gate is removed, or a checkout step appears.
   **Revisit when:** the workflow can enable auto-merge without
   `contents: write`/`pull-requests: write`, stops being limited to Dependabot
   PRs, or starts checking out PR code.
@@ -318,12 +334,16 @@ with a free-text note alone is exactly what this register exists to prevent.
 | Alert | Rule | Reason | Revisit when | Machine check |
 | --- | --- | --- | --- | --- |
 | #93 | `rust/cleartext-logging` | `false positive` | a credential-bearing config derives `Debug` again, or a new secret field is added to one without redaction | `derive-debug:rivulet-core/src/chat.rs:ChatConfig; derive-debug:rivulet-core/src/twitch_chat.rs:TwitchChatConfig; derive-debug:rivulet-core/src/kick_chat.rs:KickChatConfig; derive-debug:rivulet-core/src/stream.rs:StreamSettings; derive-debug:rivulet-core/src/stream.rs:WhipSettings; derive-debug:rivulet-core/src/stream_info.rs:InfoCredentials; derive-debug:rivulet-core/src/alerts_webhook.rs:AlertsReceiverConfig` |
+| #101 | `TokenPermissionsID` | `won't fix` | the workflow can enable auto-merge without `contents: write`/`pull-requests: write`, stops being limited to Dependabot PRs, or starts checking out PR code | `text-missing:.github/workflows/dependabot-auto-merge.yml:contents: write; text-missing:.github/workflows/dependabot-auto-merge.yml:pull-requests: write; text-missing:.github/workflows/dependabot-auto-merge.yml:startsWith(github.event.workflow_run.head_branch, 'dependabot/'); text-missing:.github/workflows/dependabot-auto-merge.yml:dependabot[bot]; text-present:.github/workflows/dependabot-auto-merge.yml:actions/checkout; text-present:.github/workflows/dependabot-auto-merge.yml:git checkout` |
 
 The machine check is a deliberately small DSL - a register nobody can evaluate
 mechanically is prose with a table around it. Cells separate several checks with
-`;`, and the only kind is `derive-debug:<path>:<Type>`: it is true when
-`<Type>` in `<path>` carries `#[derive(.., Debug, ..)]` again. Add a kind only
-together with its parser and a `--self-test` case in the checker.
+`;`, and a check is true when the revisit condition has returned. The kinds are
+`derive-debug:<path>:<Type>` (`<Type>` in `<path>` carries
+`#[derive(.., Debug, ..)]` again), `text-missing:<path>:<text>` (`<text>` is
+absent from `<path>`) and `text-present:<path>:<text>` (`<text>` is present in
+`<path>`). Add a kind only together with its parser and a `--self-test` case in
+the checker.
 
 Run it locally:
 
