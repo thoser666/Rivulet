@@ -80,15 +80,16 @@ Rivulet is **not an OBS clone**. It is an **embeddable, deterministic recording 
 - **Window Capture** - Capture a single application window (games, etc.) in addition to full monitors, with a window picker in the GUI (Linux & Windows); the Record view provides a live thumbnail so the target can be verified before starting
 - **Camera Capture** - Capture from USB/webcam devices via GStreamer's device provider API on all three platforms — Linux (v4l2 → PipeWire), Windows (Media Foundation → Kernel Streaming → DirectShow, virtual cameras included) and macOS (AVFoundation); the picker fills at startup and again on 🔄, and an empty list says “No camera found.” / „Keine Kamera gefunden.“ instead of staying silently blank; dropdown selection of available cameras with configurable resolution and FPS; engine API `list_cameras()` / `start_camera_capture()` — see [docs/camera-capture.md](docs/camera-capture.md)
 - **Game Capture** - Capture a specific game window using Windows Graphics Capture (Windows) or xcap window capture (Linux), with a checkbox toggle and window picker in the GUI. On Windows the picker identifies installed games locally from **Steam, Epic Games Store, GOG, Origin/EA app and Battle.net** (registry keys + launcher manifests, no storefront API, no telemetry) and groups them by launcher, with the running game offered first and the raw window list kept as an "Other windows" fallback — see [docs/game-detection.md](docs/game-detection.md)
+- **Gaming Setup Assistant** - On an empty collection (offered once after the OBS welcome step) and from the **Set up Gaming scene** button in the Scenes view, a guided four-page assistant walks through game/screen capture, webcam, audio and review, then creates and activates an editable `Gaming` scene in one undo step. Every step is skippable, missing devices are never selected, and an existing `Gaming` scene is never overwritten (the new scene becomes `Gaming (2)`, `Gaming (3)`, ...) — see [docs/user-guide.md](docs/user-guide.md#gaming-setup-assistent) and [#495](https://github.com/thoser666/Rivulet/issues/495)
 - **Scene Organisation** - Folders (parent scenes), color coding, and search/filter for managing multiple scenes; engine API supports `parent` UUID and `color` u32 ARGB on `Scene` struct; engine API `list_game_windows()` / `start_game_capture()` (window listing uses `xdotool` on Linux)
 - **Multi-Monitor Selection** - Pick any connected monitor from a dropdown instead of being limited to the primary display (Linux & Windows)
 - **Region Capture** - Record a rectangular area of a monitor with an interactive drag selector over a live preview, plus precise X/Y/W/H inputs and a one-click "full monitor" reset (Linux & Windows)
-- **Screen + Audio Recording (Linux GUI)** - Full recording flow in the GUI: monitor selection, start/stop, recording timer; system audio + microphone are captured and mixed into the MP4
+- **Screen + Audio Recording** - Full recording flow in the GUI: monitor/window selection, start/stop, recording timer; audio sources are captured and mixed into the MP4 (WASAPI on Windows, PipeWire/PulseAudio on Linux, Core Audio loopback fallback on macOS; the legacy standalone System/Microphone capture preview remains Linux-only)
 - **Video Encoding** - H.264/H.265/VP9 encoding via GStreamer with codec selection UI; hardware-accelerated encoders (NVENC, QuickSync, AMF) with automatic detection and software fallback
 - **Hardware Encoding** - NVIDIA NVENC (`nvh264enc`), Intel QuickSync (`qsvh264enc`) and AMD AMF (`amfh264enc`) with automatic detection of the best available encoder and fallback to software x264; engine API `set_video_encoder(VideoEncoder)` / `set_video_bitrate(kbps)`
-- **Audio Capture (engine, Linux)** - Desktop sound and microphone, mixed in real time via GStreamer (48 kHz stereo, per-source volume); usable via the `rivulet-audio` crate and the `record_screen_audio` example
-- **Audio Mixer UI (Linux GUI)** - Start/stop audio capture with live level meter (dB), per-source volume sliders for system/mic
-- **Separate Audio Tracks** - System and microphone output as separate tracks in the MP4 (via the "Separate Tracks" option, Linux GUI); engine API `push_audio_track(frame, AudioTrack)`
+- **Audio Sources & Routing** - Per-app and device audio capture with independent volume, mute and filters: WASAPI process loopback (Windows), PipeWire per-app capture (Linux), and the system-loopback fallback (macOS); mixed by the engine and usable through the `rivulet-audio` crate and `rivulet-core` routing API — see [docs/m6-audio-routing.md](docs/m6-audio-routing.md)
+- **Audio Mixer UI** - Cross-platform source mixer: per-source volume/mute, filter panel, Record/Stream routing matrix, up to six track buses with a streaming send-track selector, and shared inline mixers in the Record and Stream views. The legacy System/Microphone preview with start/stop capture and its master slider remains Linux-only; the shared master bus is planned in M12 ([#502](https://github.com/thoser666/Rivulet/issues/502)–[#506](https://github.com/thoser666/Rivulet/issues/506)) — see [docs/m6-audio-routing.md](docs/m6-audio-routing.md)
+- **Separate Audio Tracks** - Record one AAC track per member track bus (up to six), plus the legacy separate System and Microphone tracks in the Linux GUI; engine APIs `push_audio_track(frame, AudioTrack)` and `set_separate_audio_tracks` manage the output branches — see [docs/m6-audio-routing.md](docs/m6-audio-routing.md)
 - **RTMPS Streaming** - Live to Twitch, Kick, YouTube or any custom RTMP/RTMPS ingest (H.264+AAC over FLV); `StreamSettings` presets, engine APIs `set_stream_settings` + `start_streaming` (pure stream) or `start_local_recording` (dual output); example `stream_rtmps`
 - **Dual Output** - Record locally and stream simultaneously; once encoded, split via `tee` into the MP4 file and the FLV/RTMPS sink (enabled by configuring both a local recording and stream settings)
 - **Embeddable Session API** - Record from your own Rust code without starting the GUI: `RecordingJob` validates the configuration up front (typed, field-named errors), runs the session from the frames and audio you push in, streams `Started`/`Progress`/`Paused`/`Resumed`/`Stopped` events, and finalizes the output on `stop()` or on `Drop`; file, stream or dual-output shapes with an inspectable pipeline description (stream keys redacted before logging); runnable example `session_embed`, which CI executes with the other examples
@@ -103,8 +104,8 @@ Rivulet is **not an OBS clone**. It is an **embeddable, deterministic recording 
 - **Recording Live Preview** - The Record view shows a throttled thumbnail of the selected monitor or window before recording and continues with the actual encoder-bound frames while recording; the panel reports whether it is ready, waiting for the first frame, or active
 - **Sidebar Navigation** - Clean, DaVinci Resolve-style UI with a collapsible left sidebar (see [docs/ui-design.md](docs/ui-design.md))
   - Record - Main recording controls and preview
-  - Mixer - Audio mixer with live level meter and volume sliders
-  - Scenes - Scene composition (M2, planned)
+  - Mixer - Audio mixer with source routing, filters, track buses and level meters
+  - Scenes - Scene management, composition, Studio Mode, multi-view and the Gaming setup assistant
   - Stream - Meld-style single broadcast page (streaming controls, chat dock, status/health, audio)
   - Assistant - AI chat assistant (M10, planned)
   - Settings - All configuration options (recording, codec, presets, hotkeys, replay buffer, language)
@@ -129,8 +130,8 @@ Der Weg von der ersten Szene bis zum gesendeten Bild steht im Tutorial
 
 Für den praktischen Einstieg gibt es die [Checkliste für den ersten Twitch-, YouTube-
 oder Kick-Stream](docs/first-stream-checklist.md) sowie die technische [Stream-Setup-
-Dokumentation](docs/stream-setup.md
-- [UI-Smoke-Tests und Secret-Redaction](docs/ui-smoke-testing.md)). Dort ist auch der lokale RTMPS-Smoke-Test
+Dokumentation](docs/stream-setup.md) und die
+[UI-Smoke-Tests und Secret-Redaction](docs/ui-smoke-testing.md). Dort ist auch der lokale RTMPS-Smoke-Test
 mit seinen Grenzen beschrieben.
 
 Für Einsteiger-How-tos, Plattformtipps, FAQ und Community-Workarounds ist das
@@ -146,7 +147,7 @@ werden.
 ## 🚀 Roadmap
 
 > **Goal:** OBS core parity *and* the architectural strengths OBS cannot offer (determinism, embeddability, modernity).
-> **Strategy:** First a stable, embeddable engine, then scenes & streaming, then the differentiation features (M6–M11) as product identity.
+> **Strategy:** First a stable, embeddable engine, then scenes & streaming, then the differentiation features (M6–M12) as product identity.
 > **Priority:** Gaming streamers are a primary audience — Game Capture (M2) and Replay Buffer (M4) are prioritized accordingly.
 > 
 > **#1 Priority**: Game capture (D3D/Vulkan/OpenGL hook, zero-overhead) — without this, Rivulet cannot replace OBS for gaming. Current: Window capture via WGC (Windows) / xcap (Linux) for gaming window selection. Roadmap: D3D11/D3D12 interposition (M3), Vulkan interposition (M3), OpenGL hook (M3) as architecture steps after M2.
@@ -180,6 +181,7 @@ werden.
 | M9 – Modern Architecture | WebGPU, Zero-copy, Compute Filters | 📅 Planned | — | [![M9](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fapi.github.com%2Frepos%2Fthoser666%2FRivulet%2Fmilestones%2F9&query=open_issues&label=M9&color=blue)](https://api.github.com/repos/thoser666/Rivulet/milestones/9) |
 | M10 – AI Chat Assistant | Local-first LLM Chat Bot for Streamers | 📅 Planned | — | [![M10](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fapi.github.com%2Frepos%2Fthoser666%2FRivulet%2Fmilestones%2F10&query=open_issues&label=M10&color=blue)](https://api.github.com/repos/thoser666/Rivulet/milestones/10) |
 | M11 – Extensible UI & Plugin Platform | Persisted layouts, view registry, declarative/WASM plugins, permissions, OBS compat bridge | 📅 Planned | — | [![M11](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fapi.github.com%2Frepos%2Fthoser666%2FRivulet%2Fmilestones%2F12&query=open_issues&label=M11&color=blue)](https://api.github.com/repos/thoser666/Rivulet/milestones/12) |
+| M12 – Audio & Mixing | Shared master bus: fader, mute, limiter, level and clipping telemetry | 📅 Planned | — | [![M12](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fapi.github.com%2Frepos%2Fthoser666%2FRivulet%2Fmilestones%2F14&query=open_issues&label=M12&color=blue)](https://api.github.com/repos/thoser666/Rivulet/milestones/14) |
 
 ---
 
@@ -411,6 +413,8 @@ must not be implied by beta parity.
 
 **Accepted follow-up:** [Advanced Audio Properties (#486)](https://github.com/thoser666/Rivulet/issues/486) — sync offset, per-source monitoring, pan and an ordered filter-chain UI; tracked in [`docs/obs-vision-roadmap.md`](docs/obs-vision-roadmap.md).
 
+The shared master bus for every output is tracked in **M12 – Audio & Mixing** ([#502](https://github.com/thoser666/Rivulet/issues/502)–[#506](https://github.com/thoser666/Rivulet/issues/506)); it replaces the Linux-only preview master with one persistent fader, mute, limiter and post-master meter.
+
 **Goal:** The creator workflows that make a streamer choose Rivulet — clips appear when chat pops off, the stream reaches every platform at once, and the setup is controllable from the couch.
 
 ---
@@ -594,6 +598,22 @@ then adds declarative plugins before considering sandboxed WASM execution.
 
 ---
 
+### 🎚 M12 – Audio & Mixing
+
+**Status: Planned** — all five work packages are open: [#502](https://github.com/thoser666/Rivulet/issues/502) (P1), [#503](https://github.com/thoser666/Rivulet/issues/503) (P2), [#504](https://github.com/thoser666/Rivulet/issues/504) (P3), [#505](https://github.com/thoser666/Rivulet/issues/505) (P4), [#506](https://github.com/thoser666/Rivulet/issues/506) (P5); milestone [#14](https://github.com/thoser666/Rivulet/milestone/14).
+
+*Goal: one shared master bus for every active output — fader, mute, a clean-room limiter and accurate post-master metering — replacing the Linux-only preview master. Multi-track recordings stay separate. No Trim All Sources, no separate monitoring/device-output path, and no GPL code copied from `rivulet-mix`.*
+
+- [ ] **P1 – Master config model and persistence** ([#502](https://github.com/thoser666/Rivulet/issues/502)) — a dedicated versioned master config (0–150 % linear gain, mute, limiter toggle) kept separate from `audio_tracks_v1`, with safe defaults, corrupt-data isolation, persistence round-trip and localized labels.
+- [ ] **P2 – Master gain, mute and pipeline integration** ([#503](https://github.com/thoser666/Rivulet/issues/503)) — one shared gain/mute stage after track gain/mute and before the encoders on every active output branch; dual output shares the stage before its `tee`, and live changes apply without restart.
+- [ ] **P3 – Master limiter DSP element** ([#504](https://github.com/thoser666/Rivulet/issues/504)) — a clean-room, MIT-compatible GStreamer limiter with a -1 dBFS ceiling, one linked gain for all channels, instant attack, 100 ms release, live bypass and no added latency.
+- [ ] **P4 – Master level, clipping and limiter telemetry** ([#505](https://github.com/thoser666/Rivulet/issues/505)) — a thread-safe snapshot of the real post-master output across all active branches, with pre-master clipping detection, peak hold, clipping latch, limiter gain reduction and values above 0 dBFS kept visible.
+- [ ] **P5 – Master strip, MIDI, i18n and documentation** ([#506](https://github.com/thoser666/Rivulet/issues/506)) — one cross-platform master strip (fader with percent/dB readout, mute, limiter bypass, meters) shared by Mixer and compact Stream control; MIDI moves the engine master; EN/DE texts and docs; Linux preview stays consistent.
+
+**Definition of Done:** The master fader, mute and limiter persist across restarts, affect every active output branch, and report real post-master level and clipping. Multi-track recordings stay separate, the shared strip works on Windows, Linux and macOS, and the M12 quality gate and docs are updated.
+
+---
+
 ### 🎯 Feature-Parity Checklist (vs. OBS)
 
 | OBS category | Status |
@@ -612,7 +632,7 @@ then adds declarative plugins before considering sandboxed WASM execution.
 | Source delete hotkey | Done (M5: `delete_source` action with OBS 32.2 parity, rebindable, default `Delete`; deliberately in-app only — never OS-registered, text-input-guarded, locked sources kept — see [`docs/hotkeys.md`](docs/hotkeys.md)) |
 | Scene-item copy/paste (API) | Done (M7 #192: scriptable copy/paste of scene items with paste-scoped undo + deterministic IDs, OBS 32.2 frontend-API parity) |
 | Undo/Redo | Done (M2) |
-| Audio mixer (sources, tracks, filters) | Partial (mixer, separate tracks, filters) |
+| Audio mixer (sources, tracks, filters) | Implemented for cross-platform sources, per-source filters and up to six track buses with send-track selection; legacy System/Microphone capture preview remains Linux-only. Shared master bus (fader, mute, limiter, meters) planned in M12 ([#502](https://github.com/thoser666/Rivulet/issues/502)–[#506](https://github.com/thoser666/Rivulet/issues/506)) |
 | Video filters (color correction, LUT, blur, sharpen, chroma key) | Partial (M4: color correction/blur/sharpen done; LUT grading + chroma-key refinement open) |
 | Audio filters (noise gate, compressor, limiter, expander, gain, EQ) | Done (M4: gate, compressor, limiter, expander, gain, 10-band EQ, NS) |
 | Audio ducking (sidechain) | Done (M4 sidechain policy with hysteresis) |
@@ -626,7 +646,7 @@ then adds declarative plugins before considering sandboxed WASM execution.
 | Adaptive bitrate | Partial (bounded policy implemented; live encoder reconfiguration remains open) |
 | WebRTC/WHIP, SRT/RIST, NDI | WHIP session/lifecycle+DELETE; SRT/RIST contracts done, NDI output wired into recording/streaming/dual pipelines as a selectable destination; live SFU/ICE/DTLS handshake + real NDI LAN interop verification open (needs the NewTek NDI runtime) |
 | VOD track | Done (config model + dual-output recording branch `audio_src_vod` + routing UI + streaming mux-stage marker, issue #78) |
-| Multi-track audio | Partial (2 local tracks; VOD-track model in M3) |
+| Multi-track audio | Implemented (up to six track buses recorded as separate AAC tracks with per-source membership and send-track selection; legacy 2-track System/Microphone mode and VOD track done; shared master bus planned in M12) |
 | Plugin ecosystem & OBS compatibility | Open |
 | obs-websocket / Streamdeck | Implemented (M5) |
 | Mobile remote & MIDI | Implemented (M6: mobile/HTTP remote companion page with LAN bind, password policy, and permission-gated stream control, see docs/remote-companion.md; MIDI mapping shipped in M5) |
@@ -858,14 +878,14 @@ repointed tag or branch cannot swap in a malicious commit;
 [`docs/ci-action-pins.md`](docs/ci-action-pins.md) maps each pin to its
 upstream version for reviewing Dependabot updates (its table is generated
 from the workflows by `scripts/generate-action-pins.py`). Dependabot PRs are
-approved and auto-merged via `.github/workflows/dependabot-auto-merge.yml`
+auto-merged via `.github/workflows/dependabot-auto-merge.yml` once the required
+checks (including the pinning tests) pass; this needs "Allow auto-merge" enabled
+and the `develop` ruleset with its required status checks.
 
 Dependency update ownership is split intentionally: Renovate handles grouped
 Cargo updates and the dependency dashboard (`renovate.json`), while Dependabot
 handles GitHub Actions SHA pins. This avoids duplicate update PRs; all updates
-remain subject to the required CI, security, and pinning checks.
-once the required checks (including the pinning tests) pass; this needs
-"Allow auto-merge" and branch protection enabled in the repo settings. A
+remain subject to the required CI, security, and pinning checks. A
 daily nightly job (`scripts/check-action-pins.py`) also compares every pinned
 SHA against upstream — failing on missed same-major updates and reporting
 newer majors (`--fail-on-major` makes those fatal). `--json` gives a

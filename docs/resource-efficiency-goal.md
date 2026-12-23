@@ -167,5 +167,5 @@ would let a slow drift pass one run at a time.
 - M3 owns streaming queue isolation and adaptive-quality behavior.
 - M9 owns zero-copy, WebGPU, and compute-path improvements.
 
-The goal is reviewed at every M0–M11 milestone quality gate. Each milestone report must include the applicable resource evidence or an explicit `BLOCKED`/`N/A` reason. A release must not claim
+The goal is reviewed at every M0–M12 milestone quality gate. Each milestone report must include the applicable resource evidence or an explicit `BLOCKED`/`N/A` reason. A release must not claim
 "low overhead" solely because compilation or synthetic unit tests pass.

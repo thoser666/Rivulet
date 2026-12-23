@@ -178,10 +178,25 @@ Current state:
   `level: error`). The experiment produced two new high alerts
   (`dependabot-auto-merge.yml` and `weekly-promotion.yml`) and failed the
   `Scorecard` code-scanning check, which blocked the merge.
-  `.github/workflows/dependabot-auto-merge.yml` carries the same pattern.
+  `.github/workflows/dependabot-auto-merge.yml` carries the same pattern
+  (Alert #56 on `develop`, and Alert #100 on PR #507).
   This is accepted deliberately: the `promote` job genuinely has to move the
   `weekly-latest` tag, so no narrower correct configuration exists, and
   Scorecard's heuristic cannot tell a needed write from an unneeded one.
+- **Alert #100 (`TokenPermissionsID`, high, dismissed as *won't fix*):**
+  the same Scorecard finding on PR #507 for the rewritten
+  `.github/workflows/dependabot-auto-merge.yml`. `gh pr merge --auto` needs
+  both `contents: write` and `pull-requests: write`; removing either would
+  break auto-merge, and moving them to the job level still triggers
+  `Token-Permissions` (#85). The workflow is firewalled to same-repository
+  `dependabot/` branches after a successful `CI` run, verifies the PR author
+  is `dependabot[bot]`, targets `develop` and still points at the CI-tested
+  head commit, never checks out PR code, and the `develop` ruleset remains the
+  final merge gate. The dismissal applies to the PR ref; the accepted pattern
+  on `develop` is Alert #56 (grandfathered before the register).
+  **Revisit when:** the workflow can enable auto-merge without
+  `contents: write`/`pull-requests: write`, stops being limited to Dependabot
+  PRs, or starts checking out PR code.
 - **Alert #92 (`TokenPermissionsID`, high, fixed):** Scorecard scored
   `.github/workflows/scorecard.yml` 0 for a top-level `security-events: write`
   on 2026-10-30 and the blocking triage step failed the `Security` check on

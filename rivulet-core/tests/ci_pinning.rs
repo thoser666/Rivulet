@@ -3409,26 +3409,80 @@ fn code_signing_automation_is_wired_up() {
 
 #[test]
 fn dependabot_auto_merge_workflow_is_wired_up() {
+    // Since 2026-12-02 GitHub blocks pull_request_target by default in public
+    // repositories (startup_failure with zero jobs), so auto-merge must run
+    // from workflow_run after CI completes. It gets a write-capable token and
+    // therefore must never check out or execute PR code.
     let wf = read(".github/workflows/dependabot-auto-merge.yml");
+    // Ignore comments: a security gate only counts when it is in executable
+    // workflow code, not when it is mentioned in a comment.
+    let code = wf
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
     assert!(
-        wf.contains("pull_request_target:"),
-        "auto-merge must run in the base-repo context (write access, no PR checkout)"
+        !code.contains("pull_request_target"),
+        "auto-merge must not use pull_request_target: GitHub blocks it by default in public repositories"
     );
     assert!(
-        wf.contains("github.actor == 'dependabot[bot]'"),
-        "auto-merge must be gated to Dependabot PRs only"
+        code.contains("workflow_run:")
+            && code.contains("workflows: [CI]")
+            && code.contains("types: [completed]"),
+        "auto-merge must run after CI completes via workflow_run so it gets a write-capable token"
+    );
+    for gate in [
+        "github.event.workflow_run.event == 'pull_request'",
+        "github.event.workflow_run.conclusion == 'success'",
+        "github.event.workflow_run.head_repository.full_name == github.repository",
+        "startsWith(github.event.workflow_run.head_branch, 'dependabot/')",
+    ] {
+        assert!(code.contains(gate), "auto-merge must gate on `{gate}`");
+    }
+    assert!(
+        code.contains("dependabot[bot]") && code.contains("user.login"),
+        "auto-merge must verify the PR author is dependabot[bot]"
     );
     assert!(
-        wf.contains("gh pr merge --auto"),
-        "auto-merge must enable auto-merge so GitHub merges after required checks pass"
+        code.contains(".base.ref == \"develop\"")
+            && code.contains(".head.repo.full_name == $repo")
+            && code.contains(".head.sha == $sha")
+            && code.contains("--arg sha \"$HEAD_SHA\"")
+            && code.contains("--arg repo \"$GITHUB_REPOSITORY\""),
+        "auto-merge must only target same-repo develop PRs whose head is the CI-tested commit"
     );
     assert!(
-        !wf.contains("gh pr review --approve"),
+        code.contains("HEAD_SHA: ${{ github.event.workflow_run.head_sha }}"),
+        "auto-merge must use the CI-tested workflow_run head commit"
+    );
+    assert!(
+        code.contains(
+            "gh pr merge --auto --squash --match-head-commit \"$HEAD_SHA\" \"$pr_url\""
+        ),
+        "auto-merge must enable auto-merge for the CI-tested head commit so GitHub merges after required checks pass"
+    );
+    assert!(
+        !code.contains("gh pr review --approve"),
         "auto-merge must not attempt bot approval, which GitHub Actions tokens reject"
     );
     assert!(
-        wf.contains("secrets.GITHUB_TOKEN"),
+        code.contains("secrets.GITHUB_TOKEN"),
         "auto-merge must authenticate with the workflow token"
+    );
+    assert!(
+        code.contains("contents: write") && code.contains("pull-requests: write"),
+        "auto-merge must keep contents: write and pull-requests: write; gh pr merge --auto needs both"
+    );
+    let security = read("docs/security.md");
+    assert!(
+        security.contains("Alert #100")
+            && security.contains("dismissed as *won't fix*")
+            && security.contains("the workflow can enable auto-merge without"),
+        "docs/security.md must document the Alert #100 dismissal and its revisit condition"
+    );
+    assert!(
+        !code.contains("actions/checkout") && !code.contains("git checkout"),
+        "workflow_run auto-merge has write scope and must never check out PR code"
     );
 }
 
