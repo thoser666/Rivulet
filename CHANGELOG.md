@@ -1,5 +1,14 @@
 ## [Unreleased]
 
+- docs(security): **the accepted Scorecard `Token-Permissions` finding on the
+  Dependabot auto-merge workflow is now dismissed and re-checked.** Alert #101
+  on `.github/workflows/dependabot-auto-merge.yml` repeats the finding already
+  accepted as #56/#100: `gh pr merge --auto` needs `contents: write` and
+  `pull-requests: write`, and moving the scopes to the job level does not
+  clear the rule. The dismissal is recorded with its revisit condition, the
+  dismissed-alert register gains `text-missing`/`text-present` machine checks
+  (parser and self-test included), and pinning tests keep the workflow's
+  Dependabot-only firewall, no-checkout rule and documented rationale in place.
 - feat(onboarding): **guided Gaming setup assistant (#495).** An empty collection
   offers a skippable in-app assistant (also opened from **Set up Gaming scene**
   in the Scenes view) that walks through game/screen capture, webcam and audio,
