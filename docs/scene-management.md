@@ -340,11 +340,13 @@ The importer maps:
 | `crop_left` / `crop_top` / `crop_right` / `crop_bottom` | `Crop` on the binding |
 | `visible` / `locked` on the item | Binding visibility and lock |
 | `device_id`, `video_device_id`, `device`, `window`, `monitor` | `Source::device_id`, in OBS's own vocabulary |
+| Unknown plugin source type | `SourceKind::Placeholder { obs_id }`, keeping the binding, transform, crop and visibility; the renderer paints a layout tile without a capture backend |
 | `current_scene` | The active scene |
 
 The first item in an OBS scene's list is drawn last, on top; Rivulet's z-order
 runs the other way, so the import reverses the item list. The first OBS item
-ends up front-most.
+ends up front-most. When a broken file repeats a source name, every source with
+that name keeps a binding.
 
 Everything that has no one-to-one counterpart is reported as an
 `ObsImportNote` rather than dropped quietly:
@@ -353,11 +355,15 @@ Everything that has no one-to-one counterpart is reported as an
   have no field on `Source`; the payload lives in the per-kind source modules.
   The source and its binding are still imported, and the report names the key
   that was not carried.
-- **Unsupported source types.** An OBS plugin source with no Rivulet
-  counterpart is skipped and reported with its OBS type. Importing it as a
-  placeholder would need a new `SourceKind` variant, which is a breaking change
-  under [`api-migration.md`](api-migration.md) - not something an importer may
-  decide on its own.
+- **Placeholder source types.** An OBS plugin source with no Rivulet
+  counterpart is imported as `SourceKind::Placeholder { obs_id }`. It keeps its
+  original OBS type, scene binding, transform, crop, visibility and lock, and
+  the renderer paints the same layout tile as other kinds without live pixels;
+  no capture backend is attached. The report counts it in
+  `ObsImportReport::placeholders` and lists it as
+  `ObsImportNote::PlaceholderSource` ("imported source … as a placeholder").
+  `ObsImportReport::skipped` remains for input that cannot be represented at
+  all, such as a source with no OBS type.
 - **`scale` without `bounds`.** OBS stores scale relative to the source's native
   size, which the collection file does not contain. Such an item keeps the
   default frame size and is listed in the report.
@@ -439,7 +445,7 @@ command's configuration; an unwritable `--out` path exits `1`.
 | **C. Scene dock** | Tree with indentation, collapse state per collection, colour swatch and picker, drag & drop to re-parent, component toggle | done ([#350](https://github.com/thoser666/Rivulet/issues/350)) |
 | **D. Search and filter** | Real-time search with "match anywhere"/"starts with", auto-expand of matches, component filter, persisted collapse state | done ([#351](https://github.com/thoser666/Rivulet/issues/351)) |
 | **E. Multi-select and bulk actions** | Selection with click/toggle/range over the drawn rows, atomic bulk move, bulk colour, kind and delete as single undo steps, sticky filter semantics | done ([#366](https://github.com/thoser666/Rivulet/issues/366)) |
-| **F. OBS import** | `obs_import` mapper (scenes, folders, nesting, bindings, transform, crop, visibility, lock), typed difference report, `rivulet import-obs` with `--dry-run`/`--out`/`--json`, and the Scenes-menu GUI import that applies scenes, groups and bindings with the report as a confirmation modal | done ([#367](https://github.com/thoser666/Rivulet/issues/367)) |
+| **F. OBS import** | `obs_import` mapper (scenes, folders, nesting, bindings, transform, crop, visibility, lock), typed difference report, `rivulet import-obs` with `--dry-run`/`--out`/`--json`, and the Scenes-menu GUI import that applies scenes, groups and bindings with the report as a confirmation modal; unknown plugin source types arrive as `SourceKind::Placeholder { obs_id }` with their binding and layout (issue [#461](https://github.com/thoser666/Rivulet/issues/461)) | done ([#367](https://github.com/thoser666/Rivulet/issues/367)) |
 
 Packages C and D were tracked as separate issues
 ([#350](https://github.com/thoser666/Rivulet/issues/350),
@@ -499,8 +505,10 @@ they say, and Studio Mode previewing on a click and taking on a double click.
 copies of real collection documents: scene order and the active scene, a
 group's members and their bindings, nested groups and a self-containing group
 that is cut off, transform/crop/visibility/lock, every alignment anchor, the
-reversed item order (first OBS item front-most), unsupported plugin sources,
-payload keys, device ids, the global transition, a dangling item, an unknown
+reversed item order (first OBS item front-most), unknown plugin types as
+placeholders (in a scene, inside a group, and twice with the same name), a
+missing source type still skipped, payload keys, device ids, the global
+transition, a dangling item, an unknown
 `current_scene`, a missing `scene_order`, the JSON report shape, and the typed
 errors for invalid JSON, an empty collection and a missing file. A collection
 authored on another base canvas is rescaled onto the 1920x1080 program canvas

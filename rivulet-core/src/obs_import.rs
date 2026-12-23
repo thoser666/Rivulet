@@ -17,7 +17,7 @@
 //! | Group | [`crate::Scene`] that its members point at via `parent` |
 //! | Scene / group item | [`crate::SourceManager`] binding in that scene |
 //! | `pos`, `rot`, `bounds`, `crop_*`, `visible`, `locked` | [`crate::Transform`], [`crate::Crop`], binding flags |
-//! | Source type | [`crate::SourceKind`] for the types in [`source_kind`] |
+//! | Source type | [`crate::SourceKind`] for the types in [`source_kind`]; unknown plugin types become [`crate::SourceKind::Placeholder`] with their OBS type |
 //! | `device_id` / `window` / `monitor` | [`crate::Source::device_id`] |
 //!
 //! OBS stores the base canvas a collection was authored on: OBS 31+ writes it as
@@ -42,9 +42,11 @@
 //!
 //! - the payload of a source (`url`, `file`, `text`, ...): [`crate::Source`]
 //!   has no field for it, the payload lives in the per-kind source modules;
-//! - an OBS source type without a Rivulet counterpart: it is skipped, because
-//!   a placeholder would need a new [`crate::SourceKind`] variant - a breaking
-//!   change under `docs/api-migration.md`, not something an importer may do;
+//! - an OBS source type without a Rivulet counterpart: it is imported as a
+//!   [`crate::SourceKind::Placeholder`] that keeps its binding, transform,
+//!   crop and visibility, plus the original OBS type. The report names it in
+//!   [`ObsImportNote::PlaceholderSource`]; only a source with no OBS type at
+//!   all cannot be represented and is skipped;
 //! - the collection's global transition: Rivulet's transition overrides are
 //!   per folder ([#368](https://github.com/thoser666/Rivulet/issues/368)), not
 //!   a collection-wide default;
@@ -77,12 +79,20 @@ const OBS_GROUP: &str = "group";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ObsImportNote {
-    /// An OBS source type Rivulet has no counterpart for. The source is
-    /// skipped; its name and OBS type are both reported.
-    UnsupportedSource {
+    /// An OBS source type Rivulet has no counterpart for, imported as a
+    /// [`crate::SourceKind::Placeholder`] with the original OBS type retained.
+    PlaceholderSource {
         /// The OBS source name.
         name: String,
         /// The OBS source type (`obs_nvidia_denoiser`, ...).
+        obs_id: String,
+    },
+    /// An OBS source that cannot be represented at all (for example a missing
+    /// source type). The source is skipped; its name and OBS type are reported.
+    UnsupportedSource {
+        /// The OBS source name.
+        name: String,
+        /// The OBS source type, empty when the collection omitted it.
         obs_id: String,
     },
     /// A mapped source whose payload has no field in [`crate::Source`].
@@ -155,6 +165,7 @@ impl ObsImportNote {
             Self::UnsupportedSource { .. } | Self::DanglingItem { .. } => {
                 "obs_check_hint_add_source"
             }
+            Self::PlaceholderSource { .. } => "obs_check_hint_replace_placeholder",
             Self::PayloadNotCarried { .. } => "obs_check_hint_recreate_effect",
             Self::CanvasRescaled { .. } | Self::ScaleNotConverted { .. } => {
                 "obs_check_hint_check_layout"
@@ -169,8 +180,15 @@ impl ObsImportNote {
     /// One human-readable line for the CLI report and the GUI list.
     pub fn describe(&self) -> String {
         match self {
+            Self::PlaceholderSource { name, obs_id } => format!(
+                "imported source {name:?} as a placeholder: no Rivulet counterpart for OBS type {obs_id:?}"
+            ),
             Self::UnsupportedSource { name, obs_id } => {
-                format!("skipped source {name:?}: no Rivulet counterpart for OBS type {obs_id:?}")
+                if obs_id.is_empty() {
+                    format!("skipped source {name:?}: the OBS source type is missing")
+                } else {
+                    format!("skipped source {name:?}: no Rivulet counterpart for OBS type {obs_id:?}")
+                }
             }
             Self::PayloadNotCarried { source, field } => format!(
                 "{source:?}: OBS setting {field:?} has no counterpart in a Rivulet source (not carried)"
@@ -226,11 +244,15 @@ pub struct ObsImportReport {
     pub scenes: usize,
     /// Folder scenes created (one per OBS group).
     pub folders: usize,
-    /// Sources mapped into the [`SourceManager`].
+    /// Sources mapped into the [`SourceManager`], including placeholders.
     pub sources: usize,
     /// Scene-item bindings created.
     pub bindings: usize,
-    /// OBS sources skipped because their type has no counterpart.
+    /// Sources imported as [`crate::SourceKind::Placeholder`] because their
+    /// OBS type has no Rivulet counterpart. Part of [`Self::sources`].
+    #[serde(default)]
+    pub placeholders: usize,
+    /// OBS sources skipped because they cannot be represented at all.
     pub skipped: usize,
     /// Everything that did not map one-to-one, in generation order.
     pub notes: Vec<ObsImportNote>,
@@ -255,11 +277,12 @@ impl ObsImportReport {
     /// applying an import.
     pub fn describe(&self) -> String {
         let mut out = format!(
-            "OBS import: {}\n  scenes: {} primary, {} folder(s)\n  sources: {} mapped, {} skipped\n  items: {} bound\n",
+            "OBS import: {}\n  scenes: {} primary, {} folder(s)\n  sources: {} mapped ({} as placeholder), {} skipped\n  items: {} bound\n",
             self.collection,
             self.scenes,
             self.folders,
             self.sources,
+            self.placeholders,
             self.skipped,
             self.bindings
         );
@@ -934,12 +957,13 @@ fn default_true() -> bool {
 // Mapping
 // ---------------------------------------------------------------------------
 
-/// The Rivulet kind an OBS source type maps to, or `None` when there is no
-/// counterpart.
+/// The Rivulet kind a known OBS source type maps to, or `None` when there is
+/// no typed counterpart.
 ///
 /// The ids are the ones OBS writes into `sources[].id`; a type is listed only
-/// when the Rivulet renderer can draw it, so a new OBS plugin source is
-/// reported as unsupported instead of being imported as the wrong thing.
+/// when the Rivulet renderer can draw it. An unknown OBS plugin type returns
+/// `None`; the importer then creates a [`SourceKind::Placeholder`] that keeps
+/// the original OBS type instead of importing it as the wrong typed kind.
 pub fn source_kind(obs_id: &str) -> Option<SourceKind> {
     match obs_id {
         // Compositor capture: monitors, windows and desktop streams.
@@ -1047,6 +1071,7 @@ fn build(raw: RawCollection) -> ObsImport {
         folders: 0,
         sources: 0,
         bindings: 0,
+        placeholders: 0,
         skipped: 0,
         notes: Vec::new(),
     };
@@ -1147,14 +1172,15 @@ fn build(raw: RawCollection) -> ObsImport {
 
     // Sources: everything that is not a container.
     let mut sources = SourceManager::new();
-    let mut source_ids: HashMap<String, Uuid> = HashMap::new();
+    let mut source_ids: HashMap<String, Vec<Uuid>> = HashMap::new();
     let mut skipped: HashSet<String> = HashSet::new();
     for raw_source in raw
         .sources
         .iter()
         .filter(|source| source.id != OBS_SCENE && source.id != OBS_GROUP)
     {
-        let Some(kind) = source_kind(&raw_source.id) else {
+        if raw_source.id.trim().is_empty() {
+            // Without an OBS type there is nothing a placeholder could retain.
             report.skipped += 1;
             skipped.insert(raw_source.name.clone());
             report.notes.push(ObsImportNote::UnsupportedSource {
@@ -1162,19 +1188,33 @@ fn build(raw: RawCollection) -> ObsImport {
                 obs_id: raw_source.id.clone(),
             });
             continue;
-        };
+        }
         if let Some(field) = payload_field(&raw_source.settings) {
             report.notes.push(ObsImportNote::PayloadNotCarried {
                 source: raw_source.name.clone(),
                 field: field.to_string(),
             });
         }
+        let kind = match source_kind(&raw_source.id) {
+            Some(kind) => kind,
+            None => {
+                report.placeholders += 1;
+                report.notes.push(ObsImportNote::PlaceholderSource {
+                    name: raw_source.name.clone(),
+                    obs_id: raw_source.id.clone(),
+                });
+                SourceKind::placeholder(raw_source.id.clone())
+            }
+        };
         let mut source = Source::new(raw_source.name.clone(), kind);
         if let Some(device) = device_id(&raw_source.settings) {
             source.device_id = device;
         }
         let id = sources.add_source(source);
-        source_ids.insert(raw_source.name.clone(), id);
+        source_ids
+            .entry(raw_source.name.clone())
+            .or_default()
+            .push(id);
         report.sources += 1;
     }
 
@@ -1192,7 +1232,7 @@ fn build(raw: RawCollection) -> ObsImport {
         // drawn last; Rivulet's z-order runs the other way, so the reversed
         // iteration makes the first JSON item the front-most one.
         for item in raw_source.settings.items.iter().rev() {
-            let Some(&source_id) = source_ids.get(&item.name) else {
+            let Some(matching) = source_ids.get(&item.name) else {
                 if ids.contains_key(&item.name) {
                     // A nested scene/group is expressed through `parent`, not
                     // as a binding.
@@ -1216,20 +1256,26 @@ fn build(raw: RawCollection) -> ObsImport {
                     source: item.name.clone(),
                 });
             }
-            sources.bind_source(source_id, scene_id, Some(transform));
-            sources.set_crop(source_id, scene_id, crop_for(item));
-            sources.set_visibility(source_id, scene_id, item.visible);
-            sources.set_locked(source_id, scene_id, item.locked);
-            report.bindings += 1;
+            // OBS names sources uniquely in normal files; when a broken file
+            // repeats a name, every source with that name keeps a binding.
+            for &source_id in matching {
+                sources.bind_source(source_id, scene_id, Some(transform.clone()));
+                sources.set_crop(source_id, scene_id, crop_for(item));
+                sources.set_visibility(source_id, scene_id, item.visible);
+                sources.set_locked(source_id, scene_id, item.locked);
+                report.bindings += 1;
+            }
         }
         if raw_source.id == OBS_GROUP {
             if let Some(children) = members.get(&raw_source.name) {
                 for child in children.iter().rev() {
-                    let Some(&source_id) = source_ids.get(child) else {
+                    let Some(matching) = source_ids.get(child) else {
                         continue;
                     };
-                    sources.bind_source(source_id, scene_id, None);
-                    report.bindings += 1;
+                    for &source_id in matching {
+                        sources.bind_source(source_id, scene_id, None);
+                        report.bindings += 1;
+                    }
                 }
             }
         }
@@ -1416,9 +1462,13 @@ mod obs_checklist_tests {
 
     fn every_note() -> Vec<ObsImportNote> {
         vec![
-            ObsImportNote::UnsupportedSource {
+            ObsImportNote::PlaceholderSource {
                 name: "Denoise".to_string(),
                 obs_id: "obs_nvidia_denoiser".to_string(),
+            },
+            ObsImportNote::UnsupportedSource {
+                name: "Mystery".to_string(),
+                obs_id: String::new(),
             },
             ObsImportNote::PayloadNotCarried {
                 source: "Overlay".to_string(),
@@ -1474,6 +1524,7 @@ mod obs_checklist_tests {
             folders: 0,
             sources: 1,
             bindings: 1,
+            placeholders: 0,
             skipped: 1,
             notes: every_note(),
         };
@@ -1493,6 +1544,7 @@ mod obs_checklist_tests {
             folders: 0,
             sources: 1,
             bindings: 1,
+            placeholders: 0,
             skipped: 0,
             notes: Vec::new(),
         };
@@ -1791,17 +1843,17 @@ mod obs_recheck_tests {
         assert!(diff.scenes_removed.is_empty(), "no scene left the file");
         assert_eq!(
             diff.sources_added,
-            vec!["Logo Big"],
-            "the image was renamed in OBS"
+            vec!["Logo Big", "Denoise"],
+            "the renamed image and the plugin source imported as a placeholder"
         );
         assert_eq!(
             diff.sources_removed,
             vec!["Logo"],
             "a rename is one removed and one added name, never a guess"
         );
-        // The denoiser is a difference the import could not report, and the
-        // renamed image no longer produces the note the old name produced.
-        let denoise = ObsImportNote::UnsupportedSource {
+        // The denoiser arrives as a placeholder and is a difference the import
+        // reports, and the renamed image no longer produces its old note.
+        let denoise = ObsImportNote::PlaceholderSource {
             name: "Denoise".to_string(),
             obs_id: "obs_nvidia_denoiser".to_string(),
         };

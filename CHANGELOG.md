@@ -16,6 +16,18 @@
   no recording, stream or network request. Core creation/validation lives in
   `rivulet_core::gaming_setup` (exported and listed in the API overview);
   `docs/user-guide.md`, i18n (EN/DE), tests and pinning guards updated.
+- feat(obs-import): **unknown OBS plugin sources now import as placeholder
+  sources (#461).** `SourceKind` gains `Placeholder { obs_id }` (plus
+  `placeholder()`, `obs_id()` and `display_label()`), which keeps the original
+  OBS source type and the item's scene binding, transform, crop, visibility and
+  lock. The renderer paints the same layout tile as other kinds without live
+  pixels and without a capture backend, so the scene keeps its layout after an
+  OBS migration. `ObsImportNote::PlaceholderSource` and the new
+  `ObsImportReport::placeholders` counter distinguish placeholders from skipped
+  input; `skipped` stays for sources that cannot be represented at all (for
+  example a missing OBS type). Repeated source names keep a binding per source.
+  Pre-1.0 API migration row, `docs/scene-management.md`, roadmap and pinning
+  guards updated; existing `SourceManager` JSON loads unchanged.
 - docs(readme): **the README and OBS vision roadmap now reflect #488 and the
   accepted triage points.** Multi-view is described as delivered (persisted
   scene-grid toggle and scene tiles; click previews in Studio Mode, double

@@ -355,14 +355,22 @@ fn an_item_without_bounds_reports_the_scale_it_could_not_convert() {
 }
 
 #[test]
-fn unsupported_obs_sources_are_skipped_and_reported() {
+fn unknown_obs_type_is_imported_as_a_placeholder_with_its_binding() {
     let imported = import(
         r#"{
           "name": "Plugins",
           "scene_order": [{"name": "Main"}],
           "sources": [
             {"name": "Main", "id": "scene", "settings": {"items": [
-              {"name": "Denoiser"},
+              {
+                "name": "Denoiser",
+                "pos": {"x": 100.0, "y": 50.0},
+                "bounds_type": 2,
+                "bounds": {"x": 320.0, "y": 180.0},
+                "crop_left": 4,
+                "visible": false,
+                "locked": true
+              },
               {"name": "Colour"}
             ]}},
             {"name": "Denoiser", "id": "obs_nvidia_denoiser", "settings": {}},
@@ -370,24 +378,63 @@ fn unsupported_obs_sources_are_skipped_and_reported() {
           ]
         }"#,
     );
-    assert_eq!(imported.report.skipped, 1);
-    assert_eq!(imported.report.sources, 1);
-    assert!(
-        imported
-            .sources
-            .sources()
-            .iter()
-            .all(|source| source.name != "Denoiser"),
-        "there is no placeholder kind for an OBS plugin source"
+    assert_eq!(imported.report.skipped, 0, "nothing is skipped");
+    assert_eq!(imported.report.placeholders, 1);
+    assert_eq!(imported.report.sources, 2);
+    assert_eq!(imported.report.bindings, 2);
+
+    let denoiser = source_id(&imported, "Denoiser");
+    let source = imported
+        .sources
+        .get_source(denoiser)
+        .expect("placeholder source");
+    assert_eq!(
+        source.kind,
+        SourceKind::Placeholder {
+            obs_id: "obs_nvidia_denoiser".to_string()
+        },
+        "the placeholder retains the original OBS type"
     );
-    assert!(
-        imported.report.notes.iter().any(|note| matches!(
-            note,
-            ObsImportNote::UnsupportedSource { name, obs_id }
-                if name == "Denoiser" && obs_id == "obs_nvidia_denoiser"
-        )),
-        "{:?}",
-        imported.report.notes
+    assert_eq!(source.kind.obs_id(), Some("obs_nvidia_denoiser"));
+    assert_eq!(
+        source.kind.display_label(),
+        "Placeholder (obs_nvidia_denoiser)"
+    );
+
+    let scene = scene_id(&imported, "Main");
+    let placeholder_binding = binding(&imported, scene, "Denoiser");
+    let transform = placeholder_binding
+        .transform_override
+        .clone()
+        .expect("the placeholder keeps its transform");
+    assert_eq!((transform.x, transform.y), (100.0, 50.0));
+    assert_eq!((transform.width, transform.height), (320.0, 180.0));
+    assert_eq!(
+        placeholder_binding.crop,
+        rivulet_core::Crop::new(4, 0, 0, 0)
+    );
+    assert!(!placeholder_binding.visible);
+    assert!(placeholder_binding.locked);
+
+    let placeholder_note = imported
+        .report
+        .notes
+        .iter()
+        .find(|note| {
+            matches!(
+                note,
+                ObsImportNote::PlaceholderSource { name, obs_id }
+                    if name == "Denoiser" && obs_id == "obs_nvidia_denoiser"
+            )
+        })
+        .expect("the report says the source was imported as a placeholder");
+    assert_eq!(
+        placeholder_note.describe(),
+        "imported source \"Denoiser\" as a placeholder: no Rivulet counterpart for OBS type \"obs_nvidia_denoiser\""
+    );
+    assert_eq!(
+        placeholder_note.checklist_hint(),
+        "obs_check_hint_replace_placeholder"
     );
     assert!(
         !imported
@@ -395,7 +442,170 @@ fn unsupported_obs_sources_are_skipped_and_reported() {
             .notes
             .iter()
             .any(|note| matches!(note, ObsImportNote::DanglingItem { .. })),
-        "the skipped item's binding must not also be reported as dangling: {:?}",
+        "the placeholder item's binding must not be reported as dangling: {:?}",
+        imported.report.notes
+    );
+
+    let text = imported.report.describe();
+    assert!(
+        text.contains("sources: 2 mapped (1 as placeholder), 0 skipped"),
+        "the report distinguishes placeholders from skipped sources: {text}"
+    );
+    assert!(
+        text.contains("imported source \"Denoiser\" as a placeholder"),
+        "{text}"
+    );
+
+    // SceneManager and SourceManager JSON round-trip keep the placeholder kind,
+    // its OBS type and the binding.
+    let scenes_json = imported.scenes.export_json().expect("scenes serialize");
+    let restored_scenes =
+        rivulet_core::SceneManager::import_json(&scenes_json).expect("scenes restore");
+    assert!(restored_scenes
+        .scenes()
+        .iter()
+        .any(|scene| scene.name == "Main"));
+    let sources_json = serde_json::to_string(&imported.sources).expect("sources serialize");
+    let restored_sources: rivulet_core::SourceManager =
+        serde_json::from_str(&sources_json).expect("sources restore");
+    let restored = restored_sources
+        .get_source(denoiser)
+        .expect("the placeholder source survives JSON");
+    assert_eq!(restored.kind, source.kind);
+    assert_eq!(restored.kind.obs_id(), Some("obs_nvidia_denoiser"));
+    assert!(restored_sources
+        .scene_sources(scene)
+        .iter()
+        .any(|binding| binding.source_id == denoiser));
+}
+
+#[test]
+fn unknown_obs_type_inside_a_group_stays_bound_in_the_folder() {
+    let imported = import(
+        r#"{
+          "name": "Grouped",
+          "scene_order": [{"name": "Main"}, {"name": "Effects"}],
+          "groups": [{"name": "Effects", "items": [{"name": "Shader"}]}],
+          "sources": [
+            {"name": "Main", "id": "scene", "settings": {"items": []}},
+            {"name": "Effects", "id": "group", "settings": {}},
+            {"name": "Shader", "id": "obs_shader_filter", "settings": {}}
+          ]
+        }"#,
+    );
+    let folder = scene_id(&imported, "Effects");
+    let shader = source_id(&imported, "Shader");
+    let source = imported.sources.get_source(shader).expect("placeholder");
+    assert_eq!(
+        source.kind,
+        SourceKind::Placeholder {
+            obs_id: "obs_shader_filter".to_string()
+        }
+    );
+    let binding = imported
+        .sources
+        .scene_sources(folder)
+        .into_iter()
+        .find(|binding| binding.source_id == shader)
+        .expect("the placeholder stays bound inside its group folder");
+    assert!(binding.transform_override.is_none());
+    assert_eq!(imported.report.placeholders, 1);
+    assert_eq!(imported.report.skipped, 0);
+}
+
+#[test]
+fn two_unknown_types_with_the_same_name_keep_their_own_obs_type() {
+    let imported = import(
+        r#"{
+          "name": "Duplicates",
+          "scene_order": [{"name": "Main"}],
+          "sources": [
+            {"name": "Main", "id": "scene", "settings": {"items": [{"name": "Plugin"}]}},
+            {"name": "Plugin", "id": "obs_nvidia_denoiser", "settings": {}},
+            {"name": "Plugin", "id": "obs_shader_filter", "settings": {}}
+          ]
+        }"#,
+    );
+    let placeholders: Vec<&rivulet_core::Source> = imported
+        .sources
+        .sources()
+        .iter()
+        .filter(|source| source.name == "Plugin")
+        .collect();
+    assert_eq!(placeholders.len(), 2, "both sources are imported");
+    let types: Vec<Option<&str>> = placeholders
+        .iter()
+        .map(|source| source.kind.obs_id())
+        .collect();
+    assert_eq!(
+        types,
+        vec![Some("obs_nvidia_denoiser"), Some("obs_shader_filter")],
+        "each placeholder keeps its own OBS type"
+    );
+    assert_eq!(imported.report.placeholders, 2);
+    assert_eq!(imported.report.skipped, 0);
+    let scene = scene_id(&imported, "Main");
+    let scene_ids: Vec<uuid::Uuid> = imported
+        .sources
+        .scene_sources(scene)
+        .into_iter()
+        .map(|binding| binding.source_id)
+        .collect();
+    assert_eq!(scene_ids.len(), 2, "both placeholders stay bound");
+    for source in &placeholders {
+        assert!(scene_ids.contains(&source.id));
+    }
+}
+
+#[test]
+fn a_source_without_an_obs_type_is_still_skipped_and_reported() {
+    let imported = import(
+        r#"{
+          "name": "Broken",
+          "scene_order": [{"name": "Main"}],
+          "sources": [
+            {"name": "Main", "id": "scene", "settings": {"items": [{"name": "Mystery"}, {"name": "Colour"}]}},
+            {"name": "Mystery", "settings": {}},
+            {"name": "Colour", "id": "color_source", "settings": {}}
+          ]
+        }"#,
+    );
+    assert_eq!(imported.report.skipped, 1);
+    assert_eq!(imported.report.placeholders, 0);
+    assert_eq!(imported.report.sources, 1);
+    assert!(
+        imported
+            .sources
+            .sources()
+            .iter()
+            .all(|source| source.name != "Mystery"),
+        "a source with no OBS type cannot become a placeholder"
+    );
+    let note = imported
+        .report
+        .notes
+        .iter()
+        .find(|note| matches!(note, ObsImportNote::UnsupportedSource { name, .. } if name == "Mystery"))
+        .expect("the skipped source is reported");
+    assert_eq!(
+        note.describe(),
+        "skipped source \"Mystery\": the OBS source type is missing"
+    );
+    assert!(
+        imported
+            .report
+            .describe()
+            .contains("sources: 1 mapped (0 as placeholder), 1 skipped"),
+        "{}",
+        imported.report.describe()
+    );
+    assert!(
+        !imported
+            .report
+            .notes
+            .iter()
+            .any(|note| matches!(note, ObsImportNote::DanglingItem { .. })),
+        "the skipped item must not also be reported as dangling: {:?}",
         imported.report.notes
     );
 }
@@ -618,7 +828,7 @@ fn known_obs_types_map_to_the_matching_rivulet_kind() {
         assert_eq!(
             source_kind(unknown),
             None,
-            "{unknown:?} has no counterpart and must be reported instead"
+            "{unknown:?} has no typed counterpart and becomes a placeholder"
         );
     }
 }

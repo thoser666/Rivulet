@@ -909,6 +909,9 @@ pub fn layer_tile_color(kind: &SourceKind) -> [u8; 3] {
         SourceKind::GameCapture => [231, 76, 60],
         SourceKind::ScreenCapture => [149, 165, 166],
         SourceKind::Audio => [52, 73, 94],
+        // Indigo: a placeholder keeps its layout box visible without looking
+        // like a live capture or a colour source.
+        SourceKind::Placeholder { .. } => [121, 134, 203],
     }
 }
 
