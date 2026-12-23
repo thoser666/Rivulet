@@ -5274,6 +5274,10 @@ fn pat_expiry_guard_watches_the_scoop_bucket_token() {
             && guard.contains("issue close"),
         "the reminder issue must be labeled, versioned in the title and closed again after rotation (two-way reconcile)"
     );
+    assert!(
+        guard.contains("issues: write"),
+        "the PAT expiry guard needs issues: write to create and close the pat-rotation reminder issue"
+    );
     // The rotation duty must stay documented where the token was introduced.
     let spec = read("docs/winget-pkgs-submission.md");
     assert!(
