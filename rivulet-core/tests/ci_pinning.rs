@@ -3409,17 +3409,37 @@ fn code_signing_automation_is_wired_up() {
 
 #[test]
 fn dependabot_auto_merge_workflow_is_wired_up() {
+    // Since 2026-12-02 GitHub blocks pull_request_target by default in public
+    // repositories (startup_failure with zero jobs), so auto-merge must run
+    // from workflow_run after CI completes. It gets a write-capable token and
+    // therefore must never check out or execute PR code.
     let wf = read(".github/workflows/dependabot-auto-merge.yml");
     assert!(
-        wf.contains("pull_request_target:"),
-        "auto-merge must run in the base-repo context (write access, no PR checkout)"
+        !wf.contains("pull_request_target:"),
+        "auto-merge must not use pull_request_target: GitHub blocks it by default in public repositories"
     );
     assert!(
-        wf.contains("github.actor == 'dependabot[bot]'"),
-        "auto-merge must be gated to Dependabot PRs only"
+        wf.contains("workflow_run:")
+            && wf.contains("workflows: [CI]")
+            && wf.contains("types: [completed]"),
+        "auto-merge must run after CI completes via workflow_run so it gets a write-capable token"
+    );
+    for gate in [
+        "github.event.workflow_run.event == 'pull_request'",
+        "github.event.workflow_run.conclusion == 'success'",
+        "github.event.workflow_run.head_repository.full_name == github.repository",
+        "startsWith(github.event.workflow_run.head_branch, 'dependabot/')",
+    ] {
+        assert!(wf.contains(gate), "auto-merge must gate on `{gate}`");
+    }
+    assert!(
+        wf.contains("dependabot[bot]") && wf.contains("user.login"),
+        "auto-merge must verify the PR author is dependabot[bot]"
     );
     assert!(
-        wf.contains("gh pr merge --auto"),
+        wf.contains("gh pr merge --auto")
+            && wf.contains("--squash")
+            && wf.contains("--match-head-commit"),
         "auto-merge must enable auto-merge so GitHub merges after required checks pass"
     );
     assert!(
@@ -3429,6 +3449,10 @@ fn dependabot_auto_merge_workflow_is_wired_up() {
     assert!(
         wf.contains("secrets.GITHUB_TOKEN"),
         "auto-merge must authenticate with the workflow token"
+    );
+    assert!(
+        !wf.contains("actions/checkout") && !wf.contains("git checkout"),
+        "workflow_run auto-merge has write scope and must never check out PR code"
     );
 }
 
