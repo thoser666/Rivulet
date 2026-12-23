@@ -4,7 +4,7 @@ name: Dependabot auto-merge
 # are merged after the required checks pass. GitHub Actions tokens are
 # intentionally not used to approve PRs: GitHub blocks bot approvals for this
 # token class. The pinning tests (rivulet-core/tests/ci_pinning.rs) run inside
-# ci.yml; branch protection remains the final merge gate.
+# ci.yml; the `develop` ruleset remains the final merge gate.
 #
 # Why workflow_run (not `pull_request_target`): since 2026-12-02 GitHub blocks
 # `pull_request_target` by default in public repositories unless an Actions
