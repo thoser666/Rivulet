@@ -82,7 +82,7 @@ GPU, WebView, and display-server checks must be marked `PASS`, `BLOCKED`, or
 
 ## Cross-cutting resource-efficiency gate
 
-This gate applies to **every milestone M0–M11**, in addition to the milestone-specific checks below. It is scaled to the feature: a CLI or API feature may use process CPU/RAM and determinism measurements, while capture/rendering features must also measure frame time, GPU, queues, and power where available.
+This gate applies to **every milestone M0–M12**, in addition to the milestone-specific checks below. It is scaled to the feature: a CLI or API feature may use process CPU/RAM and determinism measurements, while capture/rendering features must also measure frame time, GPU, queues, and power where available.
 
 Use [`resource-efficiency-goal.md`](resource-efficiency-goal.md) as the source of thresholds and methodology. Every milestone report must record:
 
@@ -107,6 +107,7 @@ Use [`resource-efficiency-goal.md`](resource-efficiency-goal.md) as the source o
 | M9 | GPU-direct, zero-copy, renderer, thermal, and battery measurements |
 | M10 | Local model CPU/RAM/VRAM budget, responsiveness, and graceful degradation |
 | M11 | Layout persistence, registry/plugin overhead, sandbox limits, and failure isolation |
+| M12 | Shared master bus DSP, persistence, and cross-platform strip overhead |
 
 A milestone cannot claim resource efficiency from compilation or unit tests alone. Attach the report or mark the measurement `BLOCKED`/`N/A`; never silently omit it.
 
@@ -673,6 +674,35 @@ Review customization without sacrificing safety, accessibility, or responsivenes
 Exit evidence: layout round-trip and migration tests, registry collision/accessibility
 checks, permission-denial tests, malformed-manifest tests, plugin timeout/crash
 isolation evidence, and a resource-efficiency report for an enabled/disabled plugin set.
+
+### M12: Audio and Mixing
+
+Review the shared master bus across every active audio output:
+
+- The master fader (0–150 % linear gain, shown as percent and dB), mute, and
+  limiter toggle persist across restarts in their own versioned config; corrupt
+  or missing master data falls back to safe defaults without discarding the track
+  configuration.
+- Master gain and mute apply live after track gain/mute and before the encoder
+  on every active output branch, including both branches of a dual output before
+  its `tee`; separate recording tracks stay separate.
+- The master limiter enforces a -1 dBFS ceiling with one linked gain for all
+  channels, instant attack, 100 ms release, live bypass, and no added latency;
+  its DSP is a clean, MIT-compatible implementation.
+- The master meter reports the real post-master output across active branches,
+  keeps values above 0 dBFS visible, and shows peak hold, clipping latch
+  (detected before the fader and limiter), and limiter gain reduction.
+- One shared master strip is usable on Windows, Linux and macOS in the Mixer
+  view and as a compact control in the Stream view; the legacy Linux preview
+  master stays consistent with the engine master.
+- MIDI master control moves the engine master, EN/DE labels are localized, and
+  narrow windows, DPI scaling, keyboard focus and screen-reader labels are usable.
+
+Exit evidence: persistence and migration tests for the master config, pipeline
+and dual-output tests showing the master stage affects every active branch and
+preserves separate recording tracks, limiter ceiling/release/latency tests,
+meter clipping and gain-reduction tests, cross-platform UI evidence, and a
+resource-efficiency report for the added DSP stage.
 
 ## Platform and viewport matrix
 

@@ -28,6 +28,7 @@ vision rather than merely copying OBS.
 | OBS placeholder sources for unsupported source types | Cross-platform parity and honest OBS migration: keep scene layout when a plugin source has no Rivulet counterpart | M9 | **Accepted — ready to schedule (M9 follow-up)** — add a placeholder `SourceKind` carrying the original OBS type, import unknown types as visible placeholders, distinguish them from skipped input in the report, keep transforms/crop/visibility, and update `docs/scene-management.md`, `docs/api-overview.md`, `docs/api-migration.md`, `CHANGELOG.md` and pinning guards — [#461](https://github.com/thoser666/Rivulet/issues/461) |
 | Dockable and floating panels, custom browser docks | Cross-platform parity and extensible UI: saved workspace layouts and local-only browser docks | M11 | **Accepted — planned (M11)** — add the layout model in `rivulet-core` (dock tree, split/tabs, sizes, floating rects), GUI drag-to-dock/float/layout menu, restart persistence with display clamping, and custom browser docks through `rivulet-browser` (local-only, browser-source privacy defaults); overlaps M11 P1/P2 — [#484](https://github.com/thoser666/Rivulet/issues/484) |
 | Live translation showcase plugin | Deterministic, embeddable plugin platform showcase with explicit privacy gates | M11 | **Accepted — planned (M11)** — host-side STT transcript stream feeds a WASM plugin that translates with a capability-gated network import and renders bilingual subtitles burnable into stream and recording; requires `host_transcript_subscribe`, overlay subtitle channel, i18n, docs and `CHANGELOG.md` updates — [#252](https://github.com/thoser666/Rivulet/issues/252) |
+| Master bus | Real cross-platform output control and protection: shared fader, mute, limiter and post-master meters | M12 | **Accepted — planned (M12)** — share one versioned master config (0–150 % linear gain, mute, limiter toggle) across all outputs, apply live gain/mute after track gain/mute and before the encoders on every active branch, add a clean-room -1 dBFS limiter (instant attack, 100 ms release, live bypass, no added latency), report pre-master clipping and post-master peak/limiter gain reduction, and expose one cross-platform master strip with MIDI, i18n and docs. Separate recording tracks stay separate; no Trim All Sources, no separate monitoring/device output, and no GPL code copied from `rivulet-mix`. Work packages: [#502](https://github.com/thoser666/Rivulet/issues/502) (P1 config/persistence), [#503](https://github.com/thoser666/Rivulet/issues/503) (P2 gain/mute/pipeline), [#504](https://github.com/thoser666/Rivulet/issues/504) (P3 limiter DSP), [#505](https://github.com/thoser666/Rivulet/issues/505) (P4 telemetry), [#506](https://github.com/thoser666/Rivulet/issues/506) (P5 strip/MIDI/docs) |
 
 ## OBS switcher gaps (not yet scheduled)
 
@@ -51,7 +52,11 @@ Delivered in the OBS switcher batch: the first-start welcome step, the import
 checklist (the differences as fix hints), the close guard while an output runs
 (`docs/session-safety.md`), autosave with restore after a crash, the
 statistics dock, and scene tiles with the persisted scene-grid multi-view
-([#488](https://github.com/thoser666/Rivulet/pull/488)).
+([#488](https://github.com/thoser666/Rivulet/pull/488)). The guided Gaming
+setup assistant ([#495](https://github.com/thoser666/Rivulet/issues/495),
+[PR #499](https://github.com/thoser666/Rivulet/pull/499)) turns an empty
+collection or the Scenes-view button into a ready, editable `Gaming` scene with
+skippable capture, webcam and audio steps and one undo step.
 
 Already covered and deliberately not listed as gaps: scene-grid multi-view
 ([#488](https://github.com/thoser666/Rivulet/pull/488)) and projector previews
