@@ -126,19 +126,21 @@ that differs from `HEAD` only in CRLF/LF leaves no diff behind.
 
 `.github/workflows/dependabot-auto-merge.yml` waits for the `CI` workflow to
 complete successfully on a Dependabot PR and then enables auto-merge, so a
-bump is merged automatically once the required CI checks pass — those checks
-re-run `rivulet-core/tests/ci_pinning.rs` (the pinning tests) as part of the
-`Build & Test` matrix. It uses `workflow_run` instead of `pull_request_target`
-because GitHub blocks `pull_request_target` by default in public repositories
-since 2026-12-02 (such runs end in `startup_failure` with zero jobs). The
-workflow never checks out PR code; it verifies that the PR author is
-`dependabot[bot]` before enabling auto-merge. Two repo settings make this take
-effect (they cannot be committed):
+bump is merged automatically once the required checks pass — the `CI` workflow
+runs `rivulet-core/tests/ci_pinning.rs` in its `Pinning-Tests` job. It uses
+`workflow_run` instead of `pull_request_target` because GitHub blocks
+`pull_request_target` by default in public repositories since 2026-12-02 (such
+runs end in `startup_failure` with zero jobs). The workflow never checks out PR
+code; it verifies that the PR comes from this repository, targets `develop`, is
+authored by `dependabot[bot]` and still points at the CI-tested head commit
+before enabling auto-merge. Two repo settings make this take effect (they
+cannot be committed):
 
 1. **Settings → General → Pull Requests → "Allow auto-merge"** must be on.
-2. **Branch protection on `develop`** must require the `Build & Test` status
-   checks. Auto-merge needs at least one required status check; GitHub then
-   merges only after those checks are green.
+2. **The `develop` ruleset** must require the status checks (including `CI`,
+   `Security`, `Pinning-Tests` and `Stale Action Pins (gate)`). Auto-merge
+   needs at least one required status check; GitHub then merges only after
+   those checks are green.
 
 Without those settings, the workflow's `gh pr merge --auto` step fails on the
 next Dependabot PR (visible in the Actions tab) — the intended signal that the

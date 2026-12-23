@@ -54,9 +54,10 @@ checklist (the differences as fix hints), the close guard while an output runs
 statistics dock, and scene tiles with the persisted scene-grid multi-view
 ([#488](https://github.com/thoser666/Rivulet/pull/488)). The guided Gaming
 setup assistant ([#495](https://github.com/thoser666/Rivulet/issues/495),
-[PR #499](https://github.com/thoser666/Rivulet/pull/499)) turns an empty
-collection or the Scenes-view button into a ready, editable `Gaming` scene with
-skippable capture, webcam and audio steps and one undo step.
+[PR #499](https://github.com/thoser666/Rivulet/pull/499)) is offered on an
+empty collection and from the Scenes-view button, and creates a ready, editable
+`Gaming` scene with skippable capture, webcam and audio steps and one undo
+step.
 
 Already covered and deliberately not listed as gaps: scene-grid multi-view
 ([#488](https://github.com/thoser666/Rivulet/pull/488)) and projector previews

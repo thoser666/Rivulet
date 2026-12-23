@@ -15,7 +15,8 @@ name: Dependabot auto-merge
 #
 # Prerequisites (repo settings, not committable):
 #   - Settings -> General -> Pull Requests -> "Allow auto-merge" enabled.
-#   - Branch protection on `develop` requiring the CI status checks.
+#   - The `develop` ruleset must require the status checks (including `CI`,
+#     `Security`, `Pinning-Tests`, `Stale Action Pins (gate)`).
 #     `gh pr merge --auto` refuses to enable auto-merge without at least one
 #     required status check.
 
@@ -48,12 +49,17 @@ jobs:
         run: |
           set -euo pipefail
           pr_json=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${HEAD_SHA}/pulls" \
-            --jq '[.[] | select(.state == "open")][0] // empty')
+            | jq -c --arg sha "$HEAD_SHA" --arg repo "$GITHUB_REPOSITORY" '
+              [.[] | select(.state == "open"
+                and .base.ref == "develop"
+                and .head.repo.full_name == $repo
+                and .head.sha == $sha)][0] // empty
+            ')
           if [ -z "$pr_json" ]; then
-            echo "No open pull request found for ${HEAD_SHA}; skipping."
+            echo "No open develop pull request in this repository for ${HEAD_SHA}; skipping."
             exit 0
           fi
-          pr_number=$(printf '%s' "$pr_json" | jq -r '.number // empty')
+          pr_number=$(printf '%s' "$pr_json" | jq -r '.number')
           pr_author=$(printf '%s' "$pr_json" | jq -r '.user.login // empty')
           if [ "$pr_author" != "dependabot[bot]" ]; then
             echo "Pull request #${pr_number} is not authored by dependabot[bot]; skipping."

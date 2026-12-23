@@ -879,8 +879,8 @@ repointed tag or branch cannot swap in a malicious commit;
 upstream version for reviewing Dependabot updates (its table is generated
 from the workflows by `scripts/generate-action-pins.py`). Dependabot PRs are
 auto-merged via `.github/workflows/dependabot-auto-merge.yml` once the required
-checks (including the pinning tests) pass; this needs "Allow auto-merge" and
-branch protection enabled in the repo settings.
+checks (including the pinning tests) pass; this needs "Allow auto-merge" enabled
+and the `develop` ruleset with its required status checks.
 
 Dependency update ownership is split intentionally: Renovate handles grouped
 Cargo updates and the dependency dashboard (`renovate.json`), while Dependabot
