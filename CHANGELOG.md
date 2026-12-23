@@ -16,6 +16,22 @@
   no recording, stream or network request. Core creation/validation lives in
   `rivulet_core::gaming_setup` (exported and listed in the API overview);
   `docs/user-guide.md`, i18n (EN/DE), tests and pinning guards updated.
+- feat(audio): **Advanced Audio Properties for routed audio sources (#486).**
+  Every source now carries sync offset (-950..=+2000 ms, applied once at the
+  capture boundary as a delay queue or leading trim), monitoring
+  (`Off`/`MonitorOnly`/`MonitorAndOutput` with an optional output device;
+  `MonitorOnly` mutes record/stream/track outputs), pan (-1..=+1 emitted as
+  `audiopanorama`), and an ordered filter chain with enable/add/remove/move
+  controls whose unsupported GStreamer elements are skipped and reported. The
+  Mixer's filter panel becomes the **Advanced audio** dialog with a per-source
+  undo/redo stack, monitoring status/error line and device picker, and
+  `sync_audio_monitoring` starts/stops playback while a session runs or on a
+  manual request. Monitoring a missing device fails without starting, clears
+  its error when the config changes, and never blocks recording. The OBS
+  importer reports `sync`, `monitoring_type` and `balance` as not carried
+  (`AudioPropertiesNotCarried`). Existing `audio_routing_v1` configs load
+  unchanged (`#[serde(default)]`), EN/DE i18n keys, tests,
+  `docs/m6-audio-routing.md` and API overview updated.
 - docs(readme): **the README and OBS vision roadmap now reflect #488 and the
   accepted triage points.** Multi-view is described as delivered (persisted
   scene-grid toggle and scene tiles; click previews in Studio Mode, double

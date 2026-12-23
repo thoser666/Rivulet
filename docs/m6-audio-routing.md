@@ -1,6 +1,6 @@
 # M6 — Multi-Track Audio Routing (Record / Stream)
 
-**Status:** Done — **Phases 1–5 implemented and merged** (issue [#154](https://github.com/thoser666/Rivulet/issues/154) closed; completion report in [`docs/m6-creator-toolkit-completion-report.md`](m6-creator-toolkit-completion-report.md)).
+**Status:** Done — **Phases 1–5 implemented and merged** (issue [#154](https://github.com/thoser666/Rivulet/issues/154) closed; completion report in [`docs/m6-creator-toolkit-completion-report.md`](m6-creator-toolkit-completion-report.md)). **Advanced Audio Properties (issue [#486](https://github.com/thoser666/Rivulet/issues/486)):** sync offset, monitoring, pan and the ordered filter chain are implemented across core, engine and GUI.
 
 **Phase 1 (engine core, 2026-09-13):** the `AudioSource`/`AudioRouting`/`AudioFilterConfig` types, the per-source engine API (`add_audio_source`, `set_audio_source_volume/muted/routing/filters`, `push_audio_source`), the versioned `AudioRoutingConfig` persistence (v1, unknown versions rejected, legacy System/Microphone defaults), and the routing-aware pipeline composition for recording (one branch per record-routed source), streaming (stream-routed sources mixed into the single FLV track), and dual output (both legs). Per-source `volume` elements are named (`<appsrc>_vol`) so volume/mute changes apply live to a running session.
 
@@ -315,6 +315,44 @@ bytes it saw instead of reporting a bare "0".
   `audio_tracks_v1: { version, tracks: [...], send_track }`.
 - Secrets / tokens are never stored here (same rule as M11 P1).
 
+### Advanced audio properties (issue #486)
+
+Every audio source carries an `AudioAdvanced` block and an ordered filter chain:
+
+- **Sync offset:** `sync_offset_ms` is clamped to -950..=+2000 ms. The engine
+  applies it once at the capture boundary in `push_audio_source`
+  (`AudioSyncState`): positive offsets hold frames in a delay queue, negative
+  offsets trim leading frames once, and zero bypasses the queue. The pipeline
+  carries no delay element, so the offset is never applied twice.
+- **Monitoring:** `AudioMonitoring::{Off, MonitorOnly, MonitorAndOutput}` with an
+  optional `monitoring_device`. `MonitorOnly` mutes the source in recording and
+  streaming pipelines (and track buses) while local playback runs through
+  `audio_monitor::AudioMonitorOutput` (`wasapisink` / `pipesink` /
+  `pipewiresink` / `osxaudiosink` / `autoaudiosink`). A missing or unsupported
+  device fails, keeps monitoring off, and stores the error for the dialog;
+  changing the monitoring config clears the error. A valid device starts and
+  stops playback.
+- **Pan:** `pan` is clamped to -1.0..=+1.0; `pan_balance_gains` returns the
+  `(left, right)` gains for -1/0/+1 (full left, centre, full right). The engine
+  adds `audiopanorama method=simple panorama=<value>` to the source head when
+  the factory exists.
+- **Ordered filter list:** `AudioFilterConfig.order` holds
+  `AudioFilterEntry { kind, enabled }`. An empty order keeps the legacy
+  canonical order. `add_filter`, `remove_filter`, `move_filter`,
+  `move_filter_up`, `move_filter_down` and `set_filter_enabled` edit the list;
+  disabled stages stay in the list without emitting a pipeline element.
+  Unsupported GStreamer elements are still skipped and reported through
+  `skipped_elements`.
+- **GUI:** the gear button opens the **Advanced audio** dialog with sync offset,
+  pan, monitoring mode/device/status and the filter chain (enable, reorder,
+  remove, add, gain/EQ values). Edits go through a per-source undo/redo stack
+  in `RivuletApp`, and `sync_audio_monitoring` starts/stops monitoring for an
+  active session, a manual start, or stops it after a failure/user stop.
+- **Persistence and OBS:** `AudioAdvanced` and `AudioFilterConfig.order` use
+  `#[serde(default)]`, so existing `audio_routing_v1` configs load unchanged.
+  The OBS importer reports `sync`, `monitoring_type` and `balance` as
+  `AudioPropertiesNotCarried` because scenes carry no audio-source records.
+
 ## i18n keys (new)
 
 | Key | EN | DE |
@@ -327,6 +365,33 @@ bytes it saw instead of reporting a bare "0".
 | `audio_routing_stream` | Stream | Stream |
 | `audio_routing_hint` | Choose which outputs receive this source | Wähle, welche Ausgaben diese Quelle erhalten |
 | `audio_filter_per_source` | Filters for {name} | Filter für {name} |
+| `audio_advanced_title` | Advanced audio — {0} | Erweitertes Audio — {0} |
+| `audio_sync_offset` | Sync offset (ms) | Sync-Versatz (ms) |
+| `audio_pan` | Pan / Balance | Panorama / Balance |
+| `audio_monitoring_mode` | Audio monitoring | Audio-Monitoring |
+| `audio_monitoring_off` | Monitor off | Monitoring aus |
+| `audio_monitoring_only` | Monitor only (mute output) | Nur abhören (Ausgabe stumm) |
+| `audio_monitoring_and_output` | Monitor and output | Abhören und ausgeben |
+| `audio_monitoring_device` | Monitoring device | Wiedergabegerät |
+| `audio_monitoring_default_device` | Default output | Standardausgabe |
+| `audio_monitoring_start` | Start monitoring | Monitoring starten |
+| `audio_monitoring_stop` | Stop monitoring | Monitoring stoppen |
+| `audio_monitoring_running` | Monitoring active | Monitoring aktiv |
+| `audio_monitoring_stopped` | Monitoring stopped | Monitoring gestoppt |
+| `audio_monitoring_error` | Monitoring unavailable: {0} | Monitoring nicht verfügbar: {0} |
+| `audio_filter_chain` | Filter chain | Filterkette |
+| `audio_filter_add` | Add filter | Filter hinzufügen |
+| `audio_filter_move_up` | Move up | Nach oben |
+| `audio_filter_move_down` | Move down | Nach unten |
+| `audio_filter_noise_gate` | Noise gate | Noise Gate |
+| `audio_filter_expander` | Expander | Expander |
+| `audio_filter_compressor` | Compressor | Kompressor |
+| `audio_filter_limiter` | Limiter | Limiter |
+| `audio_filter_gain` | Gain | Verstärkung |
+| `audio_filter_equalizer` | 10-band equalizer | 10-Band-Equalizer |
+| `audio_advanced_undo` | Undo | Rückgängig |
+| `audio_advanced_redo` | Redo | Wiederholen |
+| `obs_check_hint_check_audio` | Set the audio properties in the Mixer's Advanced audio dialog | Die Audioeigenschaften im Dialog „Erweitertes Audio“ des Mixers setzen |
 | `audio_capture_app_select` | Select application audio | Anwendungs-Audio auswählen |
 | `audio_capture_loopback_hint` | System loopback required — install BlackHole (macOS) or configure PipeWire (Linux) | System-Loopback erforderlich — installiere BlackHole (macOS) oder konfiguriere PipeWire (Linux) |
 | `audio_tracks_panel_title` | Tracks | Tracks |
@@ -368,6 +433,12 @@ The following M6-specific checks must pass before this feature ships:
   eframe storage round trip under the dedicated `audio_tracks_v1` key;
   corrupt or unknown-schema payloads restore the default config, and the
   engine receives the sanitized config (unit tests in the GUI crate).
+- [x] Advanced audio properties (issue #486): sync offset/monitoring/pan survive
+  save/restore and undo/redo, offsets and pan clamp, pan gains at -1/0/+1 are
+  full left/centre/full right, a missing monitoring device stays off and
+  reports an error while a valid device starts/stops, filter reordering is
+  deterministic and reports unsupported elements, OBS audio settings are
+  reported as not carried, and EN/DE i18n keys exist.
 
 ## Out of scope (this feature)
 

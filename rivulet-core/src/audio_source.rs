@@ -10,6 +10,7 @@
 //! routing-aware pipeline composition. Per-platform capture backends and the
 //! GUI mixer are later phases of the same issue.
 
+use gstreamer as gst;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -55,6 +56,192 @@ impl Default for AudioRouting {
     fn default() -> Self {
         Self::BOTH
     }
+}
+
+/// Lowest accepted sync offset in milliseconds (OBS parity).
+pub const AUDIO_SYNC_OFFSET_MIN_MS: i32 = -950;
+/// Highest accepted sync offset in milliseconds (OBS parity).
+pub const AUDIO_SYNC_OFFSET_MAX_MS: i32 = 2000;
+
+/// Audio monitoring mode for one source (OBS *Advanced Audio Properties*).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum AudioMonitoring {
+    /// Monitoring is disabled; the source only feeds the selected outputs.
+    #[default]
+    Off,
+    /// Play locally and mute the source in stream and recording.
+    MonitorOnly,
+    /// Play locally and feed the selected outputs.
+    MonitorAndOutput,
+}
+
+impl AudioMonitoring {
+    /// Whether this mode sends audio to the local monitoring output.
+    pub fn is_enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    /// Whether this mode mutes the source in stream and recording.
+    pub fn mutes_output(self) -> bool {
+        matches!(self, Self::MonitorOnly)
+    }
+
+    /// Stable i18n key for the monitoring mode label.
+    pub fn label_key(self) -> &'static str {
+        match self {
+            Self::Off => "audio_monitoring_off",
+            Self::MonitorOnly => "audio_monitoring_only",
+            Self::MonitorAndOutput => "audio_monitoring_and_output",
+        }
+    }
+}
+
+/// Advanced per-source audio properties (issue #486).
+///
+/// Defaults keep today's behaviour: no sync offset, monitoring off, and a
+/// centred stereo image. Values are clamped by [`Self::sanitized`] so saved
+/// configs and undo snapshots can never hold an out-of-range value.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioAdvanced {
+    /// Sync offset in milliseconds. Positive values delay the source, negative
+    /// values trim its start; clamped to -950..=+2000 ms.
+    #[serde(default)]
+    pub sync_offset_ms: i32,
+    /// Local monitoring mode.
+    #[serde(default)]
+    pub monitoring: AudioMonitoring,
+    /// Chosen monitoring output device id/name. Local only; never sent anywhere.
+    #[serde(default)]
+    pub monitoring_device: Option<String>,
+    /// Stereo pan/balance in `-1.0..=1.0` (`-1` left, `0` centre, `+1` right).
+    #[serde(default)]
+    pub pan: f32,
+}
+
+impl Default for AudioAdvanced {
+    fn default() -> Self {
+        Self {
+            sync_offset_ms: 0,
+            monitoring: AudioMonitoring::Off,
+            monitoring_device: None,
+            pan: 0.0,
+        }
+    }
+}
+
+impl AudioAdvanced {
+    /// Clamp every field to its supported range and normalize an empty
+    /// monitoring device to `None`.
+    pub fn sanitized(mut self) -> Self {
+        self.sync_offset_ms = self
+            .sync_offset_ms
+            .clamp(AUDIO_SYNC_OFFSET_MIN_MS, AUDIO_SYNC_OFFSET_MAX_MS);
+        self.pan = if self.pan.is_finite() {
+            self.pan.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        self.monitoring_device = self
+            .monitoring_device
+            .take()
+            .map(|device| device.trim().to_owned())
+            .filter(|device| !device.is_empty());
+        self
+    }
+
+    /// Stereo balance gains `(left, right)` for the configured pan.
+    pub fn pan_gains(&self) -> (f32, f32) {
+        pan_balance_gains(self.pan)
+    }
+}
+
+/// Linear stereo balance gains for `pan` in `-1.0..=1.0`.
+///
+/// `-1.0` maps to `(1.0, 0.0)` (full left), `0.0` to `(1.0, 1.0)` (centre),
+/// `+1.0` to `(0.0, 1.0)` (full right). Non-finite values are treated as
+/// centre so a corrupted config can never mute a source.
+pub fn pan_balance_gains(pan: f32) -> (f32, f32) {
+    let pan = if pan.is_finite() {
+        pan.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    (1.0 - pan.max(0.0), 1.0 + pan.min(0.0))
+}
+
+/// One editable stage of a source's ordered audio filter chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AudioFilterKind {
+    /// Noise gate (downward expansion that closes below its threshold).
+    NoiseGate,
+    /// Gentle downward expander.
+    Expander,
+    /// Dynamic range compressor.
+    Compressor,
+    /// Hard limiter.
+    Limiter,
+    /// Makeup gain in dB.
+    Gain,
+    /// 10-band equalizer.
+    Equalizer,
+}
+
+impl AudioFilterKind {
+    /// Every stage in the legacy default order.
+    pub const ALL: [Self; 6] = [
+        Self::NoiseGate,
+        Self::Expander,
+        Self::Compressor,
+        Self::Limiter,
+        Self::Gain,
+        Self::Equalizer,
+    ];
+
+    /// Stable i18n key for this filter stage.
+    pub fn label_key(self) -> &'static str {
+        match self {
+            Self::NoiseGate => "audio_filter_noise_gate",
+            Self::Expander => "audio_filter_expander",
+            Self::Compressor => "audio_filter_compressor",
+            Self::Limiter => "audio_filter_limiter",
+            Self::Gain => "audio_filter_gain",
+            Self::Equalizer => "audio_filter_equalizer",
+        }
+    }
+
+    /// GStreamer element factory this stage emits (when configured).
+    pub fn element_factory(self) -> &'static str {
+        match self {
+            Self::NoiseGate | Self::Expander | Self::Compressor | Self::Limiter => "audiodynamic",
+            Self::Gain => "audioamplify",
+            Self::Equalizer => "equalizer-10bands",
+        }
+    }
+}
+
+/// One entry in the persisted filter order: stage kind plus enabled flag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioFilterEntry {
+    /// The stage kind.
+    pub kind: AudioFilterKind,
+    /// Disabled stages stay in the list (and keep their parameters) but emit
+    /// no element into the pipeline.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl AudioFilterEntry {
+    /// A new enabled entry for `kind`.
+    pub fn enabled(kind: AudioFilterKind) -> Self {
+        Self {
+            kind,
+            enabled: true,
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Noise gate (downward expansion that closes fully below the threshold).
@@ -152,7 +339,12 @@ impl Default for EqConfig {
 /// same as the legacy System/Microphone filters. `rivulet-audio` cannot be
 /// reused directly because it depends on `rivulet-core` (no dependency
 /// cycles), so the two implementations must stay in sync by review.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+///
+/// The optional `order` list (issue #486) makes the chain editable: stages can
+/// be added, removed, reordered and disabled. An empty order keeps the legacy
+/// canonical order derived from the configured fields, so existing configs
+/// parse and render exactly as before.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AudioFilterConfig {
     /// Downward expansion that closes fully below its threshold.
     pub noise_gate: Option<NoiseGateConfig>,
@@ -167,6 +359,9 @@ pub struct AudioFilterConfig {
     pub gain_db: f64,
     /// 10-band equaliser; a band list whose gains all stay below 0.5 dB is skipped.
     pub eq: Option<EqConfig>,
+    /// Explicit pipeline order. Empty = legacy canonical order.
+    #[serde(default)]
+    pub order: Vec<AudioFilterEntry>,
 }
 
 impl Default for AudioFilterConfig {
@@ -178,22 +373,188 @@ impl Default for AudioFilterConfig {
             limiter: None,
             gain_db: 0.0,
             eq: None,
+            order: Vec::new(),
         }
     }
 }
 
 impl AudioFilterConfig {
-    /// True when no stage is active.
+    /// True when no enabled stage would emit an element.
     pub fn is_empty(&self) -> bool {
-        self.noise_gate.is_none()
-            && self.expander.is_none()
-            && self.compressor.is_none()
-            && self.limiter.is_none()
-            && self.gain_db.abs() < 0.1
-            && !self
-                .eq
-                .map(|eq| eq.bands.iter().any(|db| db.abs() >= 0.5))
-                .unwrap_or(false)
+        self.effective_order()
+            .iter()
+            .all(|entry| !entry.enabled || self.stage_fragment(entry.kind).is_none())
+    }
+
+    /// The stage order the pipeline uses. An explicit `order` wins (duplicate
+    /// kinds keep their first position); an empty one is derived from the
+    /// configured fields in the legacy canonical order.
+    pub fn effective_order(&self) -> Vec<AudioFilterEntry> {
+        if !self.order.is_empty() {
+            let mut seen: Vec<AudioFilterKind> = Vec::new();
+            let mut out = Vec::new();
+            for entry in &self.order {
+                if !seen.contains(&entry.kind) {
+                    seen.push(entry.kind);
+                    out.push(*entry);
+                }
+            }
+            return out;
+        }
+        AudioFilterKind::ALL
+            .into_iter()
+            .filter(|kind| self.stage_fragment(*kind).is_some())
+            .map(AudioFilterEntry::enabled)
+            .collect()
+    }
+
+    /// Add a stage to the end of the chain if it is not present yet.
+    pub fn add_filter(&mut self, kind: AudioFilterKind) {
+        let mut order = self.effective_order();
+        if !order.iter().any(|entry| entry.kind == kind) {
+            order.push(AudioFilterEntry::enabled(kind));
+        }
+        self.order = order;
+        match kind {
+            AudioFilterKind::NoiseGate => {
+                self.noise_gate.get_or_insert_with(NoiseGateConfig::default);
+            }
+            AudioFilterKind::Expander => {
+                self.expander.get_or_insert_with(ExpanderConfig::default);
+            }
+            AudioFilterKind::Compressor => {
+                self.compressor
+                    .get_or_insert_with(CompressorConfig::default);
+            }
+            AudioFilterKind::Limiter => {
+                self.limiter.get_or_insert_with(LimiterConfig::default);
+            }
+            AudioFilterKind::Gain => {
+                if self.gain_db.abs() < 0.1 {
+                    self.gain_db = 0.0;
+                }
+            }
+            AudioFilterKind::Equalizer => {
+                self.eq.get_or_insert_with(EqConfig::default);
+            }
+        }
+    }
+
+    /// Remove a stage from the chain and clear its parameters.
+    pub fn remove_filter(&mut self, kind: AudioFilterKind) {
+        self.order = self.effective_order();
+        self.order.retain(|entry| entry.kind != kind);
+        match kind {
+            AudioFilterKind::NoiseGate => self.noise_gate = None,
+            AudioFilterKind::Expander => self.expander = None,
+            AudioFilterKind::Compressor => self.compressor = None,
+            AudioFilterKind::Limiter => self.limiter = None,
+            AudioFilterKind::Gain => self.gain_db = 0.0,
+            AudioFilterKind::Equalizer => self.eq = None,
+        }
+    }
+
+    /// Move the stage at `from` to `to` in the effective order (clamped).
+    pub fn move_filter(&mut self, from: usize, to: usize) {
+        let mut order = self.effective_order();
+        if from >= order.len() {
+            return;
+        }
+        let entry = order.remove(from);
+        let target = to.min(order.len());
+        order.insert(target, entry);
+        self.order = order;
+    }
+
+    /// Move a stage one position up in the chain.
+    pub fn move_filter_up(&mut self, kind: AudioFilterKind) {
+        let order = self.effective_order();
+        if let Some(index) = order.iter().position(|entry| entry.kind == kind) {
+            if index > 0 {
+                self.move_filter(index, index - 1);
+            }
+        }
+    }
+
+    /// Move a stage one position down in the chain.
+    pub fn move_filter_down(&mut self, kind: AudioFilterKind) {
+        let order = self.effective_order();
+        if let Some(index) = order.iter().position(|entry| entry.kind == kind) {
+            if index + 1 < order.len() {
+                self.move_filter(index, index + 1);
+            }
+        }
+    }
+
+    /// Enable or disable a stage without removing its parameters.
+    pub fn set_filter_enabled(&mut self, kind: AudioFilterKind, enabled: bool) {
+        let mut order = self.effective_order();
+        if let Some(entry) = order.iter_mut().find(|entry| entry.kind == kind) {
+            entry.enabled = enabled;
+            self.order = order;
+        }
+    }
+
+    /// The GStreamer fragment for one stage, or `None` when the stage is
+    /// unconfigured or neutral (gain below 0.1 dB, flat EQ).
+    fn stage_fragment(&self, kind: AudioFilterKind) -> Option<(&'static str, String)> {
+        match kind {
+            AudioFilterKind::NoiseGate => self.noise_gate.map(|gate| {
+                (
+                    "audiodynamic",
+                    format!(
+                        "audiodynamic mode=expander characteristics=hard-knee threshold={} ratio={}",
+                        gate.threshold, gate.ratio
+                    ),
+                )
+            }),
+            AudioFilterKind::Expander => self.expander.map(|exp| {
+                (
+                    "audiodynamic",
+                    format!(
+                        "audiodynamic mode=expander characteristics=soft-knee threshold={} ratio={}",
+                        exp.threshold, exp.ratio
+                    ),
+                )
+            }),
+            AudioFilterKind::Compressor => self.compressor.map(|comp| {
+                (
+                    "audiodynamic",
+                    format!(
+                        "audiodynamic mode=compressor characteristics=soft-knee threshold={} ratio={}",
+                        comp.threshold, comp.ratio
+                    ),
+                )
+            }),
+            AudioFilterKind::Limiter => self.limiter.map(|lim| {
+                (
+                    "audiodynamic",
+                    format!(
+                        "audiodynamic mode=compressor characteristics=hard-knee threshold={} ratio={}",
+                        lim.threshold, lim.ratio
+                    ),
+                )
+            }),
+            AudioFilterKind::Gain => (self.gain_db.abs() >= 0.1).then(|| {
+                let factor = 10f64.powf(self.gain_db / 20.0);
+                (
+                    "audioamplify",
+                    format!("audioamplify amplification={factor:.4}"),
+                )
+            }),
+            AudioFilterKind::Equalizer => self.eq.and_then(|eq| {
+                eq.bands
+                    .iter()
+                    .any(|db| db.abs() >= 0.5)
+                    .then(|| {
+                        let mut frag = String::from("equalizer-10bands");
+                        for (i, db) in eq.bands.iter().enumerate() {
+                            frag.push_str(&format!(" band{i}={db:.1}"));
+                        }
+                        ("equalizer-10bands", frag)
+                    })
+            }),
+        }
     }
 
     /// The GStreamer fragment for this chain (`element ! element ! …`),
@@ -224,60 +585,26 @@ impl AudioFilterConfig {
             }
         };
 
-        if let Some(gate) = self.noise_gate {
-            push(
-                "audiodynamic",
-                format!(
-                    "audiodynamic mode=expander characteristics=hard-knee threshold={} ratio={}",
-                    gate.threshold, gate.ratio
-                ),
-            );
-        }
-        if let Some(exp) = self.expander {
-            push(
-                "audiodynamic",
-                format!(
-                    "audiodynamic mode=expander characteristics=soft-knee threshold={} ratio={}",
-                    exp.threshold, exp.ratio
-                ),
-            );
-        }
-        if let Some(comp) = self.compressor {
-            push(
-                "audiodynamic",
-                format!(
-                    "audiodynamic mode=compressor characteristics=soft-knee threshold={} ratio={}",
-                    comp.threshold, comp.ratio
-                ),
-            );
-        }
-        if let Some(lim) = self.limiter {
-            push(
-                "audiodynamic",
-                format!(
-                    "audiodynamic mode=compressor characteristics=hard-knee threshold={} ratio={}",
-                    lim.threshold, lim.ratio
-                ),
-            );
-        }
-        if self.gain_db.abs() >= 0.1 {
-            let factor = 10f64.powf(self.gain_db / 20.0);
-            push(
-                "audioamplify",
-                format!("audioamplify amplification={factor:.4}"),
-            );
-        }
-        if let Some(eq) = self.eq {
-            if eq.bands.iter().any(|db| db.abs() >= 0.5) {
-                let mut frag = String::from("equalizer-10bands");
-                for (i, db) in eq.bands.iter().enumerate() {
-                    frag.push_str(&format!(" band{i}={db:.1}"));
-                }
-                push("equalizer-10bands", frag);
+        for entry in self.effective_order() {
+            if !entry.enabled {
+                continue;
             }
+            let Some((factory, fragment)) = self.stage_fragment(entry.kind) else {
+                continue;
+            };
+            push(factory, fragment);
         }
 
         (elements.join(" ! "), skipped)
+    }
+
+    /// Element factories of enabled stages that this runtime does not have
+    /// installed, in chain order. The GUI reports them instead of letting a
+    /// missing element disappear silently.
+    pub fn skipped_elements(&self) -> Vec<&'static str> {
+        let _ = gst::init();
+        self.chain_fragment_with_availability(|name| gst::ElementFactory::find(name).is_some())
+            .1
     }
 }
 
@@ -441,6 +768,9 @@ pub struct AudioSource {
     /// Per-source filter chain.
     #[serde(default)]
     pub filters: AudioFilterConfig,
+    /// Advanced properties: sync offset, monitoring, pan (issue #486).
+    #[serde(default)]
+    pub advanced: AudioAdvanced,
 }
 
 impl AudioSource {
@@ -461,6 +791,7 @@ impl AudioSource {
             routing: AudioRouting::default(),
             track_members: Vec::new(),
             filters: AudioFilterConfig::default(),
+            advanced: AudioAdvanced::default(),
         }
     }
 
@@ -532,6 +863,18 @@ impl AudioSource {
     pub fn with_filters(mut self, filters: AudioFilterConfig) -> Self {
         self.filters = filters;
         self
+    }
+
+    /// Builder: set the advanced audio properties.
+    pub fn with_advanced(mut self, advanced: AudioAdvanced) -> Self {
+        self.advanced = advanced.sanitized();
+        self
+    }
+
+    /// Whether monitoring is set to *Monitor only*, which mutes the source in
+    /// stream and recording while it is still captured for local playback.
+    pub fn is_monitoring_only(&self) -> bool {
+        self.advanced.monitoring.mutes_output()
     }
 
     /// Returns true if the device_id is set and non-empty.
@@ -842,6 +1185,7 @@ pub fn migrate_routing_to_tracks(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Locale;
 
     // ── AudioSourceKind ──────────────────────────────────────────
 
@@ -1034,6 +1378,7 @@ mod tests {
             eq: Some(EqConfig {
                 bands: [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -2.0],
             }),
+            order: Vec::new(),
         };
         let frag = filters.chain_fragment();
         assert_eq!(frag, "audiodynamic mode=expander characteristics=hard-knee threshold=0.03 ratio=10 ! audiodynamic mode=expander characteristics=soft-knee threshold=0.3 ratio=1.5 ! audiodynamic mode=compressor characteristics=soft-knee threshold=0.5 ratio=4 ! audiodynamic mode=compressor characteristics=hard-knee threshold=0.95 ratio=20 ! audioamplify amplification=1.4125 ! equalizer-10bands band0=1.0 band1=0.0 band2=0.0 band3=0.0 band4=0.0 band5=0.0 band6=0.0 band7=0.0 band8=0.0 band9=-2.0");
@@ -1102,6 +1447,7 @@ mod tests {
             eq: Some(EqConfig {
                 bands: [0.0, 1.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
             }),
+            order: Vec::new(),
         };
         let config = AudioRoutingConfig {
             version: AUDIO_ROUTING_SCHEMA_VERSION,
@@ -1551,5 +1897,197 @@ mod tests {
         )
         .expect("round-trip parses");
         assert_eq!(round.sources[0].track_members, vec![1, 3]);
+    }
+
+    // ── Advanced audio properties (issue #486) ───────────────────
+
+    #[test]
+    fn advanced_defaults_keep_today_behaviour() {
+        let advanced = AudioAdvanced::default();
+        assert_eq!(advanced.sync_offset_ms, 0);
+        assert_eq!(advanced.monitoring, AudioMonitoring::Off);
+        assert_eq!(advanced.monitoring_device, None);
+        assert_eq!(advanced.pan, 0.0);
+        let source = AudioSource::application("Game", "pid:42");
+        assert_eq!(source.advanced, advanced);
+        assert!(!source.is_monitoring_only());
+    }
+
+    #[test]
+    fn advanced_clamps_offset_pan_and_device() {
+        let low = AudioAdvanced {
+            sync_offset_ms: -99_999,
+            pan: -9.0,
+            monitoring: AudioMonitoring::MonitorOnly,
+            monitoring_device: Some("   ".to_owned()),
+        }
+        .sanitized();
+        assert_eq!(low.sync_offset_ms, AUDIO_SYNC_OFFSET_MIN_MS);
+        assert_eq!(low.pan, -1.0);
+        assert_eq!(low.monitoring_device, None, "empty device becomes None");
+
+        let high = AudioAdvanced {
+            sync_offset_ms: 99_999,
+            pan: 9.0,
+            monitoring: AudioMonitoring::MonitorAndOutput,
+            monitoring_device: Some("  Speakers  ".to_owned()),
+        }
+        .sanitized();
+        assert_eq!(high.sync_offset_ms, AUDIO_SYNC_OFFSET_MAX_MS);
+        assert_eq!(high.pan, 1.0);
+        assert_eq!(high.monitoring_device.as_deref(), Some("Speakers"));
+
+        let nan = AudioAdvanced {
+            pan: f32::NAN,
+            ..AudioAdvanced::default()
+        }
+        .sanitized();
+        assert_eq!(nan.pan, 0.0, "non-finite pan falls back to centre");
+        assert_eq!(nan.pan_gains(), (1.0, 1.0));
+    }
+
+    #[test]
+    fn pan_maps_full_left_centre_and_full_right() {
+        assert_eq!(pan_balance_gains(-1.0), (1.0, 0.0));
+        assert_eq!(pan_balance_gains(0.0), (1.0, 1.0));
+        assert_eq!(pan_balance_gains(1.0), (0.0, 1.0));
+        assert_eq!(pan_balance_gains(-0.5), (1.0, 0.5));
+        assert_eq!(pan_balance_gains(0.5), (0.5, 1.0));
+        assert_eq!(pan_balance_gains(f32::INFINITY), (1.0, 1.0));
+    }
+
+    #[test]
+    fn monitoring_modes_report_their_output_semantics() {
+        assert!(!AudioMonitoring::Off.is_enabled());
+        assert!(!AudioMonitoring::Off.mutes_output());
+        assert!(AudioMonitoring::MonitorOnly.is_enabled());
+        assert!(AudioMonitoring::MonitorOnly.mutes_output());
+        assert!(AudioMonitoring::MonitorAndOutput.is_enabled());
+        assert!(!AudioMonitoring::MonitorAndOutput.mutes_output());
+        assert_ne!(
+            Locale::En.tr(AudioMonitoring::Off.label_key()),
+            "audio_monitoring_off"
+        );
+        assert_ne!(
+            Locale::De.tr(AudioMonitoring::Off.label_key()),
+            "audio_monitoring_off"
+        );
+    }
+
+    #[test]
+    fn advanced_round_trips_through_audio_routing_v1() {
+        let source = AudioSource::application("Mic", "pid:7")
+            .with_advanced(AudioAdvanced {
+                sync_offset_ms: -120,
+                monitoring: AudioMonitoring::MonitorAndOutput,
+                monitoring_device: Some("Speakers".to_owned()),
+                pan: 0.25,
+            })
+            .with_filters(AudioFilterConfig {
+                order: vec![
+                    AudioFilterEntry::enabled(AudioFilterKind::Compressor),
+                    AudioFilterEntry {
+                        kind: AudioFilterKind::NoiseGate,
+                        enabled: false,
+                    },
+                ],
+                ..AudioFilterConfig::default()
+            });
+        let config = AudioRoutingConfig {
+            version: 1,
+            sources: vec![source],
+        };
+        let restored = AudioRoutingConfig::from_json(&config.to_json()).expect("parses");
+        let back = &restored.sources[0];
+        assert_eq!(back.advanced.sync_offset_ms, -120);
+        assert_eq!(back.advanced.monitoring, AudioMonitoring::MonitorAndOutput);
+        assert_eq!(back.advanced.monitoring_device.as_deref(), Some("Speakers"));
+        assert!((back.advanced.pan - 0.25).abs() < f32::EPSILON);
+        assert_eq!(back.filters.order, config.sources[0].filters.order);
+
+        // Old configs without `advanced`/`order` get today's defaults.
+        let legacy = r#"{
+            "version": 1,
+            "sources": [{
+                "id": "00000000-0000-0000-0000-000000000000",
+                "name": "Old",
+                "device_id": "default_input",
+                "kind": "InputDevice",
+                "volume": 1.0,
+                "muted": false,
+                "filters": {"noise_gate": null, "expander": null, "compressor": null, "limiter": null, "gain_db": 0.0, "eq": null}
+            }]
+        }"#;
+        let old = AudioRoutingConfig::from_json(legacy).expect("legacy config parses");
+        assert_eq!(old.sources[0].advanced, AudioAdvanced::default());
+        assert!(old.sources[0].filters.order.is_empty());
+    }
+
+    #[test]
+    fn filter_order_can_be_reordered_disabled_and_reported() {
+        let mut filters = AudioFilterConfig {
+            noise_gate: Some(NoiseGateConfig::default()),
+            compressor: Some(CompressorConfig::default()),
+            ..AudioFilterConfig::default()
+        };
+        // Legacy order: gate then compressor.
+        assert!(filters
+            .chain_fragment()
+            .starts_with("audiodynamic mode=expander characteristics=hard-knee"));
+
+        // Move the compressor to the front: the pipeline fragment follows.
+        filters.move_filter_up(AudioFilterKind::Compressor);
+        let chain = filters.chain_fragment();
+        let comp = chain
+            .find("characteristics=soft-knee threshold=0.5")
+            .unwrap();
+        let gate = chain
+            .find("characteristics=hard-knee threshold=0.03")
+            .unwrap();
+        assert!(comp < gate, "compressor must now precede the gate: {chain}");
+        // Deterministic: the same config always renders the same string.
+        assert_eq!(chain, filters.chain_fragment());
+
+        // Disabling a stage removes it from the pipeline but keeps it listed.
+        filters.set_filter_enabled(AudioFilterKind::Compressor, false);
+        let chain = filters.chain_fragment();
+        assert!(!chain.contains("soft-knee threshold=0.5"), "{chain}");
+        assert!(filters
+            .effective_order()
+            .iter()
+            .any(|e| e.kind == AudioFilterKind::Compressor && !e.enabled));
+
+        // Adding and removing stages updates the ordered list.
+        filters.add_filter(AudioFilterKind::Limiter);
+        assert_eq!(
+            filters.effective_order().last().unwrap().kind,
+            AudioFilterKind::Limiter
+        );
+        filters.remove_filter(AudioFilterKind::Limiter);
+        assert!(!filters
+            .effective_order()
+            .iter()
+            .any(|e| e.kind == AudioFilterKind::Limiter));
+        assert!(filters.limiter.is_none());
+
+        // Unsupported runtime elements are reported in chain order, never dropped silently.
+        let mut both = AudioFilterConfig {
+            noise_gate: Some(NoiseGateConfig::default()),
+            gain_db: 3.0,
+            ..AudioFilterConfig::default()
+        };
+        both.move_filter_up(AudioFilterKind::Gain);
+        let (chain, skipped) = both.chain_fragment_with_availability(|_| true);
+        assert!(
+            chain.contains("audioamplify"),
+            "available factories still render"
+        );
+        assert_eq!(
+            skipped,
+            Vec::<&'static str>::new(),
+            "all factories available"
+        );
+        let (_, skipped) = both.chain_fragment_with_availability(|name| name != "audioamplify");
+        assert_eq!(skipped, vec!["audioamplify"]);
     }
 }
