@@ -109,7 +109,7 @@ note.
 
 | Removed or changed item | Removed in | Replacement | Migration note |
 | --- | --- | --- | --- |
-| — | — | — | no removal has been applied yet |
+| `SourceKind` gained `Placeholder { obs_id }`; `ObsImportNote` gained `PlaceholderSource`; `ObsImportReport` gained `placeholders` (issue [#461](https://github.com/thoser666/Rivulet/issues/461)) | 0.66.0 (pre-1.0 minor) | Match `SourceKind::Placeholder { .. }` in exhaustive matches and read the OBS type with `SourceKind::obs_id()`; match `ObsImportNote::PlaceholderSource { .. }`; read `ObsImportReport::placeholders` for the placeholder count (it is part of `sources`, not `skipped`) | Adding an enum variant and a public field is breaking for exhaustive matches and struct literals under the pre-1.0 minor policy. No existing variant, field or function was removed or changed, `SourceKind::placeholder` / `display_label()` build the new kind, and saved `SourceManager` JSON without placeholders loads unchanged. |
 
 ## Guards
 

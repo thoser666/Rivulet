@@ -7445,7 +7445,7 @@ impl RivuletApp {
                         let response = ui.add(
                             egui::Button::selectable(
                                 selected,
-                                format!("{} · {}", name, kind.label()),
+                                format!("{} · {}", name, kind.display_label()),
                             )
                             .sense(egui::Sense::click_and_drag()),
                         );
@@ -17332,16 +17332,17 @@ mod tests {
     // through the global error surface instead of staging anything.
     // ---------------------------------------------------------------------------
 
-    /// A collection with one mapped capture (bound to its scene, without
-    /// `bounds`, so its scale is reported) and one unsupported plugin source.
-    /// Two notes in total, which exercises the "noted differences" status.
+    /// A collection with one mapped capture and one plugin source imported as a
+    /// placeholder, both bound without `bounds` so their scale is reported.
+    /// Three notes in total, which exercises the "noted differences" status.
     const OBS_IMPORT_COLLECTION: &str = r#"{
         "name": "Game",
         "current_scene": "Main",
         "scene_order": [{"name": "Main"}],
         "sources": [
             {"id": "scene", "name": "Main", "settings": {"items": [
-                {"name": "Capture", "visible": true}
+                {"name": "Capture", "visible": true},
+                {"name": "Denoiser", "visible": true}
             ]}},
             {"id": "monitor_capture", "name": "Capture", "settings": {"monitor": 1}},
             {"id": "obs_nvidia_denoiser", "name": "Denoiser", "settings": {}}
@@ -17378,9 +17379,10 @@ mod tests {
             .expect("staging must keep the import for the report modal");
         assert_eq!(pending.import.report.collection, "Game");
         assert_eq!(pending.import.report.scenes, 1);
-        assert_eq!(pending.import.report.sources, 1);
-        assert_eq!(pending.import.report.bindings, 1);
-        assert_eq!(pending.import.report.skipped, 1);
+        assert_eq!(pending.import.report.sources, 2);
+        assert_eq!(pending.import.report.placeholders, 1);
+        assert_eq!(pending.import.report.bindings, 2);
+        assert_eq!(pending.import.report.skipped, 0);
         assert!(pending.import.report.has_notes());
 
         assert_ne!(app.scenes.collection(), "Game", "staging must not apply");
@@ -17435,13 +17437,18 @@ mod tests {
         );
         assert_eq!(
             app.source_manager.sources().len(),
-            1,
-            "the denoiser is skipped"
+            2,
+            "the denoiser is imported as a placeholder"
         );
+        assert!(app
+            .source_manager
+            .sources()
+            .iter()
+            .any(|source| source.kind.obs_id() == Some("obs_nvidia_denoiser")));
         assert_eq!(
             app.source_manager.scene_sources(main_id).len(),
-            1,
-            "the scene item arrives as a binding"
+            2,
+            "both scene items arrive as bindings"
         );
         assert!(app.scene_selection.is_empty(), "the selection is stale");
         assert!(app.scene_visible_ids.is_empty(), "the fold state is stale");
@@ -17464,7 +17471,7 @@ mod tests {
         );
         let status = app.tr_fmt(
             "obs_import_applied_notes",
-            &[path.display().to_string(), "2".to_string()],
+            &[path.display().to_string(), "3".to_string()],
         );
         assert_eq!(app.scene_status, Some(status));
     }
@@ -17534,6 +17541,45 @@ mod tests {
         assert_eq!(app.scenes.collection(), "Game");
         assert!(app.source_manager.get_source(live_source).is_none());
         assert!(app.scenes.get(live).is_none());
+    }
+
+    #[test]
+    fn placeholder_source_survives_a_gui_restart_and_renders_without_capture() {
+        let mut app = RivuletApp::default();
+        let scene = rivulet_core::Scene::new("OBS".to_owned());
+        let scene_id = scene.id;
+        app.scenes.add(scene);
+        app.scenes.switch_to(scene_id);
+        let mut source = rivulet_core::Source::new(
+            "Denoiser".to_owned(),
+            SourceKind::placeholder("obs_nvidia_denoiser"),
+        );
+        source.transform = rivulet_core::Transform::new(0.0, 0.0, 1920.0, 1080.0);
+        let id = app.source_manager.add_source(source);
+        app.source_manager.bind_source(id, scene_id, None);
+
+        let mut storage = MemoryStorage::default();
+        eframe::App::save(&mut app, &mut storage);
+        let restored = RivuletApp::restore_from_storage(Some(&storage)).expect("restart restore");
+        let placeholder = restored
+            .source_manager
+            .get_source(id)
+            .expect("the placeholder survives the restart");
+        assert_eq!(placeholder.kind.obs_id(), Some("obs_nvidia_denoiser"));
+        assert_eq!(placeholder.name, "Denoiser");
+
+        // The Live program picture paints the placeholder tile without any
+        // capture backend and without panicking.
+        let ctx = egui::Context::default();
+        let picture = crate::app::program_picture::render(&restored, &ctx, 320, 180)
+            .expect("a placeholder is a picture layer");
+        let [red, green, blue] = rivulet_core::layer_tile_color(&placeholder.kind);
+        let center = ((90 * 320) + 160) as usize * 4;
+        assert_eq!(
+            &picture.rgba[center..center + 4],
+            &[red, green, blue, 255],
+            "the placeholder paints its layout tile"
+        );
     }
 
     #[test]

@@ -162,6 +162,17 @@ pub enum SourceKind {
     ScreenCapture,
     /// An audio input or bus; it carries no picture.
     Audio,
+    /// A source imported from OBS whose type has no Rivulet counterpart
+    /// (issue [#461](https://github.com/thoser666/Rivulet/issues/461)).
+    ///
+    /// The variant carries the original OBS source type id so the scene keeps
+    /// the source's place, transform, crop and visibility, and the user can see
+    /// what was there. It has no capture backend: the renderer paints the same
+    /// layout tile as any other kind without live pixels.
+    Placeholder {
+        /// Original OBS source type (`obs_nvidia_denoiser`, ...).
+        obs_id: String,
+    },
 }
 
 impl SourceKind {
@@ -178,6 +189,32 @@ impl SourceKind {
             SourceKind::GameCapture => "Game Capture",
             SourceKind::ScreenCapture => "Screen Capture",
             SourceKind::Audio => "Audio",
+            SourceKind::Placeholder { .. } => "Placeholder",
+        }
+    }
+
+    /// A placeholder kind that keeps the original OBS source type.
+    pub fn placeholder(obs_id: impl Into<String>) -> Self {
+        Self::Placeholder {
+            obs_id: obs_id.into(),
+        }
+    }
+
+    /// The original OBS source type of a [`SourceKind::Placeholder`], or
+    /// `None` for every other kind.
+    pub fn obs_id(&self) -> Option<&str> {
+        match self {
+            Self::Placeholder { obs_id } => Some(obs_id),
+            _ => None,
+        }
+    }
+
+    /// UI label for the kind: the plain label, plus the OBS type for a
+    /// placeholder so the user can see which plugin source it stands for.
+    pub fn display_label(&self) -> String {
+        match self {
+            Self::Placeholder { obs_id } => format!("{} ({obs_id})", self.label()),
+            _ => self.label().to_string(),
         }
     }
 
@@ -1073,9 +1110,39 @@ mod tests {
             SourceKind::GameCapture,
             SourceKind::ScreenCapture,
             SourceKind::Audio,
+            SourceKind::placeholder("obs_nvidia_denoiser"),
         ];
         let distinct_labels: Vec<&str> = kinds.iter().map(|k| k.label()).collect();
-        assert_eq!(distinct_labels.len(), 9);
+        assert_eq!(distinct_labels.len(), 10);
+    }
+
+    #[test]
+    fn placeholder_kind_keeps_the_obs_type_and_round_trips_through_manager_json() {
+        let kind = SourceKind::placeholder("obs_nvidia_denoiser");
+        assert_eq!(kind.label(), "Placeholder");
+        assert_eq!(kind.obs_id(), Some("obs_nvidia_denoiser"));
+        assert_eq!(kind.display_label(), "Placeholder (obs_nvidia_denoiser)");
+        assert_eq!(SourceKind::Image.obs_id(), None);
+        assert_eq!(SourceKind::Image.display_label(), "Image");
+        assert!(!kind.is_live(), "a placeholder has no live capture");
+        assert!(!Source::supports_device_picker(&kind));
+
+        let mut manager = SourceManager::new();
+        let scene = Uuid::new_v4();
+        let id = manager.add_source(Source::new("Denoiser".to_string(), kind.clone()));
+        let transform = Transform::new(10.0, 20.0, 300.0, 200.0);
+        manager.bind_source(id, scene, Some(transform.clone()));
+        let json = serde_json::to_string(&manager).expect("SourceManager JSON");
+        let restored: SourceManager = serde_json::from_str(&json).expect("restore SourceManager");
+        let restored_source = restored.get_source(id).expect("placeholder source");
+        assert_eq!(restored_source.kind, kind);
+        assert_eq!(restored_source.kind.obs_id(), Some("obs_nvidia_denoiser"));
+        let restored_binding = restored
+            .scene_sources(scene)
+            .into_iter()
+            .next()
+            .expect("binding survives JSON");
+        assert_eq!(restored_binding.transform_override, Some(transform));
     }
 
     // ── Device binding ───────────────────────────────────────────

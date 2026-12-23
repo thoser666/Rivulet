@@ -9434,6 +9434,7 @@ fn obs_import_surface_is_pinned() {
     // Every lossy case is a typed note, so the report cannot degrade into a
     // free-form string that silently forgets a case.
     for variant in [
+        "PlaceholderSource",
         "UnsupportedSource",
         "PayloadNotCarried",
         "CanvasRescaled",
@@ -9451,13 +9452,30 @@ fn obs_import_surface_is_pinned() {
         );
     }
 
-    // A source type that was already reported as unsupported must not also be
-    // reported as a dangling item: two notes for one object read as a broken
-    // collection rather than an unsupported plugin.
+    // Unknown OBS plugin types become placeholders carrying the OBS type
+    // (issue #461); a source with no OBS type stays skipped and a skipped
+    // source must not also be reported as a dangling item.
+    assert!(
+        mapper.contains("SourceKind::placeholder(raw_source.id.clone())"),
+        "an unknown OBS type must import as a placeholder"
+    );
     assert!(
         mapper.contains("skipped.contains(&item.name)"),
         "a skipped source must not be reported twice"
     );
+    let source_model = read("rivulet-core/src/source.rs");
+    for needle in [
+        "Placeholder {",
+        "obs_id: String",
+        "pub fn placeholder(",
+        "pub fn obs_id(",
+        "pub fn display_label(",
+    ] {
+        assert!(
+            source_model.contains(needle),
+            "SourceKind must pin the placeholder surface: {needle}"
+        );
+    }
     // The first OBS list item is drawn on top, so importing it as the
     // front-most item requires reversing the list.
     assert!(
@@ -9517,7 +9535,10 @@ fn obs_import_surface_is_pinned() {
     let core_tests = read("rivulet-core/tests/obs_import.rs");
     for needle in [
         "fn the_first_item_in_the_obs_list_is_the_front_most_item",
-        "fn unsupported_obs_sources_are_skipped_and_reported",
+        "fn unknown_obs_type_is_imported_as_a_placeholder_with_its_binding",
+        "fn unknown_obs_type_inside_a_group_stays_bound_in_the_folder",
+        "fn two_unknown_types_with_the_same_name_keep_their_own_obs_type",
+        "fn a_source_without_an_obs_type_is_still_skipped_and_reported",
         "fn a_group_that_contains_itself_is_cut_off_and_reported",
     ] {
         assert!(
@@ -9539,12 +9560,24 @@ fn obs_import_surface_is_pinned() {
         "ObsImportNote",
         "front-most",
         "atomic",
+        "SourceKind::Placeholder { obs_id }",
+        "ObsImportNote::PlaceholderSource",
     ] {
         assert!(
             spec.contains(fragment),
             "scene-management.md must document the OBS import: {fragment}"
         );
     }
+    let migration = read("docs/api-migration.md");
+    assert!(
+        migration.contains("Placeholder { obs_id }") && migration.contains("obs_id()"),
+        "api-migration.md must document the placeholder source-surface change"
+    );
+    let overview = read("docs/api-overview.md");
+    assert!(
+        overview.contains("Source-surface change in this line (#461)"),
+        "api-overview.md must explain the placeholder source-surface change"
+    );
     let m7 = read("docs/m7-automation.md");
     assert!(
         m7.contains("rivulet import-obs obs.json"),
@@ -9559,6 +9592,10 @@ fn obs_import_surface_is_pinned() {
     assert!(
         changelog.contains("#367"),
         "CHANGELOG must record the OBS import"
+    );
+    assert!(
+        changelog.contains("#461"),
+        "CHANGELOG must record the placeholder source import"
     );
 }
 

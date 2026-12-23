@@ -231,6 +231,19 @@ stability promise, whatever else the milestone claims.
 | — | no module documents itself as experimental |
 <!-- api-overview:end -->
 
+## Source-surface change in this line (#461)
+
+The generated table above lists module-level items, so the placeholder-source
+work appears through its existing crate-root names rather than as new rows:
+`SourceKind` gained the `Placeholder { obs_id }` variant (with
+`SourceKind::placeholder`, `SourceKind::obs_id` and
+`SourceKind::display_label`), `ObsImportNote` gained `PlaceholderSource`, and
+`ObsImportReport` gained the `placeholders` count. All are breaking additions
+for exhaustive matches or struct literals under the pre-1.0 minor policy and
+are recorded in the *Applied migrations* table of
+[`api-migration.md`](api-migration.md); `SourceKind::placeholder` is the
+migration path for consumers that construct or match the new kind.
+
 ## Scope and limitations
 
 This overview reports the shape of the surface, not its quality. It says that a
