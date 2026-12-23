@@ -554,6 +554,24 @@ const ALLOWED_UI_LITERALS: &[(&str, &str, usize, &str)] = &[
         "closing period after the eframe hyperlink in the about box",
     ),
     (
+        "src/app.rs",
+        "\"\"",
+        1,
+        "empty label: the filter name next to the checkbox labels the filter-chain toggle",
+    ),
+    (
+        "src/app.rs",
+        "\"⬆\"",
+        1,
+        "move-up glyph button; its tooltip is localized with audio_filter_move_up",
+    ),
+    (
+        "src/app.rs",
+        "\"⬇\"",
+        1,
+        "move-down glyph button; its tooltip is localized with audio_filter_move_down",
+    ),
+    (
         "src/theme.rs",
         "\"Ok\"",
         1,
