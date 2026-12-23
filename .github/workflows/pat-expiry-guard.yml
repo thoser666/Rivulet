@@ -30,6 +30,7 @@ on:
 
 permissions:
   contents: read
+  issues: write
 
 concurrency:
   group: pat-expiry-guard
@@ -117,13 +118,17 @@ jobs:
             --state open --json number,title \
             --jq '[.[] | select(.title | contains("SCOOP_BUCKET_TOKEN"))][0].number // empty' || true)"
           if [[ "$remind" == "true" && -z "$existing" ]]; then
-            gh issue create --repo "$OWNER_REPO" \
+            if ! gh issue create --repo "$OWNER_REPO" \
               --title "SCOOP_BUCKET_TOKEN expires in $days days — rotate the PAT" \
               --label pat-rotation \
-              --body "The daily PAT expiry guard measured $days days until the recorded expiry. Rotate: create a fresh fine-grained PAT (Contents: Read and write on thoser666/scoop-bucket), run \`gh secret set SCOOP_BUCKET_TOKEN --repo thoser666/Rivulet\`, then update the repo variable \`SCOOP_BUCKET_TOKEN_EXPIRES_AT\` to the new expiry date. The live token probes are still green — this is the advance warning."
+              --body "The daily PAT expiry guard measured $days days until the recorded expiry. Rotate: create a fresh fine-grained PAT (Contents: Read and write on thoser666/scoop-bucket), run \`gh secret set SCOOP_BUCKET_TOKEN --repo thoser666/Rivulet\`, then update the repo variable \`SCOOP_BUCKET_TOKEN_EXPIRES_AT\` to the new expiry date. The live token probes are still green — this is the advance warning."; then
+              echo "::warning::Could not open the pat-rotation reminder issue; the token probes are still green."
+            fi
           elif [[ "$remind" == "false" && -n "$existing" ]]; then
-            gh issue close "$existing" --repo "$OWNER_REPO" \
-              --comment 'Token rotated or outside the warning window — closing automatically. The guard re-opens a reminder if the countdown enters the window again.'
+            if ! gh issue close "$existing" --repo "$OWNER_REPO" \
+              --comment 'Token rotated or outside the warning window — closing automatically. The guard re-opens a reminder if the countdown enters the window again.'; then
+              echo "::warning::Could not close the stale pat-rotation reminder issue."
+            fi
           fi
 
           {
