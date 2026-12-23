@@ -3470,6 +3470,17 @@ fn dependabot_auto_merge_workflow_is_wired_up() {
         "auto-merge must authenticate with the workflow token"
     );
     assert!(
+        code.contains("contents: write") && code.contains("pull-requests: write"),
+        "auto-merge must keep contents: write and pull-requests: write; gh pr merge --auto needs both"
+    );
+    let security = read("docs/security.md");
+    assert!(
+        security.contains("Alert #100")
+            && security.contains("dismissed as *won't fix*")
+            && security.contains("the workflow can enable auto-merge without"),
+        "docs/security.md must document the Alert #100 dismissal and its revisit condition"
+    );
+    assert!(
         !code.contains("actions/checkout") && !code.contains("git checkout"),
         "workflow_run auto-merge has write scope and must never check out PR code"
     );
