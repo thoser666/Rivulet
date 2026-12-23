@@ -724,6 +724,26 @@ fn dock_color_swatch(ui: &mut egui::Ui, argb: u32, tooltip: &str) -> egui::Respo
     response.on_hover_text(tooltip)
 }
 
+/// Camera-preview placeholder for the Gaming setup assistant. The hint is
+/// painted inside the reserved border so selecting a camera does not change
+/// the dialog height or move the text out of its box.
+fn draw_gaming_setup_preview_placeholder(ui: &mut egui::Ui, size: egui::Vec2, text: &str) {
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    ui.painter().rect_stroke(
+        rect,
+        4.0,
+        egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        text,
+        egui::FontId::proportional(14.0),
+        ui.visuals().text_color(),
+    );
+}
+
 /// Human-readable name for a key (covers the common set used by the app).
 fn key_name(key: egui::Key) -> &'static str {
     match key {
@@ -1063,7 +1083,7 @@ enum GamingSetupAction {
 
 /// Runtime state of the Gaming setup assistant. Every selection is optional
 /// because every step can be skipped; nothing is written until Finish.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 struct GamingSetupState {
     step: GamingSetupStep,
     capture_kind: Option<rivulet_core::GamingCaptureKind>,
@@ -1071,6 +1091,24 @@ struct GamingSetupState {
     webcam_device_id: Option<String>,
     microphone_device_id: Option<String>,
     desktop_audio_device_id: Option<String>,
+    /// Requests keyboard focus for the primary footer button on the next
+    /// frame. Set on open and after a step change so focus never stays on the
+    /// background page or jumps to a different button that took the old id.
+    focus_primary: bool,
+}
+
+impl Default for GamingSetupState {
+    fn default() -> Self {
+        Self {
+            step: GamingSetupStep::default(),
+            capture_kind: None,
+            capture_device_id: None,
+            webcam_device_id: None,
+            microphone_device_id: None,
+            desktop_audio_device_id: None,
+            focus_primary: true,
+        }
+    }
 }
 
 /// One undo step for an edit that spans the managers.
@@ -8122,6 +8160,7 @@ impl RivuletApp {
             .is_some_and(|state| state.step == GamingSetupStep::Webcam);
         if let Some(state) = self.gaming_setup.as_mut() {
             state.step = state.step.next();
+            state.focus_primary = true;
         }
         if leaving_webcam {
             self.stop_gaming_setup_preview();
@@ -8135,6 +8174,7 @@ impl RivuletApp {
             .is_some_and(|state| state.step == GamingSetupStep::Webcam);
         if let Some(state) = self.gaming_setup.as_mut() {
             state.step = state.step.back();
+            state.focus_primary = true;
         }
         if leaving_webcam {
             self.stop_gaming_setup_preview();
@@ -8161,6 +8201,7 @@ impl RivuletApp {
             GamingSetupStep::Review => return,
         }
         state.step = state.step.next();
+        state.focus_primary = true;
         if leaving_webcam {
             self.stop_gaming_setup_preview();
         }
@@ -8246,15 +8287,15 @@ impl RivuletApp {
             .any(|scene| scene.name == "Gaming");
         let mut action = None;
 
-        egui::Window::new(title)
-            .id(egui::Id::new("rivulet_gaming_setup"))
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .show(ctx, |ui| {
+        let modal_response =
+            egui::Modal::new(egui::Id::new("rivulet_gaming_setup")).show(ctx, |ui| {
                 let colors = theme::StatusColors::for_ui(ui);
                 ui.set_min_width(480.0);
                 ui.set_max_width(560.0);
+                // `RichText::strong()` uses the pressed-button text colour in
+                // this theme, which is near-white on the light modal surface;
+                // `strong_label` keeps the weight and uses the body text colour.
+                theme::strong_label(ui, title.as_str());
                 ui.label(egui::RichText::new(counter).weak());
                 ui.heading(step_label.as_str());
                 if step == GamingSetupStep::Capture {
@@ -8275,9 +8316,9 @@ impl RivuletApp {
                             ),
                         ] {
                             let selected = state.capture_kind == Some(kind);
-                            if ui.selectable_label(selected, self.tr(key)).clicked()
-                                && state.capture_kind != Some(kind)
-                            {
+                            let response = ui.selectable_label(selected, self.tr(key));
+                            theme::paint_interaction_stroke(ui, &response);
+                            if response.clicked() && state.capture_kind != Some(kind) {
                                 state.capture_kind = Some(kind);
                                 state.capture_device_id = None;
                             }
@@ -8393,26 +8434,23 @@ impl RivuletApp {
                                 state.webcam_device_id.as_deref().is_some_and(|id| {
                                     webcam_entries.iter().any(|entry| entry.device_id == id)
                                 });
+                            let size = egui::vec2(320.0, 180.0);
                             if selected_exists {
-                                let size = egui::vec2(320.0, 180.0);
                                 if let Some(texture) = &self.gaming_setup_preview.texture {
                                     ui.image((texture.id(), size));
                                 } else {
-                                    let (rect, _) =
-                                        ui.allocate_exact_size(size, egui::Sense::hover());
-                                    ui.painter().rect_stroke(
-                                        rect,
-                                        4.0,
-                                        egui::Stroke::new(
-                                            1.0,
-                                            ui.visuals().widgets.noninteractive.bg_stroke.color,
-                                        ),
-                                        egui::StrokeKind::Inside,
+                                    draw_gaming_setup_preview_placeholder(
+                                        ui,
+                                        size,
+                                        self.tr("gaming_setup_camera_preview_waiting"),
                                     );
-                                    ui.label(self.tr("gaming_setup_camera_preview_waiting"));
                                 }
                             } else {
-                                ui.label(self.tr("gaming_setup_camera_preview_select"));
+                                draw_gaming_setup_preview_placeholder(
+                                    ui,
+                                    size,
+                                    self.tr("gaming_setup_camera_preview_select"),
+                                );
                             }
                         }
                     }
@@ -8482,6 +8520,7 @@ impl RivuletApp {
                                     }
                                 }
                             });
+                            ui.add_space(6.0);
 
                             if state.desktop_audio_device_id.as_deref().is_some_and(|id| {
                                 !audio_devices.iter().any(|device| device.device_id() == id)
@@ -8638,18 +8677,35 @@ impl RivuletApp {
                     {
                         action = Some(GamingSetupAction::Skip);
                     }
-                    if step == GamingSetupStep::Review {
-                        if theme::accent_button(ui, self.tr("gaming_setup_finish")).clicked() {
-                            action = Some(GamingSetupAction::Finish);
-                        }
-                    } else if theme::accent_button(ui, self.tr("gaming_setup_next")).clicked() {
-                        action = Some(GamingSetupAction::Next);
+                    let primary_key = if step == GamingSetupStep::Review {
+                        "gaming_setup_finish"
+                    } else {
+                        "gaming_setup_next"
+                    };
+                    let primary = theme::accent_button(ui, self.tr(primary_key));
+                    if state.focus_primary {
+                        primary.request_focus();
+                        state.focus_primary = false;
+                    }
+                    if primary.clicked() {
+                        action = Some(if step == GamingSetupStep::Review {
+                            GamingSetupAction::Finish
+                        } else {
+                            GamingSetupAction::Next
+                        });
                     }
                 });
             });
 
         if self.gaming_setup.is_some() {
             self.gaming_setup = Some(state);
+        }
+        // Escape or a click on the backdrop cancels the assistant without
+        // writing anything; the regular Cancel button does the same.
+        if action.is_none()
+            && (modal_response.should_close() || modal_response.backdrop_response.clicked())
+        {
+            action = Some(GamingSetupAction::Cancel);
         }
         match action {
             Some(GamingSetupAction::Cancel) => self.cancel_gaming_setup(),
@@ -13638,6 +13694,11 @@ impl eframe::App for RivuletApp {
         let wants_keyboard_input = ctx.egui_wants_keyboard_input();
 
         ctx.input(|i| {
+            // The Gaming setup assistant is modal: while it is open, keyboard
+            // shortcuts must not change the views or edit the collection behind it.
+            if self.gaming_setup.is_some() {
+                return;
+            }
             #[cfg(target_os = "linux")]
             let any_recording = self.is_recording || self.is_aux_recording;
             #[cfg(target_os = "windows")]
@@ -25941,6 +26002,51 @@ mod gaming_setup_tests {
         harness.run();
         assert!(harness.state().gaming_setup.is_none());
         assert_eq!(harness.state().scenes.scenes().len(), 1);
+    }
+
+    #[test]
+    fn the_modal_owns_focus_and_escape_cancels_without_changes() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+
+        let mut app = app_with_devices();
+        app.gaming_setup = Some(GamingSetupState::default());
+        app.gaming_setup_offered = true;
+        let mut harness = egui_kittest::Harness::new_ui_state(
+            |ui: &mut egui::Ui, app: &mut RivuletApp| {
+                let ctx = ui.ctx().clone();
+                app.draw_gaming_setup_window(&ctx);
+            },
+            app,
+        );
+        harness.set_size(egui::vec2(900.0, 700.0));
+        harness.run();
+        harness.run();
+        assert!(
+            harness
+                .root()
+                .get_by_label("Next")
+                .accesskit_node()
+                .is_focused(),
+            "opening the assistant must move focus to its primary action"
+        );
+        harness.root().get_by_label("Skip").click();
+        harness.run();
+        assert_eq!(
+            harness.state().gaming_setup.as_ref().map(|s| s.step),
+            Some(GamingSetupStep::Webcam)
+        );
+        assert!(
+            harness
+                .root()
+                .get_by_label("Next")
+                .accesskit_node()
+                .is_focused(),
+            "after Skip focus must stay in the dialog on Next, not jump to Back"
+        );
+        harness.key_press(egui::Key::Escape);
+        harness.run();
+        assert!(harness.state().gaming_setup.is_none());
+        assert!(harness.state().scenes.scenes().is_empty());
     }
 }
 

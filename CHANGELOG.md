@@ -7,7 +7,10 @@
   1920x1080 canvas, the webcam starts as a visible bottom-right PiP inside the
   canvas, and selected audio devices bind to existing or new inactive mixer
   sources without starting capture or playback. Every step supports Back, Next
-  and Skip; Cancel changes nothing; Finish is one undo step. An existing
+  and Skip; the modal keeps keyboard focus on its primary action and shortcuts
+  off the page behind it, the camera preview placeholder keeps its box, and the
+  step wording matches the four pages; Cancel changes nothing; Finish is one
+  undo step. An existing
   `Gaming` scene is never overwritten (`Gaming (2)`, ... is used instead), and
   missing devices are shown as status and never selected. The assistant starts
   no recording, stream or network request. Core creation/validation lives in
