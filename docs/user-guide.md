@@ -145,6 +145,36 @@ Der vollständige Ablauf steht im Tutorial
 
 **Ctrl+Z** macht unterstützte Szenenänderungen rückgängig; **Ctrl+Y** stellt sie wieder her. Im Studio Mode bearbeitest du die Preview-Szene und überträgst sie mit **Take** in das Program-Bild.
 
+### Gaming-Setup-Assistent
+
+Für einen schnellen Start in eine Spielszene führt dich der **Gaming-Setup-Assistent**
+durch drei überspringbare Schritte und legt danach die Szene **Gaming** an. Du
+findest den Einstieg über die Schaltfläche **Gaming-Szene einrichten** im
+Scenes-Tab; bei einer leeren Sammlung wird der Assistent nach dem OBS-Import-Schritt
+automatisch angeboten. Sind bereits Szenen vorhanden, öffnet er sich nicht von allein.
+
+1. **Spiel oder Bildschirm:** Wähle **Spielaufnahme** oder **Bildschirmaufnahme**.
+   Laufende Spiele erscheinen zuerst, danach installierte Spiele nach Launcher und
+die Fenster-/Monitor-Auswahl. Die lokale Spielerkennung stammt aus der bestehenden
+Aufnahmeliste; der Assistent startet dafür keine neue Abfrage.
+2. **Webcam:** Wähle eine Kamera oder überspringe den Schritt. Bei vorhandener Kamera
+   zeigt der Assistent eine Vorschau. Die Webcam landet als sichtbares kleines Bild
+   unten rechts im 1920×1080-Bild und kann danach normal verschoben und skaliert
+   werden. Fehlt eine Kamera, zeigt der Schritt einen Hinweis und wählt nichts aus.
+3. **Audio:** Wähle Mikrofon und/oder Desktop-Audio oder überspringe den Schritt. Die
+   Geräteliste und die Pegelanzeige entsprechen dem Mixer. Überspringen lässt Mixer
+   und Routing unverändert; der Assistent startet weder Aufnahme noch Wiedergabe.
+
+Auf der Übersichtsseite prüfst du deine Auswahl. **Zurück** und **Weiter** behalten
+frühere Entscheidungen, **Überspringen** leert nur den aktuellen Schritt. **Szene erstellen**
+legt die Szene **Gaming** an und aktiviert sie: die Aufnahme füllt das gesamte Bild, die
+Webcam startet als PiP, und die gewählten Audiogeräte werden als Mixerquellen gebunden.
+Ein bereits vorhandenes **Gaming** wird nie überschrieben; die neue Szene heißt dann
+**Gaming (2)** (oder die nächste freie Nummer). Mit **Abbrechen** bleibt alles unverändert.
+Das Erstellen ist ein einziger Rückgängig-Schritt, und die neue Szene lässt sich danach
+wie jede andere Szene bearbeiten. Der Assistent startet weder Aufnahme noch Stream noch
+eine Netzwerkanfrage und speichert keine Zugangsdaten.
+
 ### Autosave und Wiederherstellung
 
 Rivulet sichert Szenen und Quellen automatisch: beim ersten Frame, jede Minute und

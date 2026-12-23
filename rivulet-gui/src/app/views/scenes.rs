@@ -249,6 +249,10 @@ impl RivuletApp {
         });
 
         ui.horizontal(|ui| {
+            let setup_response = theme::accent_button(ui, self.tr("gaming_setup_open"));
+            if setup_response.clicked() {
+                self.open_gaming_setup();
+            }
             let snapshot_response = theme::accent_button(ui, self.tr("scenes_save_snapshot"))
                 .on_hover_text(self.tr("scenes_save_snapshot_hint"));
             if snapshot_response.clicked() {

@@ -127,6 +127,17 @@ struct RecordingPreview {
 
 impl RecordingPreview {
     fn update(&mut self, ctx: &egui::Context, data: &[u8], width: u32, height: u32) {
+        self.update_named(ctx, data, width, height, "recording_preview");
+    }
+
+    fn update_named(
+        &mut self,
+        ctx: &egui::Context,
+        data: &[u8],
+        width: u32,
+        height: u32,
+        texture_name: &str,
+    ) {
         if !is_valid_rgba_frame(data, width, height) {
             return;
         }
@@ -143,7 +154,7 @@ impl RecordingPreview {
             texture.set(image, egui::TextureOptions::LINEAR);
         } else {
             self.texture =
-                Some(ctx.load_texture("recording_preview", image, egui::TextureOptions::LINEAR));
+                Some(ctx.load_texture(texture_name, image, egui::TextureOptions::LINEAR));
         }
         self.width = width;
         self.height = height;
@@ -1001,20 +1012,83 @@ enum ConfirmationChoice {
     Cancel,
 }
 
-/// One undo step for an edit that spans both managers.
+/// The four pages of the guided Gaming setup assistant (#495).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum GamingSetupStep {
+    #[default]
+    Capture,
+    Webcam,
+    Audio,
+    Review,
+}
+
+impl GamingSetupStep {
+    fn index(self) -> usize {
+        match self {
+            Self::Capture => 0,
+            Self::Webcam => 1,
+            Self::Audio => 2,
+            Self::Review => 3,
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            Self::Capture => Self::Webcam,
+            Self::Webcam => Self::Audio,
+            Self::Audio => Self::Review,
+            Self::Review => Self::Review,
+        }
+    }
+
+    fn back(self) -> Self {
+        match self {
+            Self::Capture => Self::Capture,
+            Self::Webcam => Self::Capture,
+            Self::Audio => Self::Webcam,
+            Self::Review => Self::Audio,
+        }
+    }
+}
+
+/// Button pressed in one frame of the Gaming setup assistant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GamingSetupAction {
+    Cancel,
+    Back,
+    Next,
+    Skip,
+    Finish,
+}
+
+/// Runtime state of the Gaming setup assistant. Every selection is optional
+/// because every step can be skipped; nothing is written until Finish.
+#[derive(Debug, Clone, Default)]
+struct GamingSetupState {
+    step: GamingSetupStep,
+    capture_kind: Option<rivulet_core::GamingCaptureKind>,
+    capture_device_id: Option<String>,
+    webcam_device_id: Option<String>,
+    microphone_device_id: Option<String>,
+    desktop_audio_device_id: Option<String>,
+}
+
+/// One undo step for an edit that spans the managers.
 ///
 /// Duplicating a scene adds the node in `SceneManager` and copies its items
-/// into `SourceManager`, and applying an OBS import replaces both managers; a
-/// single undo has to revert both, and neither manager can revert the other's
-/// document. The step therefore keeps the state of both
-/// managers, and `seq` carries the stamp that orders it against their own
-/// histories ([`rivulet_core::next_change_seq`]).
+/// into `SourceManager`, applying an OBS import replaces both managers, and
+/// the Gaming setup assistant adds a scene, its sources and mixer sources; a
+/// single undo has to revert all of them, and no manager can revert another's
+/// document. The step therefore keeps the state of all managers, and `seq`
+/// carries the stamp that orders it against their own histories
+/// ([`rivulet_core::next_change_seq`]).
 #[derive(Debug, Clone, Default)]
 struct CompoundStep {
     /// Stamp of the edit this step reverts (undo) or replays (redo).
     seq: u64,
     scenes: rivulet_core::SceneManager,
     sources: rivulet_core::SourceManager,
+    audio_sources: Vec<rivulet_core::AudioSource>,
 }
 
 /// A staged OBS collection import (issue #367): the file it was read from plus the
@@ -2485,6 +2559,23 @@ pub struct RivuletApp {
     /// Localized failure text of the last import attempt.
     #[serde(skip)]
     obs_welcome_error: Option<String>,
+    /// The guided Gaming setup assistant (#495). Runtime-only: closing or
+    /// cancelling drops the state and nothing is persisted until Finish.
+    #[serde(skip)]
+    gaming_setup: Option<GamingSetupState>,
+    /// Whether this run already offered or opened the assistant, so an empty
+    /// collection does not reopen it after Cancel.
+    #[serde(skip)]
+    gaming_setup_offered: bool,
+    /// Camera preview shown on the webcam step while a camera is selected.
+    #[serde(skip)]
+    gaming_setup_preview: RecordingPreview,
+    #[serde(skip)]
+    gaming_setup_camera_rx: Option<std::sync::mpsc::Receiver<rivulet_core::CameraFrame>>,
+    #[serde(skip)]
+    gaming_setup_camera_handle: Option<rivulet_core::camera::CameraCaptureHandle>,
+    #[serde(skip)]
+    gaming_setup_preview_device: Option<String>,
     /// Scene item being dragged in the sources list. The drop target is the
     /// row under the pointer when the button is released.
     #[serde(skip)]
@@ -3179,6 +3270,12 @@ impl Default for RivuletApp {
             obs_welcome_selected: 0,
             obs_welcome_result: None,
             obs_welcome_error: None,
+            gaming_setup: None,
+            gaming_setup_offered: false,
+            gaming_setup_preview: RecordingPreview::default(),
+            gaming_setup_camera_rx: None,
+            gaming_setup_camera_handle: None,
+            gaming_setup_preview_device: None,
             selected_scene_device_idx: None,
             scene_overlay_text: String::new(),
             scene_overlay_enabled: false,
@@ -6792,6 +6889,7 @@ impl RivuletApp {
             seq: rivulet_core::next_change_seq(),
             scenes: self.scenes.clone(),
             sources: self.source_manager.clone(),
+            audio_sources: self.audio_sources.clone(),
         });
         self.compound_redo.clear();
         self.scenes = import.scenes;
@@ -6835,6 +6933,7 @@ impl RivuletApp {
             seq: rivulet_core::next_change_seq(),
             scenes: self.scenes.clone(),
             sources: self.source_manager.clone(),
+            audio_sources: self.audio_sources.clone(),
         });
         self.compound_redo.clear();
         let scenes = &mut self.scenes;
@@ -7855,6 +7954,712 @@ impl RivuletApp {
             self.obs_welcome_collections = None;
             self.obs_welcome_result = None;
             self.obs_welcome_error = None;
+        }
+    }
+
+    /// Open the guided Gaming setup assistant (#495) on its first step.
+    fn open_gaming_setup(&mut self) {
+        self.refresh_gaming_setup_devices();
+        self.stop_gaming_setup_preview();
+        self.gaming_setup = Some(GamingSetupState::default());
+        self.gaming_setup_offered = true;
+    }
+
+    /// Offer the assistant on an empty collection, once per run.
+    ///
+    /// A collection that already has scenes is never interrupted; the OBS
+    /// welcome step gets the first word when it is still open.
+    fn maybe_offer_gaming_setup(&mut self) {
+        if self.gaming_setup.is_some() || self.gaming_setup_offered {
+            return;
+        }
+        if !self.scenes.scenes().is_empty() || !self.obs_welcome_seen {
+            return;
+        }
+        self.open_gaming_setup();
+    }
+
+    /// Refresh the lists the assistant picks from, reusing the existing local
+    /// game detection (#239), camera list and audio device list. Nothing here
+    /// starts capture, playback, recording or a network request.
+    fn refresh_gaming_setup_devices(&mut self) {
+        #[cfg(target_os = "windows")]
+        self.refresh_installed_games();
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        self.refresh_game_windows_live();
+        self.camera_devices = rivulet_core::camera::list_cameras();
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+        {
+            self.audio_device_list = Some(list_audio_devices());
+            self.audio_device_list_last_refresh = Some(std::time::Instant::now());
+        }
+    }
+
+    /// Audio device list for the assistant on every platform; empty where the
+    /// platform has no device enumeration.
+    fn gaming_setup_audio_devices(&mut self) -> Vec<rivulet_audio::AudioDeviceInfo> {
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+        {
+            self.audio_device_list()
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+        {
+            Vec::new()
+        }
+    }
+
+    fn stop_gaming_setup_preview(&mut self) {
+        self.gaming_setup_camera_rx = None;
+        self.gaming_setup_camera_handle = None;
+        self.gaming_setup_preview_device = None;
+        self.gaming_setup_preview = RecordingPreview::default();
+    }
+
+    /// Keep the webcam preview alive while the webcam step shows a selected
+    /// camera. Dropping the handle stops the preview thread; no recording or
+    /// stream path is touched.
+    fn sync_gaming_setup_preview(&mut self, ctx: &egui::Context) {
+        let selected = self
+            .gaming_setup
+            .as_ref()
+            .filter(|state| state.step == GamingSetupStep::Webcam)
+            .and_then(|state| state.webcam_device_id.clone());
+        if selected != self.gaming_setup_preview_device {
+            self.stop_gaming_setup_preview();
+            let Some(selected) = selected else {
+                return;
+            };
+            let Some(device) = self
+                .camera_devices
+                .iter()
+                .find(|camera| camera_picker_device_id(camera) == selected)
+                .cloned()
+            else {
+                return;
+            };
+            let config = rivulet_core::CameraConfig {
+                width: 640,
+                height: 360,
+                fps: 0,
+                output_fps: 30,
+            };
+            let (rx, handle) = rivulet_core::camera::start_camera_capture(&device, &config);
+            self.gaming_setup_camera_rx = Some(rx);
+            self.gaming_setup_camera_handle = Some(handle);
+            self.gaming_setup_preview_device = Some(selected);
+        }
+        if let Some(rx) = &self.gaming_setup_camera_rx {
+            let mut latest = None;
+            while let Ok(frame) = rx.try_recv() {
+                latest = Some(frame);
+            }
+            if let Some(frame) = latest {
+                self.gaming_setup_preview.update_named(
+                    ctx,
+                    &frame.data,
+                    frame.width,
+                    frame.height,
+                    "gaming_setup_preview",
+                );
+            }
+        }
+    }
+
+    /// Build the creation plan from the wizard state. Selections whose device
+    /// vanished from the live lists are dropped instead of being used.
+    fn gaming_setup_build_plan(&mut self) -> rivulet_core::GamingSetupPlan {
+        let state = self.gaming_setup.clone().unwrap_or_default();
+        let capture = state.capture_kind.map(|kind| {
+            let key = match kind {
+                rivulet_core::GamingCaptureKind::Game => "gaming_setup_game_capture",
+                rivulet_core::GamingCaptureKind::Screen => "gaming_setup_screen_capture",
+            };
+            rivulet_core::GamingCaptureSelection {
+                kind,
+                name: self.tr(key).to_owned(),
+                device_id: state.capture_device_id.clone().unwrap_or_default(),
+            }
+        });
+        let webcam_entries = self.scene_device_entries(&rivulet_core::SourceKind::Webcam);
+        let webcam = state
+            .webcam_device_id
+            .as_deref()
+            .filter(|id| webcam_entries.iter().any(|entry| entry.device_id == *id))
+            .map(|id| rivulet_core::GamingWebcamSelection {
+                name: self.tr("gaming_setup_step_webcam").to_owned(),
+                device_id: id.to_owned(),
+            });
+        let audio_devices = self.gaming_setup_audio_devices();
+        let device_exists = |id: &str| audio_devices.iter().any(|device| device.device_id() == id);
+        let microphone = state
+            .microphone_device_id
+            .as_deref()
+            .filter(|id| device_exists(id))
+            .map(|id| rivulet_core::GamingAudioSelection {
+                name: self.tr("gaming_setup_microphone").to_owned(),
+                device_id: id.to_owned(),
+            });
+        let desktop_audio = state
+            .desktop_audio_device_id
+            .as_deref()
+            .filter(|id| device_exists(id))
+            .map(|id| rivulet_core::GamingAudioSelection {
+                name: self.tr("gaming_setup_desktop_audio").to_owned(),
+                device_id: id.to_owned(),
+            });
+        rivulet_core::GamingSetupPlan {
+            capture,
+            webcam,
+            microphone,
+            desktop_audio,
+        }
+    }
+
+    fn gaming_setup_next(&mut self) {
+        let leaving_webcam = self
+            .gaming_setup
+            .as_ref()
+            .is_some_and(|state| state.step == GamingSetupStep::Webcam);
+        if let Some(state) = self.gaming_setup.as_mut() {
+            state.step = state.step.next();
+        }
+        if leaving_webcam {
+            self.stop_gaming_setup_preview();
+        }
+    }
+
+    fn gaming_setup_back(&mut self) {
+        let leaving_webcam = self
+            .gaming_setup
+            .as_ref()
+            .is_some_and(|state| state.step == GamingSetupStep::Webcam);
+        if let Some(state) = self.gaming_setup.as_mut() {
+            state.step = state.step.back();
+        }
+        if leaving_webcam {
+            self.stop_gaming_setup_preview();
+        }
+    }
+
+    /// Skip the current step: clear only that step's selections and move on.
+    /// Earlier choices stay intact.
+    fn gaming_setup_skip_step(&mut self) {
+        let Some(state) = self.gaming_setup.as_mut() else {
+            return;
+        };
+        let leaving_webcam = state.step == GamingSetupStep::Webcam;
+        match state.step {
+            GamingSetupStep::Capture => {
+                state.capture_kind = None;
+                state.capture_device_id = None;
+            }
+            GamingSetupStep::Webcam => state.webcam_device_id = None,
+            GamingSetupStep::Audio => {
+                state.microphone_device_id = None;
+                state.desktop_audio_device_id = None;
+            }
+            GamingSetupStep::Review => return,
+        }
+        state.step = state.step.next();
+        if leaving_webcam {
+            self.stop_gaming_setup_preview();
+        }
+    }
+
+    /// Cancel the assistant without changing scenes, sources, mixer or routing.
+    fn cancel_gaming_setup(&mut self) {
+        self.gaming_setup = None;
+        self.gaming_setup_offered = true;
+        self.stop_gaming_setup_preview();
+    }
+
+    /// Finish the assistant: create and activate the scene as one undo step.
+    fn finish_gaming_setup(&mut self) -> bool {
+        let plan = self.gaming_setup_build_plan();
+        let before_scenes = self.scenes.clone();
+        let before_sources = self.source_manager.clone();
+        let before_audio = self.audio_sources.clone();
+        let scenes = &mut self.scenes;
+        let sources = &mut self.source_manager;
+        let audio = &mut self.audio_sources;
+        let outcome = scenes.without_undo(|scenes| {
+            sources.without_undo(|sources| {
+                rivulet_core::create_gaming_scene(&plan, scenes, sources, audio)
+            })
+        });
+        match outcome {
+            Ok(outcome) => {
+                self.compound_undo.push(CompoundStep {
+                    seq: rivulet_core::next_change_seq(),
+                    scenes: before_scenes,
+                    sources: before_sources,
+                    audio_sources: before_audio,
+                });
+                self.compound_redo.clear();
+                self.audio_mixer_needs_sync = true;
+                self.selected_composition_source = outcome.source_ids.first().copied();
+                self.scene_selection.clear();
+                self.scene_status =
+                    Some(self.tr_fmt("gaming_setup_created", &[outcome.scene_name]));
+                self.gaming_setup = None;
+                self.gaming_setup_offered = true;
+                self.stop_gaming_setup_preview();
+                true
+            }
+            Err(error) => {
+                self.scene_status = Some(self.tr_fmt("gaming_setup_failed", &[error.to_string()]));
+                false
+            }
+        }
+    }
+
+    /// The guided Gaming setup assistant window (#495).
+    fn draw_gaming_setup_window(&mut self, ctx: &egui::Context) {
+        let Some(mut state) = self.gaming_setup.clone() else {
+            return;
+        };
+        self.sync_gaming_setup_preview(ctx);
+        let step = state.step;
+        let title = self.tr("gaming_setup_title").to_owned();
+        let intro = self.tr("gaming_setup_intro").to_owned();
+        let counter = self.tr_fmt(
+            "gaming_setup_step_counter",
+            &[(step.index() + 1).to_string(), "4".to_owned()],
+        );
+        let step_label = self
+            .tr(match step {
+                GamingSetupStep::Capture => "gaming_setup_step_capture",
+                GamingSetupStep::Webcam => "gaming_setup_step_webcam",
+                GamingSetupStep::Audio => "gaming_setup_step_audio",
+                GamingSetupStep::Review => "gaming_setup_step_review",
+            })
+            .to_owned();
+        let game_entries = self.scene_device_entries(&rivulet_core::SourceKind::GameCapture);
+        let screen_entries = self.scene_device_entries(&rivulet_core::SourceKind::ScreenCapture);
+        let webcam_entries = self.scene_device_entries(&rivulet_core::SourceKind::Webcam);
+        let audio_devices = self.gaming_setup_audio_devices();
+        let predicted_name = rivulet_core::unique_gaming_scene_name(&self.scenes);
+        let gaming_taken = self
+            .scenes
+            .scenes()
+            .iter()
+            .any(|scene| scene.name == "Gaming");
+        let mut action = None;
+
+        egui::Window::new(title)
+            .id(egui::Id::new("rivulet_gaming_setup"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| {
+                let colors = theme::StatusColors::for_ui(ui);
+                ui.set_min_width(480.0);
+                ui.set_max_width(560.0);
+                ui.label(egui::RichText::new(counter).weak());
+                ui.heading(step_label.as_str());
+                if step == GamingSetupStep::Capture {
+                    ui.label(intro.as_str());
+                }
+                ui.add_space(6.0);
+                match step {
+                    GamingSetupStep::Capture => {
+                        ui.label(self.tr("gaming_setup_capture_hint"));
+                        for (kind, key) in [
+                            (
+                                rivulet_core::GamingCaptureKind::Game,
+                                "gaming_setup_game_capture",
+                            ),
+                            (
+                                rivulet_core::GamingCaptureKind::Screen,
+                                "gaming_setup_screen_capture",
+                            ),
+                        ] {
+                            let selected = state.capture_kind == Some(kind);
+                            if ui.selectable_label(selected, self.tr(key)).clicked()
+                                && state.capture_kind != Some(kind)
+                            {
+                                state.capture_kind = Some(kind);
+                                state.capture_device_id = None;
+                            }
+                        }
+                        if let Some(kind) = state.capture_kind {
+                            let entries = match kind {
+                                rivulet_core::GamingCaptureKind::Game => &game_entries,
+                                rivulet_core::GamingCaptureKind::Screen => &screen_entries,
+                            };
+                            if entries.is_empty() {
+                                ui.colored_label(
+                                    colors.hint,
+                                    self.tr("gaming_setup_no_capture_devices"),
+                                );
+                            } else {
+                                ui.add_space(4.0);
+                                ui.label(self.tr("composition_device_picker"));
+                                let selected_label = state
+                                    .capture_device_id
+                                    .as_deref()
+                                    .and_then(|id| {
+                                        entries.iter().find(|entry| entry.device_id == id)
+                                    })
+                                    .map(|entry| entry.label.clone())
+                                    .unwrap_or_else(|| {
+                                        self.tr("gaming_setup_device_auto").to_owned()
+                                    });
+                                egui::ComboBox::from_id_salt("gaming_setup_capture_device")
+                                    .selected_text(selected_label)
+                                    .width(320.0)
+                                    .show_ui(ui, |ui| {
+                                        if ui
+                                            .selectable_label(
+                                                state.capture_device_id.is_none(),
+                                                self.tr("gaming_setup_device_auto"),
+                                            )
+                                            .clicked()
+                                        {
+                                            state.capture_device_id = None;
+                                        }
+                                        let mut previous_group: Option<SceneDeviceGroup> = None;
+                                        for entry in entries {
+                                            if previous_group != Some(entry.group) {
+                                                ui.add_space(4.0);
+                                                ui.label(
+                                                    egui::RichText::new(
+                                                        self.scene_device_group_label(entry.group),
+                                                    )
+                                                    .strong()
+                                                    .small(),
+                                                );
+                                                previous_group = Some(entry.group);
+                                            }
+                                            let selected = state.capture_device_id.as_deref()
+                                                == Some(entry.device_id.as_str());
+                                            if ui.selectable_label(selected, &entry.label).clicked()
+                                            {
+                                                state.capture_device_id =
+                                                    Some(entry.device_id.clone());
+                                            }
+                                        }
+                                    });
+                            }
+                        }
+                    }
+                    GamingSetupStep::Webcam => {
+                        ui.label(self.tr("gaming_setup_webcam_hint"));
+                        ui.add_space(4.0);
+                        if webcam_entries.is_empty() {
+                            ui.colored_label(colors.hint, self.tr("gaming_setup_webcam_no_camera"));
+                        } else {
+                            if state.webcam_device_id.as_deref().is_some_and(|id| {
+                                !webcam_entries.iter().any(|entry| entry.device_id == id)
+                            }) {
+                                ui.colored_label(
+                                    colors.warning,
+                                    self.tr("gaming_setup_device_missing"),
+                                );
+                            }
+                            ui.label(self.tr("composition_device_picker"));
+                            let selected_label = state
+                                .webcam_device_id
+                                .as_deref()
+                                .and_then(|id| {
+                                    webcam_entries.iter().find(|entry| entry.device_id == id)
+                                })
+                                .map(|entry| entry.label.clone())
+                                .unwrap_or_else(|| self.tr("gaming_setup_no_selection").to_owned());
+                            egui::ComboBox::from_id_salt("gaming_setup_webcam_device")
+                                .selected_text(selected_label)
+                                .width(320.0)
+                                .show_ui(ui, |ui| {
+                                    if ui
+                                        .selectable_label(
+                                            state.webcam_device_id.is_none(),
+                                            self.tr("gaming_setup_no_selection"),
+                                        )
+                                        .clicked()
+                                    {
+                                        state.webcam_device_id = None;
+                                    }
+                                    for entry in &webcam_entries {
+                                        let selected = state.webcam_device_id.as_deref()
+                                            == Some(entry.device_id.as_str());
+                                        if ui.selectable_label(selected, &entry.label).clicked() {
+                                            state.webcam_device_id = Some(entry.device_id.clone());
+                                        }
+                                    }
+                                });
+                            ui.add_space(6.0);
+                            theme::strong_label(ui, self.tr("gaming_setup_camera_preview"));
+                            let selected_exists =
+                                state.webcam_device_id.as_deref().is_some_and(|id| {
+                                    webcam_entries.iter().any(|entry| entry.device_id == id)
+                                });
+                            if selected_exists {
+                                let size = egui::vec2(320.0, 180.0);
+                                if let Some(texture) = &self.gaming_setup_preview.texture {
+                                    ui.image((texture.id(), size));
+                                } else {
+                                    let (rect, _) =
+                                        ui.allocate_exact_size(size, egui::Sense::hover());
+                                    ui.painter().rect_stroke(
+                                        rect,
+                                        4.0,
+                                        egui::Stroke::new(
+                                            1.0,
+                                            ui.visuals().widgets.noninteractive.bg_stroke.color,
+                                        ),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    ui.label(self.tr("gaming_setup_camera_preview_waiting"));
+                                }
+                            } else {
+                                ui.label(self.tr("gaming_setup_camera_preview_select"));
+                            }
+                        }
+                    }
+                    GamingSetupStep::Audio => {
+                        ui.label(self.tr("gaming_setup_audio_hint"));
+                        ui.add_space(4.0);
+                        if audio_devices.is_empty() {
+                            ui.colored_label(colors.hint, self.tr("gaming_setup_no_audio_devices"));
+                        } else {
+                            if state.microphone_device_id.as_deref().is_some_and(|id| {
+                                !audio_devices.iter().any(|device| device.device_id() == id)
+                            }) {
+                                ui.colored_label(
+                                    colors.warning,
+                                    self.tr("gaming_setup_device_missing"),
+                                );
+                                state.microphone_device_id = None;
+                            }
+                            theme::strong_label(ui, self.tr("gaming_setup_microphone"));
+                            let mic_label = state
+                                .microphone_device_id
+                                .as_deref()
+                                .and_then(|id| {
+                                    audio_devices.iter().find(|device| device.device_id() == id)
+                                })
+                                .map(|device| device.name.clone())
+                                .unwrap_or_else(|| self.tr("gaming_setup_no_selection").to_owned());
+                            ui.horizontal(|ui| {
+                                egui::ComboBox::from_id_salt("gaming_setup_microphone_device")
+                                    .selected_text(mic_label)
+                                    .width(300.0)
+                                    .show_ui(ui, |ui| {
+                                        if ui
+                                            .selectable_label(
+                                                state.microphone_device_id.is_none(),
+                                                self.tr("gaming_setup_no_selection"),
+                                            )
+                                            .clicked()
+                                        {
+                                            state.microphone_device_id = None;
+                                        }
+                                        for device in &audio_devices {
+                                            let id = device.device_id();
+                                            let selected = state.microphone_device_id.as_deref()
+                                                == Some(id.as_str());
+                                            if ui.selectable_label(selected, &device.name).clicked()
+                                            {
+                                                state.microphone_device_id = Some(id);
+                                            }
+                                        }
+                                    });
+                                if let Some(id) = state.microphone_device_id.as_deref() {
+                                    let existing = self
+                                        .audio_sources
+                                        .iter()
+                                        .find(|source| {
+                                            source.kind
+                                                == rivulet_core::AudioSourceKind::InputDevice
+                                                && source.device_id == id
+                                        })
+                                        .map(|source| source.id);
+                                    if let Some(source_id) = existing {
+                                        self.draw_source_level(ui, source_id);
+                                    } else {
+                                        ui.add(egui::ProgressBar::new(0.0).desired_width(70.0))
+                                            .on_hover_text(self.tr("gaming_setup_level"));
+                                    }
+                                }
+                            });
+
+                            if state.desktop_audio_device_id.as_deref().is_some_and(|id| {
+                                !audio_devices.iter().any(|device| device.device_id() == id)
+                            }) {
+                                ui.colored_label(
+                                    colors.warning,
+                                    self.tr("gaming_setup_device_missing"),
+                                );
+                                state.desktop_audio_device_id = None;
+                            }
+                            theme::strong_label(ui, self.tr("gaming_setup_desktop_audio"));
+                            let desktop_label = state
+                                .desktop_audio_device_id
+                                .as_deref()
+                                .and_then(|id| {
+                                    audio_devices.iter().find(|device| device.device_id() == id)
+                                })
+                                .map(|device| device.name.clone())
+                                .unwrap_or_else(|| self.tr("gaming_setup_no_selection").to_owned());
+                            ui.horizontal(|ui| {
+                                egui::ComboBox::from_id_salt("gaming_setup_desktop_device")
+                                    .selected_text(desktop_label)
+                                    .width(300.0)
+                                    .show_ui(ui, |ui| {
+                                        if ui
+                                            .selectable_label(
+                                                state.desktop_audio_device_id.is_none(),
+                                                self.tr("gaming_setup_no_selection"),
+                                            )
+                                            .clicked()
+                                        {
+                                            state.desktop_audio_device_id = None;
+                                        }
+                                        for device in &audio_devices {
+                                            let id = device.device_id();
+                                            let selected = state.desktop_audio_device_id.as_deref()
+                                                == Some(id.as_str());
+                                            if ui.selectable_label(selected, &device.name).clicked()
+                                            {
+                                                state.desktop_audio_device_id = Some(id);
+                                            }
+                                        }
+                                    });
+                                if let Some(id) = state.desktop_audio_device_id.as_deref() {
+                                    let existing = self
+                                        .audio_sources
+                                        .iter()
+                                        .find(|source| {
+                                            source.kind
+                                                == rivulet_core::AudioSourceKind::OutputDevice
+                                                && source.device_id == id
+                                        })
+                                        .map(|source| source.id);
+                                    if let Some(source_id) = existing {
+                                        self.draw_source_level(ui, source_id);
+                                    } else {
+                                        ui.add(egui::ProgressBar::new(0.0).desired_width(70.0))
+                                            .on_hover_text(self.tr("gaming_setup_level"));
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    GamingSetupStep::Review => {
+                        if gaming_taken {
+                            ui.colored_label(
+                                colors.hint,
+                                self.tr_fmt(
+                                    "gaming_setup_name_in_use",
+                                    std::slice::from_ref(&predicted_name),
+                                ),
+                            );
+                        }
+                        theme::strong_label(
+                            ui,
+                            self.tr_fmt(
+                                "gaming_setup_summary_scene",
+                                std::slice::from_ref(&predicted_name),
+                            ),
+                        );
+                        ui.add_space(4.0);
+                        let capture_summary = match state.capture_kind {
+                            Some(kind) => {
+                                let kind_key = match kind {
+                                    rivulet_core::GamingCaptureKind::Game => {
+                                        "gaming_setup_game_capture"
+                                    }
+                                    rivulet_core::GamingCaptureKind::Screen => {
+                                        "gaming_setup_screen_capture"
+                                    }
+                                };
+                                let kind_label = self.tr(kind_key).to_owned();
+                                let entries = match kind {
+                                    rivulet_core::GamingCaptureKind::Game => &game_entries,
+                                    rivulet_core::GamingCaptureKind::Screen => &screen_entries,
+                                };
+                                match state.capture_device_id.as_deref().and_then(|id| {
+                                    entries.iter().find(|entry| entry.device_id == id)
+                                }) {
+                                    Some(entry) => format!("{kind_label} · {}", entry.label),
+                                    None => format!(
+                                        "{kind_label} · {}",
+                                        self.tr("gaming_setup_device_auto")
+                                    ),
+                                }
+                            }
+                            None => self.tr("gaming_setup_summary_skipped").to_owned(),
+                        };
+                        ui.label(self.tr_fmt("gaming_setup_summary_capture", &[capture_summary]));
+                        let webcam_summary = state
+                            .webcam_device_id
+                            .as_deref()
+                            .and_then(|id| {
+                                webcam_entries.iter().find(|entry| entry.device_id == id)
+                            })
+                            .map(|entry| entry.label.clone())
+                            .unwrap_or_else(|| self.tr("gaming_setup_summary_skipped").to_owned());
+                        ui.label(self.tr_fmt("gaming_setup_summary_webcam", &[webcam_summary]));
+                        let audio_name = |id: &Option<String>| -> String {
+                            id.as_deref()
+                                .and_then(|id| {
+                                    audio_devices.iter().find(|device| device.device_id() == id)
+                                })
+                                .map(|device| device.name.clone())
+                                .unwrap_or_else(|| {
+                                    self.tr("gaming_setup_summary_skipped").to_owned()
+                                })
+                        };
+                        ui.label(self.tr_fmt(
+                            "gaming_setup_summary_microphone",
+                            &[audio_name(&state.microphone_device_id)],
+                        ));
+                        ui.label(self.tr_fmt(
+                            "gaming_setup_summary_desktop_audio",
+                            &[audio_name(&state.desktop_audio_device_id)],
+                        ));
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new(self.tr("gaming_setup_safe_note")).small());
+                    }
+                }
+                ui.add_space(10.0);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button(self.tr("gaming_setup_cancel")).clicked() {
+                        action = Some(GamingSetupAction::Cancel);
+                    }
+                    if step != GamingSetupStep::Capture
+                        && ui.button(self.tr("gaming_setup_back")).clicked()
+                    {
+                        action = Some(GamingSetupAction::Back);
+                    }
+                    if step != GamingSetupStep::Review
+                        && ui.button(self.tr("gaming_setup_skip")).clicked()
+                    {
+                        action = Some(GamingSetupAction::Skip);
+                    }
+                    if step == GamingSetupStep::Review {
+                        if theme::accent_button(ui, self.tr("gaming_setup_finish")).clicked() {
+                            action = Some(GamingSetupAction::Finish);
+                        }
+                    } else if theme::accent_button(ui, self.tr("gaming_setup_next")).clicked() {
+                        action = Some(GamingSetupAction::Next);
+                    }
+                });
+            });
+
+        if self.gaming_setup.is_some() {
+            self.gaming_setup = Some(state);
+        }
+        match action {
+            Some(GamingSetupAction::Cancel) => self.cancel_gaming_setup(),
+            Some(GamingSetupAction::Back) => self.gaming_setup_back(),
+            Some(GamingSetupAction::Next) => self.gaming_setup_next(),
+            Some(GamingSetupAction::Skip) => self.gaming_setup_skip_step(),
+            Some(GamingSetupAction::Finish) => {
+                self.finish_gaming_setup();
+            }
+            None => {}
         }
     }
 
@@ -11055,6 +11860,7 @@ impl RivuletApp {
         let new_name = self.tr_fmt("scenes_duplicate_name", &[name]);
         let before_scenes = self.scenes.clone();
         let before_sources = self.source_manager.clone();
+        let before_audio = self.audio_sources.clone();
         let copy_id = self
             .scenes
             .without_undo(|scenes| scenes.duplicate_scene(id, new_name))?;
@@ -11064,6 +11870,7 @@ impl RivuletApp {
             seq: rivulet_core::next_change_seq(),
             scenes: before_scenes,
             sources: before_sources,
+            audio_sources: before_audio,
         });
         self.compound_redo.clear();
         Some(copy_id)
@@ -11082,9 +11889,12 @@ impl RivuletApp {
                 seq: rivulet_core::next_change_seq(),
                 scenes: self.scenes.clone(),
                 sources: self.source_manager.clone(),
+                audio_sources: self.audio_sources.clone(),
             });
             self.scenes = step.scenes;
             self.source_manager = step.sources;
+            self.audio_sources = step.audio_sources;
+            self.audio_mixer_needs_sync = true;
             self.prune_stale_studio_roles();
         } else if newest.is_some() && newest == self.source_manager.paste_undo_seq() {
             self.source_manager.undo_paste();
@@ -11103,9 +11913,12 @@ impl RivuletApp {
                 seq: rivulet_core::next_change_seq(),
                 scenes: self.scenes.clone(),
                 sources: self.source_manager.clone(),
+                audio_sources: self.audio_sources.clone(),
             });
             self.scenes = step.scenes;
             self.source_manager = step.sources;
+            self.audio_sources = step.audio_sources;
+            self.audio_mixer_needs_sync = true;
             self.prune_stale_studio_roles();
         } else if newest.is_some() && newest == self.source_manager.paste_redo_seq() {
             self.source_manager.redo_paste();
@@ -11606,10 +12419,13 @@ impl RivuletApp {
             seq: rivulet_core::next_change_seq(),
             scenes: self.scenes.clone(),
             sources: self.source_manager.clone(),
+            audio_sources: self.audio_sources.clone(),
         });
         self.compound_redo.clear();
         self.scenes = snapshot.scenes;
         self.source_manager = snapshot.sources;
+        // The autosave snapshot carries scenes and sources only; the mixer stays
+        // as it is in the current profile.
         // Everything that names an old scene or source would dangle now.
         self.scene_selection.clear();
         self.scene_drag = None;
@@ -12736,6 +13552,9 @@ impl eframe::App for RivuletApp {
         // First start: offer the OBS collection before anything else asks for
         // attention, so the user lands in their own scenes.
         self.draw_obs_welcome_window(&ctx.clone());
+        // An empty collection with the OBS step behind it offers the guided
+        // Gaming setup assistant once (#495).
+        self.maybe_offer_gaming_setup();
 
         // Flip "Finalizing recording…" → "Recording saved." as soon as the
         // background stop teardown (EOS, auto-remux, cloud upload) finished.
@@ -13326,6 +14145,10 @@ impl eframe::App for RivuletApp {
         // Re-read of the imported OBS file, with the changes it found.
         self.draw_obs_recheck_modal(ui.ctx());
 
+        // Guided Gaming setup assistant (#495): drawn above the views so a
+        // skipped or cancelled step never changes anything until Finish.
+        self.draw_gaming_setup_window(ui.ctx());
+
         // Close guard: drawn after every other modal so the question about a
         // running stream always sits on top.
         self.draw_close_confirmation(ui.ctx());
@@ -13440,6 +14263,17 @@ fn routed_application_targets(sources: &[AudioSource]) -> Vec<(uuid::Uuid, u32)>
 /// friendly name plus the localized default marker for the flow's default
 /// device. Pure so the picker contract is testable.
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+/// Stable id of a camera in the scene device picker and the Gaming setup
+/// assistant (`camera:<device-path-or-factory>`).
+fn camera_picker_device_id(camera: &rivulet_core::CameraDevice) -> String {
+    let id = if camera.device_path.is_empty() {
+        camera.element_factory.clone()
+    } else {
+        camera.device_path.clone()
+    };
+    format!("camera:{id}")
+}
+
 fn audio_device_picker_label(
     device: &rivulet_audio::AudioDeviceInfo,
     default_marker: &str,
@@ -24726,6 +25560,390 @@ mod obs_welcome_tests {
 }
 
 #[cfg(test)]
+mod gaming_setup_tests {
+    use super::*;
+
+    fn camera(name: &str, path: &str) -> rivulet_core::CameraDevice {
+        rivulet_core::CameraDevice {
+            name: name.to_owned(),
+            element_factory: "v4l2src".to_owned(),
+            device_path: path.to_owned(),
+            supported_frame_rates: vec![30],
+        }
+    }
+
+    fn audio_device(
+        endpoint_id: &str,
+        name: &str,
+        is_output: bool,
+    ) -> rivulet_audio::AudioDeviceInfo {
+        rivulet_audio::AudioDeviceInfo {
+            endpoint_id: endpoint_id.to_owned(),
+            name: name.to_owned(),
+            #[cfg(target_os = "linux")]
+            node_name: endpoint_id.to_owned(),
+            #[cfg(target_os = "macos")]
+            is_loopback: false,
+            is_output,
+            is_default: false,
+        }
+    }
+
+    fn app_with_devices() -> RivuletApp {
+        let mut app = RivuletApp {
+            obs_welcome_seen: true,
+            camera_devices: vec![camera("USB Camera", "/dev/video0")],
+            ..Default::default()
+        };
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+        {
+            app.audio_device_list = Some(vec![
+                audio_device("mic", "USB Mic", false),
+                audio_device("spk", "Speakers", true),
+            ]);
+        }
+        app
+    }
+
+    /// Open the assistant without replacing the test device lists with the
+    /// real enumeration of this machine.
+    fn open_with_devices(app: &mut RivuletApp) {
+        app.gaming_setup = Some(GamingSetupState::default());
+        app.gaming_setup_offered = true;
+    }
+
+    fn select_everything(app: &mut RivuletApp) {
+        let mut mic_id = None;
+        let mut desktop_id = None;
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+        if let Some(devices) = &app.audio_device_list {
+            mic_id = devices.first().map(|device| device.device_id());
+            desktop_id = devices.get(1).map(|device| device.device_id());
+        }
+        let state = app.gaming_setup.as_mut().expect("assistant open");
+        state.capture_kind = Some(rivulet_core::GamingCaptureKind::Game);
+        state.capture_device_id = Some("game:steam:570".to_owned());
+        state.webcam_device_id = Some("camera:/dev/video0".to_owned());
+        state.microphone_device_id = mic_id;
+        state.desktop_audio_device_id = desktop_id;
+        state.step = GamingSetupStep::Review;
+    }
+
+    #[derive(Default)]
+    struct MemoryStorage {
+        values: std::collections::HashMap<String, String>,
+    }
+
+    impl eframe::Storage for MemoryStorage {
+        fn get_string(&self, key: &str) -> Option<String> {
+            self.values.get(key).cloned()
+        }
+
+        fn set_string(&mut self, key: &str, value: String) {
+            self.values.insert(key.to_owned(), value);
+        }
+
+        fn remove_string(&mut self, key: &str) {
+            self.values.remove(key);
+        }
+
+        fn flush(&mut self) {}
+    }
+
+    #[test]
+    fn empty_collection_offers_the_assistant_and_existing_scenes_do_not() {
+        let mut empty = RivuletApp {
+            obs_welcome_seen: true,
+            ..Default::default()
+        };
+        empty.maybe_offer_gaming_setup();
+        assert!(
+            empty.gaming_setup.is_some(),
+            "an empty collection offers the assistant"
+        );
+
+        let mut first_start = RivuletApp::default();
+        first_start.maybe_offer_gaming_setup();
+        assert!(
+            first_start.gaming_setup.is_none(),
+            "the OBS welcome step gets the first word"
+        );
+        first_start.obs_welcome_seen = true;
+        first_start.maybe_offer_gaming_setup();
+        assert!(first_start.gaming_setup.is_some());
+
+        let mut populated = app_with_devices();
+        populated
+            .scenes
+            .add(rivulet_core::Scene::new("Main".to_owned()));
+        populated.maybe_offer_gaming_setup();
+        assert!(
+            populated.gaming_setup.is_none(),
+            "an existing collection is never interrupted"
+        );
+    }
+
+    #[test]
+    fn back_and_next_keep_choices_and_skip_clears_only_that_step() {
+        let mut app = app_with_devices();
+        open_with_devices(&mut app);
+        {
+            let state = app.gaming_setup.as_mut().expect("open");
+            state.capture_kind = Some(rivulet_core::GamingCaptureKind::Screen);
+            state.capture_device_id = Some("monitor:1".to_owned());
+        }
+        app.gaming_setup_next();
+        assert_eq!(
+            app.gaming_setup.as_ref().map(|s| s.step),
+            Some(GamingSetupStep::Webcam)
+        );
+        app.gaming_setup.as_mut().unwrap().webcam_device_id = Some("camera:/dev/video0".to_owned());
+        app.gaming_setup_back();
+        assert_eq!(
+            app.gaming_setup.as_ref().map(|s| s.step),
+            Some(GamingSetupStep::Capture)
+        );
+        assert_eq!(
+            app.gaming_setup.as_ref().unwrap().capture_kind,
+            Some(rivulet_core::GamingCaptureKind::Screen),
+            "Back keeps the capture choice"
+        );
+        app.gaming_setup_next();
+        assert_eq!(
+            app.gaming_setup
+                .as_ref()
+                .and_then(|s| s.webcam_device_id.as_deref()),
+            Some("camera:/dev/video0"),
+            "Next keeps the webcam choice"
+        );
+        app.gaming_setup_skip_step();
+        assert_eq!(
+            app.gaming_setup.as_ref().map(|s| s.step),
+            Some(GamingSetupStep::Audio)
+        );
+        let state = app.gaming_setup.as_ref().unwrap();
+        assert!(
+            state.webcam_device_id.is_none(),
+            "Skip clears the skipped step"
+        );
+        assert_eq!(
+            state.capture_kind,
+            Some(rivulet_core::GamingCaptureKind::Screen),
+            "Skip of one step keeps earlier choices"
+        );
+        app.gaming_setup_skip_step();
+        assert_eq!(
+            app.gaming_setup.as_ref().map(|s| s.step),
+            Some(GamingSetupStep::Review)
+        );
+    }
+
+    #[test]
+    fn finish_creates_the_scene_as_one_undo_step_and_survives_restart() {
+        let mut app = app_with_devices();
+        open_with_devices(&mut app);
+        select_everything(&mut app);
+        assert!(app.finish_gaming_setup());
+        assert!(app.gaming_setup.is_none());
+        let scene = app.scenes.active_scene().expect("active Gaming scene");
+        assert_eq!(scene.name, "Gaming");
+        let bindings = app.source_manager.scene_sources(scene.id);
+        assert_eq!(bindings.len(), 2);
+        let capture = app
+            .source_manager
+            .get_source(bindings[0].source_id)
+            .unwrap();
+        assert_eq!(capture.kind, rivulet_core::SourceKind::GameCapture);
+        let capture_t = bindings[0].transform_override.as_ref().unwrap();
+        assert_eq!(
+            (capture_t.x, capture_t.y, capture_t.width, capture_t.height),
+            (0.0, 0.0, 1920.0, 1080.0)
+        );
+        let webcam = app
+            .source_manager
+            .get_source(bindings[1].source_id)
+            .unwrap();
+        assert_eq!(webcam.kind, rivulet_core::SourceKind::Webcam);
+        let pip = bindings[1].transform_override.as_ref().unwrap();
+        assert!(pip.x + pip.width <= 1920.0 && pip.y + pip.height <= 1080.0);
+        assert!(pip.x > 0.0 && pip.y > 0.0, "bottom-right PiP");
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+        {
+            assert_eq!(app.audio_sources.len(), 2);
+            assert!(app.audio_sources.iter().all(|source| !source.active));
+            assert!(app.audio_mixer_needs_sync);
+        }
+        assert!(
+            !app.engine.is_recording(),
+            "the assistant never starts recording"
+        );
+        assert!(
+            !app.engine.is_streaming(),
+            "the assistant never starts streaming"
+        );
+        assert_eq!(
+            app.compound_undo.len(),
+            1,
+            "creating the scene is one undo step"
+        );
+
+        // The created scene and sources survive a restart through the same
+        // persistence path the app uses.
+        let mut storage = MemoryStorage::default();
+        eframe::App::save(&mut app, &mut storage);
+        let restored =
+            RivuletApp::restore_from_storage(Some(&storage)).expect("persisted state restores");
+        let restored_scene = restored.scenes.active_scene().expect("restored scene");
+        assert_eq!(restored_scene.name, "Gaming");
+        assert_eq!(
+            restored
+                .source_manager
+                .scene_sources(restored_scene.id)
+                .len(),
+            2
+        );
+        assert!(restored.gaming_setup.is_none());
+
+        app.dispatch_scene_undo();
+        assert!(app.scenes.scenes().is_empty(), "undo removes the new scene");
+        assert!(
+            app.source_manager.sources().is_empty(),
+            "undo removes its sources"
+        );
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+        assert!(app.audio_sources.is_empty(), "undo restores the mixer too");
+    }
+
+    #[test]
+    fn cancel_leaves_scenes_sources_mixer_and_routing_unchanged() {
+        let mut app = app_with_devices();
+        let existing_audio = rivulet_core::AudioSource::input_device("Mic", "wasapi-in:mic");
+        app.audio_sources = vec![existing_audio];
+        open_with_devices(&mut app);
+        select_everything(&mut app);
+        app.cancel_gaming_setup();
+        assert!(app.gaming_setup.is_none());
+        assert!(app.scenes.scenes().is_empty());
+        assert!(app.source_manager.sources().is_empty());
+        assert_eq!(app.audio_sources.len(), 1);
+        assert_eq!(app.audio_sources[0].device_id, "wasapi-in:mic");
+        assert!(app.scene_status.is_none());
+        assert!(app.compound_undo.is_empty());
+    }
+
+    #[test]
+    fn missing_devices_are_dropped_and_never_treated_as_selected() {
+        let mut app = app_with_devices();
+        open_with_devices(&mut app);
+        {
+            let state = app.gaming_setup.as_mut().unwrap();
+            state.step = GamingSetupStep::Review;
+            state.webcam_device_id = Some("camera:gone".to_owned());
+            state.microphone_device_id = Some("wasapi-in:gone".to_owned());
+            state.desktop_audio_device_id = Some("wasapi-out:gone".to_owned());
+        }
+        assert!(app.finish_gaming_setup());
+        let scene = app.scenes.active_scene().expect("Gaming scene");
+        assert!(app.source_manager.scene_sources(scene.id).is_empty());
+        assert!(app.audio_sources.is_empty());
+    }
+
+    #[test]
+    fn name_collision_gets_a_unique_scene_and_never_overwrites_gaming() {
+        let mut app = app_with_devices();
+        app.scenes
+            .add(rivulet_core::Scene::new("Gaming".to_owned()));
+        open_with_devices(&mut app);
+        app.gaming_setup.as_mut().unwrap().step = GamingSetupStep::Review;
+        assert!(app.finish_gaming_setup());
+        let names: Vec<String> = app.scenes.scenes().iter().map(|s| s.name.clone()).collect();
+        assert_eq!(names, vec!["Gaming".to_owned(), "Gaming (2)".to_owned()]);
+    }
+
+    #[test]
+    fn the_window_supports_navigation_skip_finish_and_cancel() {
+        use egui_kittest::kittest::Queryable;
+
+        let mut app = app_with_devices();
+        app.camera_devices.clear();
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+        {
+            app.audio_device_list = Some(Vec::new());
+        }
+        app.gaming_setup = Some(GamingSetupState::default());
+        app.gaming_setup_offered = true;
+        let mut harness = egui_kittest::Harness::new_ui_state(
+            |ui: &mut egui::Ui, app: &mut RivuletApp| {
+                let ctx = ui.ctx().clone();
+                app.draw_gaming_setup_window(&ctx);
+            },
+            app,
+        );
+        harness.set_size(egui::vec2(900.0, 700.0));
+        harness.run();
+        assert!(harness
+            .root()
+            .query_by_label("Gaming setup assistant")
+            .is_some());
+        harness.root().get_by_label("Next").click();
+        harness.run();
+        assert_eq!(
+            harness.state().gaming_setup.as_ref().map(|s| s.step),
+            Some(GamingSetupStep::Webcam)
+        );
+        assert!(harness
+            .root()
+            .query_by_label("No camera found. Skip this step and add a camera later.")
+            .is_some());
+        harness.root().get_by_label("Back").click();
+        harness.run();
+        assert_eq!(
+            harness.state().gaming_setup.as_ref().map(|s| s.step),
+            Some(GamingSetupStep::Capture)
+        );
+        harness.root().get_by_label("Skip").click();
+        harness.run();
+        assert_eq!(
+            harness.state().gaming_setup.as_ref().map(|s| s.step),
+            Some(GamingSetupStep::Webcam)
+        );
+        harness.root().get_by_label("Skip").click();
+        harness.run();
+        assert!(harness
+            .root()
+            .query_by_label_contains("No audio device found")
+            .is_some());
+        harness.root().get_by_label("Skip").click();
+        harness.run();
+        assert!(harness
+            .root()
+            .query_by_label_contains("Scene to create: Gaming")
+            .is_some());
+        harness.root().get_by_label("Create scene").click();
+        harness.run();
+        assert_eq!(
+            harness
+                .state()
+                .scenes
+                .active_scene()
+                .map(|s| s.name.as_str()),
+            Some("Gaming")
+        );
+        assert!(harness
+            .root()
+            .query_by_label("Gaming setup assistant")
+            .is_none());
+
+        // Cancel closes without adding another scene.
+        harness.state_mut().gaming_setup = Some(GamingSetupState::default());
+        harness.run();
+        harness.root().get_by_label("Cancel").click();
+        harness.run();
+        assert!(harness.state().gaming_setup.is_none());
+        assert_eq!(harness.state().scenes.scenes().len(), 1);
+    }
+}
+
 mod close_guard_tests {
     use super::*;
 

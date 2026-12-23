@@ -9509,6 +9509,114 @@ fn obs_import_surface_is_pinned() {
 }
 
 #[test]
+fn gaming_setup_surface_is_pinned() {
+    // Issue #495: the guided Gaming setup assistant builds a normal `Gaming`
+    // scene with skippable game/screen, webcam and audio steps, never
+    // overwrites an existing Gaming scene, and never starts an output or a
+    // network request.
+    let core = read("rivulet-core/src/gaming_setup.rs");
+    for needle in [
+        "pub const GAMING_SCENE_NAME: &str = \"Gaming\"",
+        "pub enum GamingCaptureKind",
+        "pub struct GamingSetupPlan",
+        "pub enum GamingSetupError",
+        "pub fn unique_gaming_scene_name",
+        "pub fn create_gaming_scene",
+        "pub fn gaming_webcam_pip_transform",
+        "GAMING_WEBCAM_WIDTH",
+        "GAMING_WEBCAM_HEIGHT",
+        "GAMING_WEBCAM_MARGIN",
+    ] {
+        assert!(core.contains(needle), "gaming_setup.rs must keep {needle}");
+    }
+    for forbidden in [
+        "start_streaming",
+        "start_local_recording",
+        "ureq::",
+        "TcpStream",
+        "http://",
+        "https://",
+    ] {
+        assert!(
+            !core.contains(forbidden),
+            "gaming_setup.rs must never start an output or network request: {forbidden}"
+        );
+    }
+    let lib = read("rivulet-core/src/lib.rs");
+    assert!(
+        lib.contains("pub mod gaming_setup;")
+            && lib.contains("create_gaming_scene")
+            && lib.contains("unique_gaming_scene_name"),
+        "the gaming_setup surface must stay exported"
+    );
+    let gui = read("rivulet-gui/src/app.rs");
+    for needle in [
+        "fn draw_gaming_setup_window",
+        "fn open_gaming_setup",
+        "fn maybe_offer_gaming_setup",
+        "fn gaming_setup_build_plan",
+        "fn finish_gaming_setup",
+        "rivulet_core::create_gaming_scene(",
+        "self.draw_gaming_setup_window(ui.ctx());",
+        "self.maybe_offer_gaming_setup();",
+    ] {
+        assert!(gui.contains(needle), "the GUI must keep {needle}");
+    }
+    let scenes_view = read("rivulet-gui/src/app/views/scenes.rs");
+    assert!(
+        scenes_view.contains("self.tr(\"gaming_setup_open\")")
+            && scenes_view.contains("self.open_gaming_setup();"),
+        "the Scenes view must offer the Set up Gaming scene button"
+    );
+    let i18n = read("rivulet-core/src/i18n.rs");
+    for key in [
+        "gaming_setup_open",
+        "gaming_setup_title",
+        "gaming_setup_step_capture",
+        "gaming_setup_step_webcam",
+        "gaming_setup_step_audio",
+        "gaming_setup_step_review",
+        "gaming_setup_game_capture",
+        "gaming_setup_screen_capture",
+        "gaming_setup_webcam_no_camera",
+        "gaming_setup_no_audio_devices",
+        "gaming_setup_skip",
+        "gaming_setup_back",
+        "gaming_setup_next",
+        "gaming_setup_finish",
+        "gaming_setup_cancel",
+        "gaming_setup_created",
+        "gaming_setup_name_in_use",
+        "gaming_setup_device_missing",
+        "gaming_setup_safe_note",
+    ] {
+        assert_eq!(
+            i18n.matches(&format!("\"{key}\"")).count(),
+            2,
+            "{key} must exist once in the English and once in the German locale"
+        );
+    }
+    let guide = read("docs/user-guide.md");
+    for fragment in [
+        "Gaming-Setup-Assistent",
+        "Gaming-Szene einrichten",
+        "Gaming (2)",
+        "Überspringen",
+        "Abbrechen",
+    ] {
+        assert!(
+            guide.contains(fragment),
+            "user-guide.md must document the Gaming setup assistant: {fragment}"
+        );
+    }
+    let changelog = read("CHANGELOG.md");
+    assert!(
+        changelog.contains("#495"),
+        "CHANGELOG must record the Gaming setup assistant"
+    );
+}
+
+#[test]
 fn w5_machine_readable_failure_is_pinned() {
     // Issue #191 (M7 W5) acceptance criterion: "a failing run names the failing
     // stage in the machine-readable report". The stage taxonomy and the `failed`

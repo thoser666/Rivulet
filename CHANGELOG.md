@@ -1,5 +1,18 @@
 ## [Unreleased]
 
+- feat(onboarding): **guided Gaming setup assistant (#495).** An empty collection
+  offers a skippable in-app assistant (also opened from **Set up Gaming scene**
+  in the Scenes view) that walks through game/screen capture, webcam and audio,
+  then creates and activates the scene `Gaming`. The capture source fills the
+  1920x1080 canvas, the webcam starts as a visible bottom-right PiP inside the
+  canvas, and selected audio devices bind to existing or new inactive mixer
+  sources without starting capture or playback. Every step supports Back, Next
+  and Skip; Cancel changes nothing; Finish is one undo step. An existing
+  `Gaming` scene is never overwritten (`Gaming (2)`, ... is used instead), and
+  missing devices are shown as status and never selected. The assistant starts
+  no recording, stream or network request. Core creation/validation lives in
+  `rivulet_core::gaming_setup` (exported and listed in the API overview);
+  `docs/user-guide.md`, i18n (EN/DE), tests and pinning guards updated.
 - docs(readme): **the README and OBS vision roadmap now reflect #488 and the
   accepted triage points.** Multi-view is described as delivered (persisted
   scene-grid toggle and scene tiles; click previews in Studio Mode, double
