@@ -1273,6 +1273,49 @@ fn m6_audio_routing_phase2_gui_surface_is_pinned() {
     // feature-i18n parity test at the end of this file.
 }
 
+#[test]
+fn issue_486_advanced_audio_properties_are_pinned() {
+    let source = read("rivulet-core/src/audio_source.rs");
+    let lib = read("rivulet-core/src/lib.rs");
+    let monitor = read("rivulet-core/src/audio_monitor.rs");
+    let gui = read("rivulet-gui/src/app.rs");
+    let mixer = read("rivulet-gui/src/app/views/mixer.rs");
+    let obs = read("rivulet-core/src/obs_import.rs");
+    let docs = read("docs/m6-audio-routing.md");
+    let changelog = read("CHANGELOG.md");
+    for needle in [
+        "pub struct AudioAdvanced",
+        "pub enum AudioMonitoring",
+        "pub enum AudioFilterKind",
+        "pub fn pan_balance_gains",
+        "pub fn effective_order",
+        "pub fn skipped_elements",
+    ] {
+        assert!(source.contains(needle), "audio_source must pin {needle}");
+    }
+    for needle in [
+        "pub fn set_audio_source_advanced",
+        "pub fn start_audio_monitoring",
+        "pub fn stop_audio_monitoring",
+        "fn next_sync_frames",
+    ] {
+        assert!(lib.contains(needle), "engine must pin {needle}");
+    }
+    assert!(monitor.contains("pub(crate) fn monitoring_sink_plan"));
+    for needle in [
+        "fn apply_audio_advanced_edit",
+        "fn undo_audio_advanced",
+        "fn redo_audio_advanced",
+        "audio_advanced_undo",
+    ] {
+        assert!(gui.contains(needle), "GUI must pin {needle}");
+    }
+    assert!(mixer.contains("fn sync_audio_monitoring"));
+    assert!(obs.contains("AudioPropertiesNotCarried"));
+    assert!(docs.contains("Advanced audio properties (issue #486)"));
+    assert!(changelog.contains("Advanced Audio Properties for routed audio sources (#486)"));
+}
+
 /// Consolidates the three backend-phase pins (issue #231 phase 3, was
 /// m6_audio_routing_phase3_windows_backend_is_pinned,
 /// m6_audio_routing_phase4_linux_backend_is_pinned and

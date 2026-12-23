@@ -11,11 +11,11 @@ use crate::midi_io::{list_devices, MidiListener};
 use crate::theme;
 use eframe::egui;
 use rivulet_core::{
-    AudioFilterConfig, AudioRouting, AudioSource, CaptureRegion, DiscordPresence,
-    DiscordPresenceConfig, GlobalBinding, GlobalHotkey, KeyCode, Locale, ModMask, PresenceActivity,
-    PresenceStatus, RivuletEngine, SkippedFilter, SourceKind, StreamConnectionResult,
-    StreamHealthStatus, StreamPlatform, StreamPreset, StreamProbeResult, StreamSettings,
-    StreamStats, VodTrack,
+    AudioAdvanced, AudioFilterConfig, AudioFilterKind, AudioMonitoring, AudioRouting, AudioSource,
+    CaptureRegion, DiscordPresence, DiscordPresenceConfig, GlobalBinding, GlobalHotkey, KeyCode,
+    Locale, ModMask, PresenceActivity, PresenceStatus, RivuletEngine, SkippedFilter, SourceKind,
+    StreamConnectionResult, StreamHealthStatus, StreamPlatform, StreamPreset, StreamProbeResult,
+    StreamSettings, StreamStats, VodTrack,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::sync::mpsc::Receiver;
@@ -1023,6 +1023,18 @@ impl PendingConfirmation {
         }
     }
 }
+
+/// One undo/redo step of the Advanced audio dialog (issue #486): the whole
+/// advanced block and filter chain of one source.
+#[derive(Debug, Clone, PartialEq)]
+struct AudioAdvancedSnapshot {
+    source_id: uuid::Uuid,
+    advanced: AudioAdvanced,
+    filters: AudioFilterConfig,
+}
+
+/// Undo history depth per source; older steps fall off the front.
+const AUDIO_ADVANCED_UNDO_LIMIT: usize = 32;
 
 /// Result of the confirmation dialog, returned by its content closure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2753,6 +2765,22 @@ pub struct RivuletApp {
     /// the list into the engine.
     #[serde(skip)]
     audio_mixer_needs_sync: bool,
+    /// Advanced audio dialog undo history per source (issue #486).
+    #[serde(skip)]
+    audio_advanced_undo: Vec<AudioAdvancedSnapshot>,
+    /// Advanced audio dialog redo history per source (issue #486).
+    #[serde(skip)]
+    audio_advanced_redo: Vec<AudioAdvancedSnapshot>,
+    /// Sources whose monitoring output failed to start; stays off until the
+    /// monitoring config changes.
+    #[serde(skip)]
+    audio_monitor_failed: Vec<uuid::Uuid>,
+    /// Sources whose monitoring the user stopped manually.
+    #[serde(skip)]
+    audio_monitor_stopped: Vec<uuid::Uuid>,
+    /// Sources whose monitoring the user started manually outside a session.
+    #[serde(skip)]
+    audio_monitoring_manual: Vec<uuid::Uuid>,
 
     // Per-track audio model (issue #242, slice 4). Bus list + streaming send
     // track, persisted under the dedicated `audio_tracks_v1` storage key;
@@ -3376,6 +3404,11 @@ impl Default for RivuletApp {
             audio_mixer_new_source_name: String::new(),
             audio_mixer_new_source_kind: 0,
             audio_mixer_needs_sync: false,
+            audio_advanced_undo: Vec::new(),
+            audio_advanced_redo: Vec::new(),
+            audio_monitor_failed: Vec::new(),
+            audio_monitor_stopped: Vec::new(),
+            audio_monitoring_manual: Vec::new(),
             audio_track_config: rivulet_core::AudioTrackConfig::default(),
             audio_track_needs_sync: false,
             #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
@@ -3804,7 +3837,8 @@ impl RivuletApp {
                         egui::RichText::new(Self::audio_routing_badges(source.routing)).weak(),
                     );
                 }
-                let filter_label = self.tr("audio_filter_per_source");
+                let filter_label =
+                    self.tr_fmt("audio_advanced_title", std::slice::from_ref(&source.name));
                 if theme::icon_button(ui, "⚙")
                     .on_hover_text(filter_label)
                     .clicked()
@@ -3882,10 +3916,113 @@ impl RivuletApp {
         }
     }
 
-    /// The per-source filter panel (opened via the gear button in any mixer
-    /// placement). Edits update the source config; the live pipeline chain is
-    /// rebuilt on the next session start (the engine confirms the same
-    /// chain deterministically).
+    /// Snapshot of one source's advanced audio block and filter chain.
+    fn audio_advanced_snapshot(&self, id: uuid::Uuid) -> Option<AudioAdvancedSnapshot> {
+        self.audio_sources
+            .iter()
+            .find(|source| source.id == id)
+            .map(|source| AudioAdvancedSnapshot {
+                source_id: id,
+                advanced: source.advanced.clone(),
+                filters: source.filters.clone(),
+            })
+    }
+
+    /// Apply an advanced audio edit to the GUI list and the engine, optionally
+    /// recording an undo step. Returns false when nothing changed.
+    fn apply_audio_advanced_edit(
+        &mut self,
+        id: uuid::Uuid,
+        advanced: AudioAdvanced,
+        filters: AudioFilterConfig,
+        record_undo: bool,
+    ) -> bool {
+        let Some(current) = self.audio_advanced_snapshot(id) else {
+            return false;
+        };
+        let advanced = advanced.sanitized();
+        if current.advanced == advanced && current.filters == filters {
+            return false;
+        }
+        if record_undo {
+            self.audio_advanced_undo.push(current.clone());
+            if self.audio_advanced_undo.len() > AUDIO_ADVANCED_UNDO_LIMIT {
+                self.audio_advanced_undo.remove(0);
+            }
+            self.audio_advanced_redo.clear();
+        }
+        let monitor_changed = current.advanced.monitoring != advanced.monitoring
+            || current.advanced.monitoring_device != advanced.monitoring_device;
+        if let Some(source) = self.audio_sources.iter_mut().find(|s| s.id == id) {
+            source.advanced = advanced.clone();
+            source.filters = filters.clone();
+        }
+        let _ = self.engine.set_audio_source_advanced(id, advanced);
+        let _ = self.engine.set_audio_source_filters(id, filters);
+        if monitor_changed {
+            self.audio_monitor_failed.retain(|failed| *failed != id);
+            self.audio_monitor_stopped.retain(|stopped| *stopped != id);
+            self.audio_monitoring_manual.retain(|manual| *manual != id);
+        }
+        self.audio_mixer_needs_sync = true;
+        true
+    }
+
+    /// Revert the newest advanced audio edit of one source.
+    fn undo_audio_advanced(&mut self, id: uuid::Uuid) -> bool {
+        let Some(position) = self
+            .audio_advanced_undo
+            .iter()
+            .rposition(|step| step.source_id == id)
+        else {
+            return false;
+        };
+        let step = self.audio_advanced_undo.remove(position);
+        let Some(current) = self.audio_advanced_snapshot(id) else {
+            return false;
+        };
+        self.audio_advanced_redo.push(current);
+        self.apply_audio_advanced_edit(id, step.advanced, step.filters, false)
+    }
+
+    /// Replay the newest undone advanced audio edit of one source.
+    fn redo_audio_advanced(&mut self, id: uuid::Uuid) -> bool {
+        let Some(position) = self
+            .audio_advanced_redo
+            .iter()
+            .rposition(|step| step.source_id == id)
+        else {
+            return false;
+        };
+        let step = self.audio_advanced_redo.remove(position);
+        let Some(current) = self.audio_advanced_snapshot(id) else {
+            return false;
+        };
+        self.audio_advanced_undo.push(current);
+        if self.audio_advanced_undo.len() > AUDIO_ADVANCED_UNDO_LIMIT {
+            self.audio_advanced_undo.remove(0);
+        }
+        self.apply_audio_advanced_edit(id, step.advanced, step.filters, false)
+    }
+
+    /// Output devices offered by the monitoring device picker.
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    fn audio_monitor_device_options(&mut self) -> Vec<(String, String)> {
+        self.audio_device_list()
+            .into_iter()
+            .filter(|device| device.is_output)
+            .map(|device| (device.device_id(), device.name))
+            .collect()
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+    fn audio_monitor_device_options(&mut self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+
+    /// The Advanced audio dialog (opened via the gear button in any mixer
+    /// placement): sync offset, monitoring, pan and the ordered filter chain
+    /// with undo/redo (issue #486).
     fn draw_audio_source_filter_panel(&mut self, ui: &mut egui::Ui) {
         let Some(id) = self.audio_mixer_filter_source else {
             return;
@@ -3895,11 +4032,12 @@ impl RivuletApp {
             return;
         };
         let name = source.name.clone();
-        let title = self.tr_fmt("audio_filter_per_source", &[name]);
+        let title = self.tr_fmt("audio_advanced_title", &[name]);
         let mut open = true;
         egui::Window::new(title)
             .id(egui::Id::new("audio_source_filter_panel"))
             .open(&mut open)
+            .default_width(380.0)
             .show(ui.ctx(), |ui| {
                 self.draw_audio_filter_fields(ui, id);
             });
@@ -3908,62 +4046,223 @@ impl RivuletApp {
         }
     }
 
-    /// The filter fields for one source (gate, compressor, limiter, expander,
-    /// gain, EQ). Mirrors the legacy per-track filter row so a source's chain
-    /// sounds the same as the legacy System/Mic filters.
+    /// The advanced audio fields for one source: sync offset, monitoring,
+    /// pan and the ordered filter chain. Every edit goes through the undo
+    /// stack so save/restore and undo/redo agree on clamped values.
     fn draw_audio_filter_fields(&mut self, ui: &mut egui::Ui, id: uuid::Uuid) {
-        let gate_label = self.tr("filter_noise_gate").to_owned();
-        let compressor_label = self.tr("filter_compressor").to_owned();
-        let limiter_label = self.tr("filter_limiter").to_owned();
-        let expander_label = self.tr("filter_expander").to_owned();
-        let gain_label = self.tr("filter_gain").to_owned();
-        let eq_label = self.tr("filter_eq").to_owned();
-        let Some(source) = self.audio_sources.iter_mut().find(|s| s.id == id) else {
+        let Some(snapshot) = self.audio_advanced_snapshot(id) else {
             return;
         };
-        let mut gate_on = source.filters.noise_gate.is_some();
-        let mut compressor_on = source.filters.compressor.is_some();
-        let mut limiter_on = source.filters.limiter.is_some();
-        let mut expander_on = source.filters.expander.is_some();
-        let mut gain_db = source.filters.gain_db;
-        let mut eq_on = source.filters.eq.is_some();
+        let mut advanced = snapshot.advanced.clone();
+        let mut filters = snapshot.filters.clone();
+        let device_options = self.audio_monitor_device_options();
+        let has_undo = self
+            .audio_advanced_undo
+            .iter()
+            .any(|step| step.source_id == id);
+        let has_redo = self
+            .audio_advanced_redo
+            .iter()
+            .any(|step| step.source_id == id);
+        let undo_label = self.tr("audio_advanced_undo").to_owned();
+        let redo_label = self.tr("audio_advanced_redo").to_owned();
+        let mut undo_clicked = false;
+        let mut redo_clicked = false;
+        let mut start_clicked = false;
+        let mut stop_clicked = false;
 
-        ui.checkbox(&mut gate_on, gate_label);
-        ui.checkbox(&mut compressor_on, compressor_label);
-        ui.checkbox(&mut limiter_on, limiter_label);
-        ui.checkbox(&mut expander_on, expander_label);
-        ui.add(egui::Slider::new(&mut gain_db, -30.0..=30.0).text(gain_label));
-        ui.checkbox(&mut eq_on, eq_label);
-        if eq_on {
-            let mut bands = source.filters.eq.map(|eq| eq.bands).unwrap_or([0.0; 10]);
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(has_undo, egui::Button::new(undo_label))
+                .clicked()
+            {
+                undo_clicked = true;
+            }
+            if ui
+                .add_enabled(has_redo, egui::Button::new(redo_label))
+                .clicked()
+            {
+                redo_clicked = true;
+            }
+        });
+
+        ui.add(
+            egui::Slider::new(&mut advanced.sync_offset_ms, -950..=2000)
+                .text(self.tr("audio_sync_offset")),
+        );
+        ui.add(egui::Slider::new(&mut advanced.pan, -1.0..=1.0).text(self.tr("audio_pan")));
+
+        ui.separator();
+        ui.label(egui::RichText::new(self.tr("audio_monitoring_mode")).strong());
+        let current_mode = self.tr(advanced.monitoring.label_key()).to_owned();
+        egui::ComboBox::from_id_salt("audio_monitoring_mode")
+            .selected_text(current_mode)
+            .show_ui(ui, |ui| {
+                for mode in [
+                    AudioMonitoring::Off,
+                    AudioMonitoring::MonitorOnly,
+                    AudioMonitoring::MonitorAndOutput,
+                ] {
+                    ui.selectable_value(&mut advanced.monitoring, mode, self.tr(mode.label_key()));
+                }
+            });
+        let default_device_label = self.tr("audio_monitoring_default_device").to_owned();
+        let current_device = advanced
+            .monitoring_device
+            .as_ref()
+            .and_then(|id| {
+                device_options
+                    .iter()
+                    .find(|(device_id, _)| device_id == id)
+                    .map(|(_, name)| name.clone())
+            })
+            .or_else(|| advanced.monitoring_device.clone())
+            .unwrap_or_else(|| default_device_label.clone());
+        egui::ComboBox::from_id_salt("audio_monitoring_device")
+            .selected_text(current_device)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut advanced.monitoring_device, None, &default_device_label);
+                for (device_id, name) in &device_options {
+                    ui.selectable_value(
+                        &mut advanced.monitoring_device,
+                        Some(device_id.clone()),
+                        name,
+                    );
+                }
+            });
+        ui.horizontal(|ui| {
+            let running = self.engine.audio_monitoring_active(id);
+            if running {
+                ui.label(self.tr("audio_monitoring_running"));
+            } else if self.audio_monitor_stopped.contains(&id) {
+                ui.label(egui::RichText::new(self.tr("audio_monitoring_stopped")).weak());
+            }
+            if running {
+                if ui.button(self.tr("audio_monitoring_stop")).clicked() {
+                    stop_clicked = true;
+                }
+            } else if ui.button(self.tr("audio_monitoring_start")).clicked() {
+                start_clicked = true;
+            }
+        });
+        if let Some(error) = self.engine.audio_monitoring_error(id) {
+            let message = self.tr_fmt("audio_monitoring_error", &[error.to_owned()]);
+            ui.colored_label(ui.visuals().error_fg_color, message);
+        }
+
+        ui.separator();
+        ui.label(egui::RichText::new(self.tr("audio_filter_chain")).strong());
+        enum FilterAction {
+            Toggle(AudioFilterKind, bool),
+            Up(AudioFilterKind),
+            Down(AudioFilterKind),
+            Remove(AudioFilterKind),
+        }
+        let mut action: Option<FilterAction> = None;
+        let entries = filters.effective_order();
+        let entry_count = entries.len();
+        for (index, entry) in entries.iter().enumerate() {
+            ui.horizontal(|ui| {
+                let mut enabled = entry.enabled;
+                if ui.checkbox(&mut enabled, "").changed() {
+                    action = Some(FilterAction::Toggle(entry.kind, enabled));
+                }
+                ui.label(self.tr(entry.kind.label_key()));
+                if ui
+                    .add_enabled(index > 0, egui::Button::new("⬆"))
+                    .on_hover_text(self.tr("audio_filter_move_up"))
+                    .clicked()
+                {
+                    action = Some(FilterAction::Up(entry.kind));
+                }
+                if ui
+                    .add_enabled(index + 1 < entry_count, egui::Button::new("⬇"))
+                    .on_hover_text(self.tr("audio_filter_move_down"))
+                    .clicked()
+                {
+                    action = Some(FilterAction::Down(entry.kind));
+                }
+                if ui
+                    .button("🗑")
+                    .on_hover_text(self.tr("audio_filter_remove"))
+                    .clicked()
+                {
+                    action = Some(FilterAction::Remove(entry.kind));
+                }
+            });
+        }
+        if let Some(action) = action {
+            match action {
+                FilterAction::Toggle(kind, enabled) => filters.set_filter_enabled(kind, enabled),
+                FilterAction::Up(kind) => filters.move_filter_up(kind),
+                FilterAction::Down(kind) => filters.move_filter_down(kind),
+                FilterAction::Remove(kind) => filters.remove_filter(kind),
+            }
+        }
+        let mut add_kind: Option<AudioFilterKind> = None;
+        let missing: Vec<AudioFilterKind> = AudioFilterKind::ALL
+            .into_iter()
+            .filter(|kind| !entries.iter().any(|entry| entry.kind == *kind))
+            .collect();
+        if !missing.is_empty() {
+            ui.menu_button(self.tr("audio_filter_add"), |ui| {
+                for kind in &missing {
+                    if ui.button(self.tr(kind.label_key())).clicked() {
+                        add_kind = Some(*kind);
+                    }
+                }
+            });
+        }
+        if let Some(kind) = add_kind {
+            filters.add_filter(kind);
+        }
+        if entries
+            .iter()
+            .any(|entry| entry.kind == AudioFilterKind::Gain)
+        {
+            ui.add(
+                egui::Slider::new(&mut filters.gain_db, -30.0..=30.0)
+                    .text(self.tr("audio_filter_gain")),
+            );
+        }
+        if let Some(eq) = filters.eq.as_mut() {
             ui.horizontal_wrapped(|ui| {
-                for band in bands.iter_mut() {
+                for band in eq.bands.iter_mut() {
                     ui.add(egui::Slider::new(band, -12.0..=12.0));
                 }
             });
-            source.filters.eq = Some(rivulet_core::audio_source::EqConfig { bands });
-        } else {
-            source.filters.eq = None;
+        }
+        let skipped = filters.skipped_elements();
+        if !skipped.is_empty() {
+            let items: Vec<String> = skipped
+                .iter()
+                .map(|element| {
+                    let feature = SkippedFilter::feature_name_in(element, self.locale);
+                    format!("{feature} ({element})")
+                })
+                .collect();
+            let warning = self.tr_fmt("audio_filters_skipped", &[items.join(", ")]);
+            ui.colored_label(ui.visuals().warn_fg_color, warning);
         }
 
-        let changed = gate_on != source.filters.noise_gate.is_some()
-            || compressor_on != source.filters.compressor.is_some()
-            || limiter_on != source.filters.limiter.is_some()
-            || expander_on != source.filters.expander.is_some()
-            || (gain_db - source.filters.gain_db).abs() > 1e-3;
-        source.filters.noise_gate =
-            gate_on.then(rivulet_core::audio_source::NoiseGateConfig::default);
-        source.filters.compressor =
-            compressor_on.then(rivulet_core::audio_source::CompressorConfig::default);
-        source.filters.limiter =
-            limiter_on.then(rivulet_core::audio_source::LimiterConfig::default);
-        source.filters.expander =
-            expander_on.then(rivulet_core::audio_source::ExpanderConfig::default);
-        source.filters.gain_db = gain_db;
-        if changed {
-            let filters = source.filters;
-            let _ = self.engine.set_audio_source_filters(id, filters);
-            self.audio_mixer_needs_sync = true;
+        if undo_clicked {
+            self.undo_audio_advanced(id);
+        } else if redo_clicked {
+            self.redo_audio_advanced(id);
+        } else if start_clicked {
+            self.audio_monitor_failed.retain(|failed| *failed != id);
+            self.audio_monitor_stopped.retain(|stopped| *stopped != id);
+            self.audio_monitoring_manual.push(id);
+            if let Err(error) = self.engine.start_audio_monitoring(id) {
+                tracing::warn!(%id, %error, "audio monitoring failed to start");
+                self.audio_monitor_failed.push(id);
+            }
+        } else if stop_clicked {
+            self.engine.stop_audio_monitoring(id);
+            self.audio_monitoring_manual.retain(|manual| *manual != id);
+            self.audio_monitor_stopped.push(id);
+        } else {
+            self.apply_audio_advanced_edit(id, advanced, filters, true);
         }
     }
 
@@ -12125,6 +12424,11 @@ impl RivuletApp {
                     if self.audio_mixer_filter_source == Some(id) {
                         self.audio_mixer_filter_source = None;
                     }
+                    self.audio_advanced_undo.retain(|step| step.source_id != id);
+                    self.audio_advanced_redo.retain(|step| step.source_id != id);
+                    self.audio_monitor_failed.retain(|failed| *failed != id);
+                    self.audio_monitor_stopped.retain(|stopped| *stopped != id);
+                    self.audio_monitoring_manual.retain(|manual| *manual != id);
                     self.scene_status = Some(self.tr_fmt("audio_source_removed", &[name]));
                 }
             }
@@ -13618,6 +13922,7 @@ impl eframe::App for RivuletApp {
         // Push mixer edits into the engine before any session can start
         // (issue #154 Phase 2). No-op unless the mixer flagged a change.
         self.sync_audio_routing();
+        self.sync_audio_monitoring();
         // Keep repainting while a stop finalization or the read-back of the
         // finished file runs, so the status flips without user input.
         if self.stop_finalizing.is_some() || self.recording_check_rx.is_some() {
@@ -14314,7 +14619,7 @@ fn routed_application_targets(sources: &[AudioSource]) -> Vec<(uuid::Uuid, u32)>
         .filter(|s| {
             s.kind == rivulet_core::AudioSourceKind::Application
                 && s.device_pid().is_some()
-                && (s.routing.record || s.routing.stream)
+                && (s.routing.record || s.routing.stream || s.advanced.monitoring.is_enabled())
         })
         .map(|s| (s.id, s.device_pid().expect("filtered above")))
         .collect()
@@ -14410,7 +14715,7 @@ fn routed_device_targets(sources: &[AudioSource]) -> Vec<(uuid::Uuid, String)> {
             (s.kind == rivulet_core::AudioSourceKind::InputDevice
                 || s.kind == rivulet_core::AudioSourceKind::OutputDevice)
                 && s.wasapi_device().is_some()
-                && (s.routing.record || s.routing.stream)
+                && (s.routing.record || s.routing.stream || s.advanced.monitoring.is_enabled())
         })
         .map(|s| {
             let device_id = s.wasapi_device().expect("filtered above").device_id();
@@ -22387,6 +22692,94 @@ type = {{ kind = "ui_panel", entry_point = "plugin.wasm" }}
     }
 
     // ── Multi-track audio routing, Phase 2 GUI (issue #154) ───────────
+
+    #[test]
+    fn advanced_audio_undo_redo_and_restore_keep_clamped_values() {
+        let mut app = RivuletApp::default();
+        app.audio_sources
+            .push(AudioSource::application("Game", "pid:7"));
+        let id = app.audio_sources[0].id;
+        let original_filters = app.audio_sources[0].filters.clone();
+        app.audio_mixer_needs_sync = true;
+        app.sync_audio_routing();
+
+        app.apply_audio_advanced_edit(
+            id,
+            AudioAdvanced {
+                sync_offset_ms: 500,
+                monitoring: AudioMonitoring::MonitorAndOutput,
+                monitoring_device: None,
+                pan: 2.0,
+            },
+            original_filters.clone(),
+            true,
+        );
+        assert_eq!(app.audio_sources[0].advanced.pan, 1.0);
+        assert_eq!(app.engine.audio_sources()[0].advanced.pan, 1.0);
+
+        let mut reordered = original_filters.clone();
+        reordered.add_filter(AudioFilterKind::NoiseGate);
+        reordered.add_filter(AudioFilterKind::Gain);
+        reordered.move_filter_up(AudioFilterKind::Gain);
+        let advanced = app.audio_sources[0].advanced.clone();
+        app.apply_audio_advanced_edit(id, advanced, reordered.clone(), true);
+        assert_eq!(
+            app.engine.audio_sources()[0].filters.effective_order()[0].kind,
+            AudioFilterKind::Gain
+        );
+
+        assert!(app.undo_audio_advanced(id));
+        assert_eq!(app.audio_sources[0].filters, original_filters);
+        assert_eq!(app.engine.audio_sources()[0].filters, original_filters);
+        assert!(app.redo_audio_advanced(id));
+        assert_eq!(app.audio_sources[0].filters, reordered);
+
+        let mut storage = MemoryStorage::default();
+        eframe::App::save(&mut app, &mut storage);
+        let restored = RivuletApp::restore_from_storage(Some(&storage)).expect("restore");
+        let restored_source = restored
+            .audio_sources
+            .iter()
+            .find(|source| source.id == id)
+            .expect("source survives restore");
+        assert_eq!(restored_source.advanced.sync_offset_ms, 500);
+        assert_eq!(
+            restored_source.advanced.monitoring,
+            AudioMonitoring::MonitorAndOutput
+        );
+        assert_eq!(
+            restored_source.filters.effective_order()[0].kind,
+            AudioFilterKind::Gain
+        );
+    }
+
+    #[test]
+    fn routed_targets_include_sources_with_monitoring_only() {
+        let application = AudioSource::application("Game", "pid:99")
+            .with_routing(AudioRouting {
+                record: false,
+                stream: false,
+            })
+            .with_advanced(AudioAdvanced {
+                monitoring: AudioMonitoring::MonitorOnly,
+                ..AudioAdvanced::default()
+            });
+        let targets = routed_application_targets(&[application]);
+        assert_eq!(targets.len(), 1);
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+        {
+            let device = AudioSource::input_device("Mic", "wasapi-in:endpoint")
+                .with_routing(AudioRouting {
+                    record: false,
+                    stream: false,
+                })
+                .with_advanced(AudioAdvanced {
+                    monitoring: AudioMonitoring::MonitorOnly,
+                    ..AudioAdvanced::default()
+                });
+            assert_eq!(routed_device_targets(&[device]).len(), 1);
+        }
+    }
 
     // ── Per-track audio model GUI (issue #242 slice 4) ─────────────
 

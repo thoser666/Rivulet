@@ -389,11 +389,14 @@ pub use color_source::ColorSource;
 pub mod media_source;
 pub use media_source::{MediaSource, MediaType, PlaybackMode};
 
+mod audio_monitor;
 pub mod audio_source;
 pub use audio_source::{
-    device_target, migrate_routing_to_tracks, AudioBus, AudioFilterConfig, AudioRouting,
+    device_target, migrate_routing_to_tracks, pan_balance_gains, AudioAdvanced, AudioBus,
+    AudioFilterConfig, AudioFilterEntry, AudioFilterKind, AudioMonitoring, AudioRouting,
     AudioRoutingConfig, AudioSource, AudioSourceKind, AudioTrackConfig, AudioTrackConfigError,
-    DeviceTarget, AUDIO_TRACK_MAX, AUDIO_TRACK_SCHEMA_VERSION,
+    DeviceTarget, AUDIO_SYNC_OFFSET_MAX_MS, AUDIO_SYNC_OFFSET_MIN_MS, AUDIO_TRACK_MAX,
+    AUDIO_TRACK_SCHEMA_VERSION,
 };
 
 /// Browser sources: backend trait, frames, input events, synthetic reference backend.
@@ -460,6 +463,14 @@ pub struct RivuletEngine {
     /// The per-source `volume` elements of the running session (live
     /// volume/mute updates). Mirrors `audio_source_appsrcs`.
     audio_source_volumes: Vec<(Uuid, gst::Element)>,
+    /// Local monitoring playback pipelines (issue #486), one per source.
+    audio_monitoring: Vec<(Uuid, audio_monitor::AudioMonitorOutput)>,
+    /// Last monitoring start/playback error per source; cleared when the
+    /// monitoring config changes or a new start succeeds.
+    audio_monitoring_errors: Vec<(Uuid, String)>,
+    /// Capture-boundary sync-offset state per source (delay queue or leading
+    /// trim budget), so an offset is applied exactly once.
+    audio_sync: HashMap<Uuid, AudioSyncState>,
     is_recording: bool,
     /// Set when the GStreamer pipeline could not be constructed or started
     /// (parse failure or failure to enter Playing). Prevents the per-frame
@@ -537,6 +548,19 @@ pub struct RivuletEngine {
     /// `start_streaming`); video PTS are stamped as
     /// `clock.now_ns() - session_clock_base_ns`.
     session_clock_base_ns: Option<u64>,
+}
+
+/// Capture-boundary sync-offset state for one routed source.
+#[derive(Default)]
+struct AudioSyncState {
+    /// Frames held for a positive (delayed) offset.
+    pending: std::collections::VecDeque<AudioFrame>,
+    /// Total duration of the frames in `pending`, in microseconds.
+    pending_us: u64,
+    /// Remaining leading audio to trim for a negative (advanced) offset.
+    trim_us: u64,
+    /// Whether the one-time trim budget was initialized for this stream.
+    trim_started: bool,
 }
 
 /// GStreamer objects and per-session state detached from the engine when a
@@ -631,6 +655,9 @@ impl Default for RivuletEngine {
             audio_track_volumes: Vec::new(),
             audio_source_appsrcs: Vec::new(),
             audio_source_volumes: Vec::new(),
+            audio_monitoring: Vec::new(),
+            audio_monitoring_errors: Vec::new(),
+            audio_sync: HashMap::new(),
             is_recording: false,
             pipeline_build_failed: false,
             output_path: None,
@@ -1710,11 +1737,28 @@ impl RivuletEngine {
         } else {
             format!("! {filter_chain} ! audioconvert ! audioresample ")
         };
+        let advanced = source.advanced.clone().sanitized();
+        let pan_segment = if advanced.pan.abs() >= 0.001 {
+            if gst::ElementFactory::find("audiopanorama").is_some() {
+                format!(
+                    "! audiopanorama method=simple panorama={:.3} ! audioconvert ! audioresample ",
+                    advanced.pan
+                )
+            } else {
+                tracing::warn!(
+                    source = %source.name,
+                    "audio pan skipped: GStreamer element audiopanorama not installed"
+                );
+                String::new()
+            }
+        } else {
+            String::new()
+        };
         let vol = source.effective_volume();
         format!(
             "appsrc name={appsrc_name} format=time is-live=true do-timestamp=true \
              ! volume name={appsrc_name}_vol volume={vol:.4} ! audioconvert ! audioresample {filter_segment}\
-             ! audioconvert ! audioresample "
+             {pan_segment}! audioconvert ! audioresample "
         )
     }
 
@@ -1762,7 +1806,7 @@ impl RivuletEngine {
     fn track_member_sources(&self, bus: u8) -> Vec<&AudioSource> {
         self.audio_sources
             .iter()
-            .filter(|s| s.track_members.contains(&bus))
+            .filter(|s| s.track_members.contains(&bus) && !s.is_monitoring_only())
             .collect()
     }
 
@@ -1881,12 +1925,12 @@ impl RivuletEngine {
         let record_sources: Vec<&AudioSource> = self
             .audio_sources
             .iter()
-            .filter(|s| s.routing.record)
+            .filter(|s| s.routing.record && !s.is_monitoring_only())
             .collect();
         let stream_sources: Vec<&AudioSource> = self
             .audio_sources
             .iter()
-            .filter(|s| s.routing.stream)
+            .filter(|s| s.routing.stream && !s.is_monitoring_only())
             .collect();
         let mut s = String::new();
         if flv {
@@ -1937,7 +1981,7 @@ impl RivuletEngine {
         for (i, source) in self
             .audio_sources
             .iter()
-            .filter(|src| src.routing.record)
+            .filter(|src| src.routing.record && !src.is_monitoring_only())
             .enumerate()
         {
             s.push_str(&self.routed_source_head(source, &format!("audio_src_rec_{i}")));
@@ -1947,7 +1991,7 @@ impl RivuletEngine {
         let stream_sources: Vec<&AudioSource> = self
             .audio_sources
             .iter()
-            .filter(|src| src.routing.stream)
+            .filter(|src| src.routing.stream && !src.is_monitoring_only())
             .collect();
         match stream_sources.len() {
             0 => {}
@@ -1993,7 +2037,7 @@ impl RivuletEngine {
             let stream_sources: Vec<&AudioSource> = self
                 .audio_sources
                 .iter()
-                .filter(|s| s.routing.stream)
+                .filter(|s| s.routing.stream && !s.is_monitoring_only())
                 .collect();
             if stream_sources.len() == 1 {
                 names.push((stream_sources[0].id, "audio_src".to_string()));
@@ -2006,7 +2050,7 @@ impl RivuletEngine {
             for (i, source) in self
                 .audio_sources
                 .iter()
-                .filter(|s| s.routing.record)
+                .filter(|s| s.routing.record && !s.is_monitoring_only())
                 .enumerate()
             {
                 names.push((source.id, format!("audio_src_rec_{i}")));
@@ -2749,15 +2793,22 @@ impl RivuletEngine {
     /// behavior. Sources without an id get one assigned. Must be called
     /// before recording starts.
     pub fn set_audio_sources(&mut self, sources: Vec<AudioSource>) {
-        let sources = sources
+        let sources: Vec<AudioSource> = sources
             .into_iter()
             .map(|mut s| {
                 if s.id.is_nil() {
                     s.id = Uuid::new_v4();
                 }
+                s.advanced = s.advanced.sanitized();
                 s
             })
             .collect();
+        let live_ids: Vec<Uuid> = sources.iter().map(|s| s.id).collect();
+        self.audio_monitoring
+            .retain(|(id, _)| live_ids.contains(id));
+        self.audio_monitoring_errors
+            .retain(|(id, _)| live_ids.contains(id));
+        self.audio_sync.retain(|id, _| live_ids.contains(id));
         self.audio_sources = sources;
     }
 
@@ -2794,7 +2845,15 @@ impl RivuletEngine {
     pub fn remove_audio_source(&mut self, id: Uuid) -> bool {
         let before = self.audio_sources.len();
         self.audio_sources.retain(|s| s.id != id);
-        self.audio_sources.len() != before
+        let removed = self.audio_sources.len() != before;
+        if removed {
+            self.stop_audio_monitoring(id);
+            self.audio_monitoring_errors
+                .retain(|(owner, _)| *owner != id);
+            self.audio_sync.remove(&id);
+            self.audio_source_volumes.retain(|(owner, _)| *owner != id);
+        }
+        removed
     }
 
     /// Set the volume of one source. Returns false when the id is unknown.
@@ -2835,6 +2894,150 @@ impl RivuletEngine {
         };
         source.filters = filters;
         true
+    }
+
+    /// Set the advanced properties (sync offset, monitoring, pan) of one
+    /// source (issue #486). Values are sanitized; a changed monitoring mode or
+    /// device stops the current monitor and clears its error so the next sync
+    /// starts the new output. Returns false when the id is unknown.
+    pub fn set_audio_source_advanced(&mut self, id: Uuid, advanced: AudioAdvanced) -> bool {
+        let advanced = advanced.sanitized();
+        let Some(source) = self.audio_sources.iter_mut().find(|s| s.id == id) else {
+            return false;
+        };
+        let monitor_changed = source.advanced.monitoring != advanced.monitoring
+            || source.advanced.monitoring_device != advanced.monitoring_device;
+        source.advanced = advanced;
+        if monitor_changed {
+            self.stop_audio_monitoring(id);
+            self.audio_monitoring_errors
+                .retain(|(owner, _)| *owner != id);
+        }
+        true
+    }
+
+    /// Start local monitoring playback for one source (issue #486).
+    ///
+    /// Returns an error (and keeps monitoring off) when monitoring is disabled,
+    /// the source is unknown, the selected device is unsupported/missing, or
+    /// the output cannot start. The error is also kept in
+    /// [`Self::audio_monitoring_error`] for the GUI status line.
+    pub fn start_audio_monitoring(&mut self, id: Uuid) -> Result<(), String> {
+        let Some(source) = self.audio_sources.iter().find(|s| s.id == id) else {
+            return Err("unknown audio source".to_string());
+        };
+        if !source.advanced.monitoring.is_enabled() {
+            return Err("monitoring is off for this source".to_string());
+        }
+        if self.audio_monitoring.iter().any(|(owner, _)| *owner == id) {
+            return Ok(());
+        }
+        self.audio_monitoring_errors
+            .retain(|(owner, _)| *owner != id);
+        match audio_monitor::AudioMonitorOutput::start(source.advanced.monitoring_device.as_deref())
+        {
+            Ok(output) => {
+                self.audio_monitoring.push((id, output));
+                Ok(())
+            }
+            Err(error) => {
+                let message = error.to_string();
+                self.audio_monitoring_errors.push((id, message.clone()));
+                Err(message)
+            }
+        }
+    }
+
+    /// Stop local monitoring playback for one source.
+    pub fn stop_audio_monitoring(&mut self, id: Uuid) {
+        if let Some(position) = self
+            .audio_monitoring
+            .iter()
+            .position(|(owner, _)| *owner == id)
+        {
+            let (_, mut output) = self.audio_monitoring.remove(position);
+            output.stop();
+        }
+    }
+
+    /// Whether local monitoring is active for `id`.
+    pub fn audio_monitoring_active(&self, id: Uuid) -> bool {
+        self.audio_monitoring
+            .iter()
+            .find(|(owner, _)| *owner == id)
+            .is_some_and(|(_, output)| output.is_running())
+    }
+
+    /// The last monitoring error for `id`, if any.
+    pub fn audio_monitoring_error(&self, id: Uuid) -> Option<&str> {
+        self.audio_monitoring_errors
+            .iter()
+            .find(|(owner, _)| *owner == id)
+            .map(|(_, message)| message.as_str())
+    }
+
+    /// Apply the sync offset of one source at the capture boundary.
+    ///
+    /// Positive offsets hold the newest frames so audio plays later; negative
+    /// offsets trim leading audio once. Zero bypasses and clears the state, so
+    /// the offset is never applied twice (the pipeline carries no delay
+    /// element).
+    fn next_sync_frames(
+        &mut self,
+        id: Uuid,
+        advanced: &AudioAdvanced,
+        frame: &AudioFrame,
+    ) -> Vec<AudioFrame> {
+        let offset_ms = advanced.clone().sanitized().sync_offset_ms;
+        let frame_us = frame_duration_us(frame);
+        if offset_ms == 0 {
+            self.audio_sync.remove(&id);
+            return vec![frame.clone()];
+        }
+        let state = self.audio_sync.entry(id).or_default();
+        if offset_ms > 0 {
+            state.trim_started = false;
+            state.trim_us = 0;
+            state.pending.push_back(frame.clone());
+            state.pending_us = state.pending_us.saturating_add(frame_us);
+            let delay_us = offset_ms as u64 * 1000;
+            let mut out = Vec::new();
+            while state.pending_us > delay_us {
+                let Some(next) = state.pending.pop_front() else {
+                    break;
+                };
+                state.pending_us = state.pending_us.saturating_sub(frame_duration_us(&next));
+                out.push(next);
+            }
+            out
+        } else {
+            state.pending.clear();
+            state.pending_us = 0;
+            if !state.trim_started {
+                state.trim_started = true;
+                state.trim_us = (-offset_ms) as u64 * 1000;
+            }
+            if state.trim_us >= frame_us {
+                state.trim_us -= frame_us;
+                return Vec::new();
+            }
+            if state.trim_us > 0 {
+                let channels = frame.channels.max(1) as usize;
+                let rate = frame.sample_rate.max(1) as u64;
+                let frames_to_skip = ((state.trim_us as u128 * rate as u128) / 1_000_000) as usize;
+                state.trim_us = 0;
+                let skip = frames_to_skip * channels;
+                if skip >= frame.data.len() {
+                    return Vec::new();
+                }
+                return vec![AudioFrame::new(
+                    frame.data[skip..].to_vec(),
+                    frame.sample_rate,
+                    frame.channels,
+                )];
+            }
+            vec![frame.clone()]
+        }
     }
 
     /// Apply a live gain/mute change of one bus to the running pipeline.
@@ -2930,16 +3133,34 @@ impl RivuletEngine {
         if !self.audio_enabled || frame.data.is_empty() {
             return Ok(false);
         }
-        if self.pipeline.is_none() {
+        let has_monitor = self.audio_monitoring.iter().any(|(owner, _)| *owner == id);
+        if self.pipeline.is_none() && !has_monitor {
             anyhow::bail!("Pipeline is not running");
         }
-        if self.audio_source_appsrcs.is_empty() {
+        let Some(source) = self.audio_sources.iter().find(|s| s.id == id).cloned() else {
             return Ok(false);
-        }
+        };
+        let frames = self.next_sync_frames(id, &source.advanced, frame);
         let mut delivered = false;
-        for (owner, appsrc) in &self.audio_source_appsrcs {
-            if *owner == id && push_pcm_buffer(appsrc, frame).is_ok() {
-                delivered = true;
+        for frame in &frames {
+            let mut monitor_error: Option<String> = None;
+            if let Some((_, output)) = self.audio_monitoring.iter().find(|(owner, _)| *owner == id)
+            {
+                match output.push_frame(frame) {
+                    Ok(()) => delivered = true,
+                    Err(error) => monitor_error = Some(error.to_string()),
+                }
+            }
+            if let Some(message) = monitor_error {
+                self.stop_audio_monitoring(id);
+                self.audio_monitoring_errors
+                    .retain(|(owner, _)| *owner != id);
+                self.audio_monitoring_errors.push((id, message));
+            }
+            for (owner, appsrc) in &self.audio_source_appsrcs {
+                if *owner == id && push_pcm_buffer(appsrc, frame).is_ok() {
+                    delivered = true;
+                }
             }
         }
         Ok(delivered)
@@ -2952,7 +3173,11 @@ impl RivuletEngine {
         if !self.audio_enabled || self.audio_sources.is_empty() {
             return None;
         }
-        if !self.audio_sources.iter().any(|s| s.routing.record) {
+        if !self
+            .audio_sources
+            .iter()
+            .any(|s| s.routing.record && !s.is_monitoring_only())
+        {
             Some(
                 "Audio is enabled but no source is routed to the recording output; the recording will have no audio tracks.",
             )
@@ -3168,6 +3393,8 @@ impl RivuletEngine {
     /// appsrcs) from the engine and resets the recording state so the engine
     /// is immediately ready for the next session.
     fn detach_stopped_session(&mut self) -> StoppedParts {
+        // Buffered sync-offset frames belong to the stopped session.
+        self.audio_sync.clear();
         // Capture the output path and container before the recording state is
         // torn down, so auto-remux can run on the finished file (issue #71).
         let parts = StoppedParts {
@@ -3603,6 +3830,13 @@ pub(crate) fn stamped_video_pts(
         .into_iter()
         .flatten()
         .collect()
+}
+
+/// Duration of one PCM frame in microseconds (rounded up to at least 1 us).
+fn frame_duration_us(frame: &AudioFrame) -> u64 {
+    let rate = u64::from(frame.sample_rate.max(1));
+    let frames = frame.frame_len() as u64;
+    ((frames * 1_000_000) / rate).max(1)
 }
 
 fn push_pcm_buffer(appsrc: &gst_app::AppSrc, frame: &AudioFrame) -> anyhow::Result<()> {
@@ -5836,6 +6070,132 @@ mod tests {
         engine.set_audio_sources(batch);
         assert!(!engine.audio_sources()[0].id.is_nil());
         assert_eq!(engine.audio_sources().len(), 1);
+    }
+
+    #[test]
+    fn advanced_audio_api_sanitizes_and_rejects_unknown_ids() {
+        let mut engine = RivuletEngine::default();
+        let id = engine.add_audio_source(AudioSource::application("Game", "pid:42"));
+        let advanced = AudioAdvanced {
+            sync_offset_ms: 99_999,
+            monitoring: AudioMonitoring::MonitorAndOutput,
+            monitoring_device: Some("   ".to_owned()),
+            pan: -4.0,
+        };
+        assert!(engine.set_audio_source_advanced(id, advanced));
+        let stored = engine
+            .audio_sources()
+            .iter()
+            .find(|source| source.id == id)
+            .expect("source exists");
+        assert_eq!(stored.advanced.sync_offset_ms, AUDIO_SYNC_OFFSET_MAX_MS);
+        assert_eq!(
+            stored.advanced.monitoring,
+            AudioMonitoring::MonitorAndOutput
+        );
+        assert_eq!(stored.advanced.monitoring_device, None);
+        assert_eq!(stored.advanced.pan, -1.0);
+        assert!(!engine.set_audio_source_advanced(Uuid::new_v4(), AudioAdvanced::default()));
+    }
+
+    #[test]
+    fn monitoring_off_reports_an_error_and_stays_off() {
+        let mut engine = RivuletEngine::default();
+        let id = engine.add_audio_source(AudioSource::application("Game", "pid:42"));
+        let error = engine
+            .start_audio_monitoring(id)
+            .expect_err("monitoring off must not start a monitor");
+        assert!(error.contains("monitoring is off"));
+        assert!(!engine.audio_monitoring_active(id));
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    #[test]
+    fn monitoring_to_a_missing_device_reports_an_error_and_stays_off() {
+        let mut engine = RivuletEngine::default();
+        let device = if cfg!(target_os = "windows") {
+            "wasapi-out:"
+        } else {
+            "pw-mon:0"
+        };
+        let id = engine.add_audio_source(AudioSource::application("Game", "pid:42").with_advanced(
+            AudioAdvanced {
+                monitoring: AudioMonitoring::MonitorAndOutput,
+                monitoring_device: Some(device.to_owned()),
+                ..AudioAdvanced::default()
+            },
+        ));
+        let error = engine
+            .start_audio_monitoring(id)
+            .expect_err("a missing device must fail");
+        assert!(!engine.audio_monitoring_active(id), "monitoring stays off");
+        assert_eq!(engine.audio_monitoring_error(id), Some(error.as_str()));
+        // Changing the monitoring config clears the old error.
+        assert!(engine.set_audio_source_advanced(id, AudioAdvanced::default()));
+        assert_eq!(engine.audio_monitoring_error(id), None);
+    }
+
+    #[test]
+    fn routed_pipeline_applies_pan_and_omits_monitor_only_sources() {
+        let _ = gst::init();
+        let mut engine = RivuletEngine::default();
+        engine.set_audio_enabled(true);
+        let panned = AudioSource::application("Game", "pid:42")
+            .with_routing(AudioRouting::RECORD_ONLY)
+            .with_advanced(AudioAdvanced {
+                pan: -1.0,
+                ..AudioAdvanced::default()
+            });
+        let monitored = AudioSource::input_device("Mic", "default_input")
+            .with_routing(AudioRouting::BOTH)
+            .with_advanced(AudioAdvanced {
+                monitoring: AudioMonitoring::MonitorOnly,
+                ..AudioAdvanced::default()
+            });
+        engine.set_audio_sources(vec![panned, monitored]);
+        let pipeline = engine.build_recording_pipeline_str("/tmp/pan.mp4");
+        assert!(
+            pipeline.contains("audiopanorama method=simple panorama=-1.000"),
+            "{pipeline}"
+        );
+        assert!(pipeline.contains("audio_src_rec_0"), "{pipeline}");
+        assert!(
+            !pipeline.contains("audio_src_rec_1"),
+            "monitor-only source must not feed the recording: {pipeline}"
+        );
+        assert_eq!(engine.audio_source_appsrc_names(false).len(), 1);
+        gst::parse::launch(&pipeline).expect("panned routed pipeline parses");
+    }
+
+    #[test]
+    fn sync_offset_delays_and_trims_at_capture_boundary() {
+        let mut engine = RivuletEngine::default();
+        engine.set_audio_enabled(true);
+        let id = Uuid::new_v4();
+        let source = AudioSource::application("Game", "pid:42")
+            .with_id(id)
+            .with_advanced(AudioAdvanced {
+                sync_offset_ms: 50,
+                ..AudioAdvanced::default()
+            });
+        engine.set_audio_sources(vec![source]);
+        let frame = AudioFrame::new(vec![0.1; 480], 48_000, 2); // 5 ms stereo
+        for _ in 0..10 {
+            let advanced = engine.audio_sources[0].advanced.clone();
+            assert!(engine.next_sync_frames(id, &advanced, &frame).is_empty());
+        }
+        let advanced = engine.audio_sources[0].advanced.clone();
+        assert_eq!(engine.next_sync_frames(id, &advanced, &frame).len(), 1);
+
+        // Negative offset trims leading audio once.
+        engine.audio_sync.clear();
+        let advanced = AudioAdvanced {
+            sync_offset_ms: -10,
+            ..AudioAdvanced::default()
+        };
+        assert!(engine.next_sync_frames(id, &advanced, &frame).is_empty());
+        assert!(engine.next_sync_frames(id, &advanced, &frame).is_empty());
+        assert_eq!(engine.next_sync_frames(id, &advanced, &frame).len(), 1);
     }
 
     #[test]

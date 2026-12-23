@@ -134,6 +134,14 @@ pub enum ObsImportNote {
         /// The group whose membership closed the cycle.
         name: String,
     },
+    /// An OBS source carries audio properties (`sync`, `monitoring_type`,
+    /// `balance`) that the scene import has no audio-source record for.
+    AudioPropertiesNotCarried {
+        /// The OBS source name.
+        source: String,
+        /// The settings keys that were present (`sync`, `monitoring_type`, `balance`).
+        fields: Vec<String>,
+    },
     /// The collection's global transition has no Rivulet counterpart.
     TransitionNotCarried {
         /// The OBS transition name (`Fade`, `Cut`, ...).
@@ -162,6 +170,7 @@ impl ObsImportNote {
             Self::SceneOrderDerived => "obs_check_hint_check_order",
             Self::ActiveSceneUnknown { .. } => "obs_check_hint_pick_scene",
             Self::DanglingGroup { .. } | Self::GroupCycle { .. } => "obs_check_hint_check_groups",
+            Self::AudioPropertiesNotCarried { .. } => "obs_check_hint_check_audio",
             Self::TransitionNotCarried { .. } => "obs_check_hint_set_transition",
         }
     }
@@ -202,6 +211,10 @@ impl ObsImportNote {
             Self::GroupCycle { name } => {
                 format!("group {name:?} contains itself; the nesting stops there")
             }
+            Self::AudioPropertiesNotCarried { source, fields } => format!(
+                "{source:?}: OBS audio settings {} are not carried; set sync offset, monitoring and pan in the Mixer's Advanced audio dialog",
+                fields.join(", ")
+            ),
             Self::TransitionNotCarried {
                 name,
                 duration_ms,
@@ -809,6 +822,13 @@ struct RawSettings {
     input_file: Option<String>,
     #[serde(default)]
     text: Option<String>,
+    /// OBS per-source audio properties (issue #486); reported as not carried.
+    #[serde(default)]
+    sync: Option<f32>,
+    #[serde(default)]
+    monitoring_type: Option<i64>,
+    #[serde(default)]
+    balance: Option<f32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1169,6 +1189,13 @@ fn build(raw: RawCollection) -> ObsImport {
                 field: field.to_string(),
             });
         }
+        let audio_fields = audio_property_fields(&raw_source.settings);
+        if !audio_fields.is_empty() {
+            report.notes.push(ObsImportNote::AudioPropertiesNotCarried {
+                source: raw_source.name.clone(),
+                fields: audio_fields,
+            });
+        }
         let mut source = Source::new(raw_source.name.clone(), kind);
         if let Some(device) = device_id(&raw_source.settings) {
             source.device_id = device;
@@ -1261,6 +1288,21 @@ fn build(raw: RawCollection) -> ObsImport {
         sources,
         report,
     }
+}
+
+/// OBS audio properties present on a source's settings, in stable order.
+fn audio_property_fields(settings: &RawSettings) -> Vec<String> {
+    let mut fields = Vec::new();
+    if settings.sync.is_some() {
+        fields.push("sync".to_string());
+    }
+    if settings.monitoring_type.is_some() {
+        fields.push("monitoring_type".to_string());
+    }
+    if settings.balance.is_some() {
+        fields.push("balance".to_string());
+    }
+    fields
 }
 
 /// The first payload setting a mapped source carries, if any.
@@ -1424,6 +1466,14 @@ mod obs_checklist_tests {
                 source: "Overlay".to_string(),
                 field: "url".to_string(),
             },
+            ObsImportNote::AudioPropertiesNotCarried {
+                source: "Mic".to_string(),
+                fields: vec![
+                    "sync".to_string(),
+                    "monitoring_type".to_string(),
+                    "balance".to_string(),
+                ],
+            },
             ObsImportNote::CanvasRescaled {
                 from_width: 2560,
                 from_height: 1440,
@@ -1483,6 +1533,49 @@ mod obs_checklist_tests {
             assert_eq!(rows[index].0, note.checklist_hint());
             assert_eq!(rows[index].1, note.describe());
         }
+    }
+
+    #[test]
+    fn obs_audio_properties_are_reported_as_not_carried() {
+        let json = r#"{
+            "name": "Audio",
+            "scene_order": [{"name": "Scene"}],
+            "sources": [
+                {"id": "scene", "name": "Scene", "settings": {"items": [{"name": "Mic"}, {"name": "Game"}]}},
+                {
+                    "id": "wasapi_input_capture",
+                    "name": "Mic",
+                    "settings": {"device_id": "default", "sync": -0.05, "monitoring_type": 1, "balance": 0.25}
+                },
+                {"id": "wasapi_process_output_capture", "name": "Game", "settings": {"device_id": "pid:42"}}
+            ]
+        }"#;
+        let import = import_collection(json).expect("collection imports");
+        let audio_notes: Vec<&ObsImportNote> = import
+            .report
+            .notes
+            .iter()
+            .filter(|note| matches!(note, ObsImportNote::AudioPropertiesNotCarried { .. }))
+            .collect();
+        assert_eq!(
+            audio_notes.len(),
+            1,
+            "only the source carrying audio fields"
+        );
+        match audio_notes[0] {
+            ObsImportNote::AudioPropertiesNotCarried { source, fields } => {
+                assert_eq!(source, "Mic");
+                assert_eq!(fields, &["sync", "monitoring_type", "balance"]);
+            }
+            other => panic!("unexpected note: {other:?}"),
+        }
+        assert!(audio_notes[0]
+            .describe()
+            .contains("sync, monitoring_type, balance"));
+        assert_eq!(
+            audio_notes[0].checklist_hint(),
+            "obs_check_hint_check_audio"
+        );
     }
 
     #[test]
