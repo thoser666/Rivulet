@@ -6,7 +6,10 @@
   `SCOOP_BUCKET_TOKEN_EXPIRES_AT` entered the 14-day warning window and the
   scheduled job exited 1. It now requests `issues: write` for the issue
   create/close reconciliation, and reminder-issue failures warn without
-  failing the token probe. The pinning test pins the permission.
+  failing the token probe. When the recorded expiry date is already in the
+  past, the reminder title, body and step summary say how many days ago it
+  passed instead of showing negative days left. The pinning test pins the
+  permission and the overdue wording.
 - feat(onboarding): **guided Gaming setup assistant (#495).** An empty collection
   offers a skippable in-app assistant (also opened from **Set up Gaming scene**
   in the Scenes view) that walks through game/screen capture, webcam and audio,

@@ -5278,6 +5278,12 @@ fn pat_expiry_guard_watches_the_scoop_bucket_token() {
         guard.contains("issues: write"),
         "the PAT expiry guard needs issues: write to create and close the pat-rotation reminder issue"
     );
+    assert!(
+        guard.contains("if (( days < 0 )); then")
+            && guard.contains("recorded expiry $EXPIRES_AT passed $overdue $unit ago")
+            && guard.contains("SCOOP_BUCKET_TOKEN expiry date passed $EXPIRES_AT"),
+        "an already-passed recorded expiry must use past-tense title, body and summary instead of negative days left"
+    );
     // The rotation duty must stay documented where the token was introduced.
     let spec = read("docs/winget-pkgs-submission.md");
     assert!(
