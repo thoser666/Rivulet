@@ -30,6 +30,7 @@ on:
 
 permissions:
   contents: read
+  issues: write
 
 concurrency:
   group: pat-expiry-guard
@@ -95,12 +96,28 @@ jobs:
           status="valid; bucket readable"
           remind=false
           days=""
+          title=""
+          detail=""
           if [[ -n "$EXPIRES_AT" ]]; then
             if exp_epoch="$(date -u -d "$EXPIRES_AT" +%s 2>/dev/null)"; then
               days=$(( (exp_epoch - $(date -u +%s)) / 86400 ))
-              status="$status; expires $EXPIRES_AT ($days days left)"
-              if (( days <= WARN_DAYS )); then
+              if (( days < 0 )); then
+                overdue=$(( -days ))
+                unit="days"
+                if (( overdue == 1 )); then
+                  unit="day"
+                fi
+                status="$status; recorded expiry $EXPIRES_AT passed $overdue $unit ago"
+                title="SCOOP_BUCKET_TOKEN expiry date passed $EXPIRES_AT — rotate the PAT"
+                detail="The daily PAT expiry guard found that the recorded expiry $EXPIRES_AT passed $overdue $unit ago. The live token probes are still green."
                 remind=true
+              else
+                status="$status; expires $EXPIRES_AT ($days days left)"
+                title="SCOOP_BUCKET_TOKEN expires in $days days — rotate the PAT"
+                detail="The daily PAT expiry guard measured $days days until the recorded expiry. The live token probes are still green — this is the advance warning."
+                if (( days <= WARN_DAYS )); then
+                  remind=true
+                fi
               fi
             else
               status="$status; SCOOP_BUCKET_TOKEN_EXPIRES_AT='$EXPIRES_AT' is not a parseable date (use YYYY-MM-DD)"
@@ -117,13 +134,17 @@ jobs:
             --state open --json number,title \
             --jq '[.[] | select(.title | contains("SCOOP_BUCKET_TOKEN"))][0].number // empty' || true)"
           if [[ "$remind" == "true" && -z "$existing" ]]; then
-            gh issue create --repo "$OWNER_REPO" \
-              --title "SCOOP_BUCKET_TOKEN expires in $days days — rotate the PAT" \
+            if ! gh issue create --repo "$OWNER_REPO" \
+              --title "$title" \
               --label pat-rotation \
-              --body "The daily PAT expiry guard measured $days days until the recorded expiry. Rotate: create a fresh fine-grained PAT (Contents: Read and write on thoser666/scoop-bucket), run \`gh secret set SCOOP_BUCKET_TOKEN --repo thoser666/Rivulet\`, then update the repo variable \`SCOOP_BUCKET_TOKEN_EXPIRES_AT\` to the new expiry date. The live token probes are still green — this is the advance warning."
+              --body "$detail Rotate: create a fresh fine-grained PAT (Contents: Read and write on thoser666/scoop-bucket), run \`gh secret set SCOOP_BUCKET_TOKEN --repo thoser666/Rivulet\`, then update the repo variable \`SCOOP_BUCKET_TOKEN_EXPIRES_AT\` to the new expiry date."; then
+              echo "::warning::Could not open the pat-rotation reminder issue; the token probes are still green."
+            fi
           elif [[ "$remind" == "false" && -n "$existing" ]]; then
-            gh issue close "$existing" --repo "$OWNER_REPO" \
-              --comment 'Token rotated or outside the warning window — closing automatically. The guard re-opens a reminder if the countdown enters the window again.'
+            if ! gh issue close "$existing" --repo "$OWNER_REPO" \
+              --comment 'Token rotated or outside the warning window — closing automatically. The guard re-opens a reminder if the countdown enters the window again.'; then
+              echo "::warning::Could not close the stale pat-rotation reminder issue."
+            fi
           fi
 
           {
