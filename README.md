@@ -571,6 +571,13 @@ The shared master bus for every output is tracked in **M12 – Audio & Mixing** 
       feature workflow lives on the **Assistant tab** (per-feature toggles,
       model choice, overlay folder, test events, gallery) —
       infrastructure in Settings, workflow on the Assistant tab
+- [ ] **Viewer memory (StreamKin-like, draft for review)** — local
+      per-viewer profiles fed by the chat dock, notes and tags, optional
+      AI summaries through local Ollama, a return card in the chat dock,
+      deletion/retention/export controls and its own default-off
+      kill-switch; design draft in
+      [`docs/m10-viewer-memory.md`](docs/m10-viewer-memory.md) (not
+      accepted into M10 yet)
 
 **Goal:** A private, subscription-free, API-free AI chat assistant that runs fully locally — the counter-position to cloud chat bots like StreamChatAI.
 

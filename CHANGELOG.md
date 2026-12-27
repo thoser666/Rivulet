@@ -39,7 +39,8 @@
   M10 assistant: per-viewer profiles fed by the shipped chat dock, notes and
   tags, optional AI summaries through local Ollama, a return card in the chat
   dock, retention/delete/export controls and its own default-off kill-switch.
-  Draft for review only — not accepted into M10 and nothing implemented.
+  The README M10 section and the M10 quality gate link the draft. Draft for
+  review only — not accepted into M10 and nothing implemented.
 - feat(onboarding): **guided Gaming setup assistant (#495).** An empty collection
   offers a skippable in-app assistant (also opened from **Set up Gaming scene**
   in the Scenes view) that walks through game/screen capture, webcam and audio,
