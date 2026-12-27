@@ -34,6 +34,12 @@
   past, the reminder title, body and step summary say how many days ago it
   passed instead of showing negative days left. The pinning test pins the
   permission and the overdue wording.
+- docs(m10): **add a design draft for local viewer memory (StreamKin-like).**
+  New `docs/m10-viewer-memory.md` proposes a local-first viewer CRM for the
+  M10 assistant: per-viewer profiles fed by the shipped chat dock, notes and
+  tags, optional AI summaries through local Ollama, a return card in the chat
+  dock, retention/delete/export controls and its own default-off kill-switch.
+  Draft for review only — not accepted into M10 and nothing implemented.
 - feat(onboarding): **guided Gaming setup assistant (#495).** An empty collection
   offers a skippable in-app assistant (also opened from **Set up Gaming scene**
   in the Scenes view) that walks through game/screen capture, webcam and audio,
