@@ -20,9 +20,9 @@ This work must not weaken streaming reliability or expose credentials.
 ## Work packages
 
 - **P1 – Persistable UI layout:** versioned workspace state, migrations, safe defaults,
-  and no secrets or runtime handles in storage.
+  and no secrets or runtime handles in storage ([#500](https://github.com/thoser666/Rivulet/issues/500)).
 - **P2 – View registry:** stable IDs for built-in and optional views; navigation, Help,
-  and accessibility derive from one registry.
+  and accessibility derive from one registry ([#501](https://github.com/thoser666/Rivulet/issues/501)).
 - **P3 – Declarative UI plugins:** manifest-defined panels, menu items, help pages,
   enable/disable state, and API compatibility checks.
 - **P4 – Permission model:** explicit capabilities for UI, network, filesystem,
