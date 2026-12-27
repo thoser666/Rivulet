@@ -88,7 +88,8 @@
   importer reports `sync`, `monitoring_type` and `balance` as not carried
   (`AudioPropertiesNotCarried`). Existing `audio_routing_v1` configs load
   unchanged (`#[serde(default)]`), EN/DE i18n keys, tests,
-  `docs/m6-audio-routing.md` and API overview updated.
+  `docs/m6-audio-routing.md`, API overview, README and the OBS vision roadmap
+  updated.
 - docs(readme): **the README and OBS vision roadmap now reflect #488 and the
   accepted triage points.** Multi-view is described as delivered (persisted
   scene-grid toggle and scene tiles; click previews in Studio Mode, double
