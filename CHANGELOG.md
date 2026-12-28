@@ -45,6 +45,17 @@
   past, the reminder title, body and step summary say how many days ago it
   passed instead of showing negative days left. The pinning test pins the
   permission and the overdue wording.
+- docs(m10): **add a design draft for local viewer memory (StreamKin-like).**
+  New `docs/m10-viewer-memory.md` proposes a local-first viewer CRM for the
+  M10 assistant: per-viewer profiles fed by the shipped chat dock, notes and
+  tags, optional AI summaries through local Ollama, a return card in the chat
+  dock, retention/delete/export controls and its own default-off kill-switch.
+  The README M10 section and the M10 quality gate link the draft. The README
+  LLM provider abstraction and parity table, and the M10 spec
+  (`docs/m10-ai-creative-studio.md`), now also point to OmniRoute as an
+  optional Ollama alternative ([#515](https://github.com/thoser666/Rivulet/issues/515))
+  and to the viewer-memory draft. Draft for review only — not accepted into
+  M10 and nothing implemented.
 - docs(roadmap): **the OBS 33.0.3 weekly vision review is triaged (#496).**
   Reviewed the five open OBS 33.0.3 candidates and the eight removal and
   deprecation notes. The encoder-profile check, theme-file guidance, file

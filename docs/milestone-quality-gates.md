@@ -643,6 +643,13 @@ Review privacy, control, and failure boundaries:
   the existing Settings round-trip.
   See
   [`docs/m10-ai-creative-studio.md`](m10-ai-creative-studio.md).
+- **Viewer memory (draft for review)** — a proposed local-first viewer CRM
+  (per-viewer profiles, notes/tags, optional local-Ollama summaries, return
+  card, deletion/retention/export controls and its own default-off
+  kill-switch), not accepted into M10 yet; design draft in
+  [`docs/m10-viewer-memory.md`](m10-viewer-memory.md). If accepted, this gate
+  covers its privacy, local-only summary, deletion/retention and
+  kill-switch criteria.
 
 Exit evidence: privacy review, redacted chat transcript, provider failure cases,
 confirmation/permission checks, and a per-platform compliance test matrix

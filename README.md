@@ -533,6 +533,10 @@ The shared master bus for every output is tracked in **M12 – Audio & Mixing** 
   - Ollama (`http://localhost:11434`) as default
   - llama.cpp server / in-process (`llama_cpp2`)
   - OpenAI-compatible endpoints (cloud, optional)
+  - OmniRoute as an optional local gateway/alternative to Ollama
+    ([#515](https://github.com/thoser666/Rivulet/issues/515)) — one
+    OpenAI-compatible endpoint for local and configured upstream providers,
+    with the local-only/cloud-capable disclosure the M10 gate requires
 - [ ] Personas: configurable system prompts per "personality" (TOML)
 - [ ] Custom commands (`!so`, `!song`, `!setup`, ...) — deterministic, no LLM needed
 - [ ] Context/memory: short chat history + streamer info
@@ -572,6 +576,13 @@ The shared master bus for every output is tracked in **M12 – Audio & Mixing** 
       feature workflow lives on the **Assistant tab** (per-feature toggles,
       model choice, overlay folder, test events, gallery) —
       infrastructure in Settings, workflow on the Assistant tab
+- [ ] **Viewer memory (StreamKin-like, draft for review)** — local
+      per-viewer profiles fed by the chat dock, notes and tags, optional
+      AI summaries through local Ollama, a return card in the chat dock,
+      deletion/retention/export controls and its own default-off
+      kill-switch; design draft in
+      [`docs/m10-viewer-memory.md`](docs/m10-viewer-memory.md) (not
+      accepted into M10 yet)
 
 **Goal:** A private, subscription-free, API-free AI chat assistant that runs fully locally — the counter-position to cloud chat bots like StreamChatAI.
 
@@ -659,6 +670,7 @@ then adds declarative plugins before considering sandboxed WASM execution.
 | AI chat assistant | Open (M10) |
 | AI creative studio (Spark-like overlays) | Open (M10, planned: chat-driven local code-gen of browser-source overlays + emote/asset T2I; code-gen spike done — `qwen2.5-coder:7b` default on 8 GB GPUs, see docs/m10-ai-creative-studio.md + scripts/codegen-spike/) |
 | AI off-switches | Open (M10, planned: master switch + per-feature toggles + pause-while-live, default off, see docs/m10-ai-creative-studio.md) |
+| AI provider alternative (OmniRoute) | Open (M10, planned: OmniRoute gateway as an optional local alternative to Ollama — [#515](https://github.com/thoser666/Rivulet/issues/515)) |
 
 > The checklist is verified against the machine-readable OBS catalog
 > [`scripts/obs-features.json`](scripts/obs-features.json) by

@@ -22,6 +22,8 @@ A **local-first "AI Creative Studio"** inside Rivulet, driven by the M10 Assista
 
 Everything runs locally: **Ollama** for the chat brain and code generation, Rivulet's own browser source (on top of `wry`) for rendering, and a local T2I backend for images. Free open-weights models (Apache-2.0) throughout — no API keys, no accounts, no throttles.
 
+**Related M10 work (planned/drafts, not implemented):** [OmniRoute](https://github.com/cheaper-inference/OmniRoute) is tracked as an optional local gateway/alternative to Ollama in [#515](https://github.com/thoser666/Rivulet/issues/515) (OpenAI-compatible `/v1` endpoint, local-only vs cloud-capable routes disclosed before enabling). A local-first viewer-memory draft (StreamKin-like profiles, notes/tags, local-Ollama summaries, return card, retention/deletion, own kill-switch) lives in [`docs/m10-viewer-memory.md`](m10-viewer-memory.md) and is not accepted into M10 yet.
+
 ## Research findings (2026-09-12)
 
 ### 1. What Meld Spark actually does (feature map)
