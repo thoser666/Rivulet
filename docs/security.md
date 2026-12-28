@@ -404,8 +404,9 @@ change. Do not silence the advisory or pin back to the yanked release.
   circumvents fuel consumption defeats the per-call fuel budget the plugin
   sandbox relies on. These minimums are regression-tested against the
   committed lockfile; those advisories are not silenced with an ignore entry.
-- The policy carries **no ignore entry**. One day of history is still worth
-  recording here, because the entry may be proposed again: on 2026-11-17 RustSec
+- The policy carries **one narrow ignore entry** (`RUSTSEC-2026-0724`, recorded
+  below), and no other. One day of history is still worth recording here,
+  because an entry may be proposed again: on 2026-11-17 RustSec
   published `RUSTSEC-2026-0543`, which marks `chrono` unmaintained with "No safe
   upgrade is available". `chrono` was then a direct dependency of `rivulet-core`
   and `rivulet-gui`, so `unmaintained = "workspace"` failed `Cargo Deny` — and
@@ -485,6 +486,36 @@ change. Do not silence the advisory or pin back to the yanked release.
   both lockfiles and the Flatpak offline crate pin, and the pinning guard
   now encodes the 51.0.2 band. The feature set is unchanged and no ignore
   entry was added.
+- On 2026-12-26 the RustSec database published `RUSTSEC-2026-0724` (`zbus`
+  stops reading from the D-Bus connection when a message carries an unknown
+  header field, so any peer that can send a message can cut the program off
+  from the bus). It is patched only in `zbus >= 6.9.0`; `5.19.1` is not covered
+  by the patched range. On Linux the lockfile reached `zbus` through
+  `ashpd 0.13.13` and `xcap 0.9.8`, both of which compiled it into the build.
+  `ashpd` moves to `0.14.3` (which uses `zbus 6.9.0`) and `xcap` to `0.11.0`
+  (which has no `zbus` dependency any more). Both crates declare `ashpd` with
+  `default-features = false, features = ["async-io", "screencast"]`: `xcap`
+  0.11 requires the `async-io` feature and `ashpd` 0.14 stops compiling when
+  both `async-io` and `tokio` are enabled. The portal future is still awaited
+  from the existing tokio runtime through `block_on`; zbus runs its async-io
+  reactor on its own threads. The two ashpd call sites in
+  `rivulet-core/src/pipewire_capture.rs` follow the 0.14 API
+  (`SourceType::MONITOR`, `SourceType::WINDOW`, `CursorMode::HIDDEN`).
+  `field-offset 0.3.6`, yanked and pulled in by `gtk 0.18.2` on the Linux
+  browser path, moves to `0.3.8`; `Cargo.lock`, `fuzz/Cargo.lock` and the
+  Flatpak offline crate pin (`packaging/flatpak/cargo/cargo-sources.json`) move
+  together.
+
+  One vulnerable copy stays in `Cargo.lock`: `zbus 5.19.0` is still resolved for
+  the Linux/BSD `accesskit_unix` tree of `accesskit_winit`, which Cargo locks
+  regardless of target. It is never compiled on any shipped target:
+  `rivulet-gui` enables eframe's `accesskit` feature only on non-Linux targets,
+  where `accesskit_winit` uses `accesskit_macos`/`accesskit_windows` instead, and
+  on Linux the feature is off, so `accesskit_unix`, `atspi` and `zbus 5` are
+  not built at all. `accesskit_unix 0.24.2` (the newest release) still requires
+  `zbus ^5.19`, so no upgrade can remove the entry yet. `deny.toml` and
+  `.cargo/audit.toml` ignore exactly `RUSTSEC-2026-0724`; the entry ends when
+  `accesskit_unix` moves to `zbus 6`.
 - The `zstd` family is removed rather than ignored, because no upgrade can
   reach a fixed release. `RUSTSEC-2026-0391` (`zstd >= 0.14.3`),
   `RUSTSEC-2026-0398` and `RUSTSEC-2026-0403` (`zstd-safe >= 8.2.0`) and
@@ -529,10 +560,11 @@ cargo deny check --all-features
 The CI actions install and run these tools in isolated Ubuntu jobs. The lockfile
 is committed so CI and local audits resolve the same dependency versions.The GUI and capture crates disable unused optional image codecs so the yanked
 
-`core2` crate is not pulled in through AVIF support. No security advisory is
-ignored in the repository at present. If a future audit reports a new
-advisory, upgrade the dependency or document a bounded, reviewed mitigation
-before considering any temporary exception.
+`core2` crate is not pulled in through AVIF support. One security advisory is
+ignored at present: `RUSTSEC-2026-0724` (`zbus 5.19.0`, unreachable on every
+shipped target, see above), in `deny.toml` and `.cargo/audit.toml`. If a future
+audit reports a new advisory, upgrade the dependency or document a bounded,
+reviewed mitigation before considering any temporary exception.
 
 The required Scorecard job runs the CLI and needs no `id-token: write`: only
 `security-events: write` for the SARIF upload sits on it. The OIDC scope lives on

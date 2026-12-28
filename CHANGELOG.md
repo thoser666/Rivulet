@@ -1,5 +1,25 @@
 ## [Unreleased]
 
+- fix(deps): **`zbus` and `field-offset` move to fixed releases, so the
+  `Security` check is green again.** RustSec published `RUSTSEC-2026-0724` on
+  2026-12-26 (`zbus` stops reading from D-Bus on an unknown header field;
+  patched only from `6.9.0`), and `field-offset 0.3.6` was yanked. `ashpd`
+  moves from `0.13.13` to `0.14.3` (uses `zbus 6.9.0`, with
+  `default-features = false, features = ["async-io", "screencast"]` because
+  xcap 0.11 needs ashpd's `async-io` feature and ashpd 0.14 rejects enabling
+  both `async-io` and `tokio`; the portal future is still driven by the
+  existing tokio runtime through `block_on`), `xcap` from `0.9.8`
+  to `0.11.0` (no `zbus` dependency, drops the Linux `drm`/`gbm` tree), and
+  `field-offset` to `0.3.8`. The two ashpd call sites in
+  `rivulet-core/src/pipewire_capture.rs` follow the 0.14 API
+  (`SourceType::MONITOR`/`WINDOW`, `CursorMode::HIDDEN`). `zbus 5.19.0` stays
+  in `Cargo.lock` only behind `accesskit_unix` (Linux/BSD tree of
+  `accesskit_winit`), which is never compiled: `rivulet-gui` enables eframe's
+  `accesskit` feature only on non-Linux targets. `deny.toml` and
+  `.cargo/audit.toml` ignore exactly that one advisory; `docs/security.md`
+  records why and when the entry ends. `Cargo.lock`, `fuzz/Cargo.lock` and
+  the Flatpak offline crate pin
+  (`packaging/flatpak/cargo/cargo-sources.json`) move together.
 - ci(deps): **`softprops/action-gh-release` moves to v3.1.1.** Upstream released
   v3.1.1 while the open PRs were in review, which made the blocking
   `Stale Action Pins (gate)` fail; the workflow pins, generated pin table and
