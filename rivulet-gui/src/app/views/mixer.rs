@@ -32,6 +32,37 @@ impl RivuletApp {
         }
     }
 
+    /// Start or stop local monitoring playback to match the sources' advanced
+    /// monitoring settings (issue #486). Monitoring follows an active session,
+    /// can be started manually before a session, stays off after a failure
+    /// until the monitoring config changes, and stops when the user stops it.
+    pub(crate) fn sync_audio_monitoring(&mut self) {
+        let session_active = self.engine.is_recording() || self.engine.is_streaming();
+        let wanted_sources: Vec<AudioSource> = self.audio_sources.clone();
+        for source in &wanted_sources {
+            let id = source.id;
+            let enabled = source.advanced.monitoring.is_enabled();
+            let auto = session_active || self.audio_monitoring_manual.contains(&id);
+            let wanted = enabled
+                && auto
+                && !self.audio_monitor_failed.contains(&id)
+                && !self.audio_monitor_stopped.contains(&id);
+            if wanted {
+                if !self.engine.audio_monitoring_active(id)
+                    && self.engine.audio_monitoring_error(id).is_none()
+                {
+                    if let Err(error) = self.engine.start_audio_monitoring(id) {
+                        tracing::warn!(%id, %error, "audio monitoring failed to start");
+                        self.audio_monitor_failed.push(id);
+                        self.audio_warning = Some(self.tr_fmt("audio_monitoring_error", &[error]));
+                    }
+                }
+            } else if self.engine.audio_monitoring_active(id) {
+                self.engine.stop_audio_monitoring(id);
+            }
+        }
+    }
+
     /// Flags the per-track bus config as dirty and pushes it into the engine
     /// on the next frame (`sync_audio_routing`).
     pub(crate) fn mark_audio_tracks_dirty(&mut self) {
