@@ -1,5 +1,16 @@
 ## [Unreleased]
 
+- fix(ci): **the PAT expiry guard reads the live token expiry and flags a
+  stale recorded date.** `pat-expiry-guard.yml` now keeps the authentication
+  response headers and parses GitHub's
+  `github-authentication-token-expiration` header, so the countdown and the
+  `pat-rotation` reminder issue use the token's real expiry date instead of
+  only the repo variable `SCOOP_BUCKET_TOKEN_EXPIRES_AT`. The variable stays
+  as the fallback when the header is absent; if it differs from the live
+  expiry, the run warns with the exact value to set
+  (`gh variable set SCOOP_BUCKET_TOKEN_EXPIRES_AT --body YYYY-MM-DD`). The
+  pinning test covers the header probe, the live-first precedence and the
+  stale-variable warning, and the token rotation docs mention the probe.
 - fix(deps): **`zbus` and `field-offset` move to fixed releases, so the
   `Security` check is green again.** RustSec published `RUSTSEC-2026-0724` on
   2026-12-26 (`zbus` stops reading from D-Bus on an unknown header field;
