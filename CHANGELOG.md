@@ -34,6 +34,17 @@
   past, the reminder title, body and step summary say how many days ago it
   passed instead of showing negative days left. The pinning test pins the
   permission and the overdue wording.
+- docs(roadmap): **the OBS 33.0.3 weekly vision review is triaged (#496).**
+  Reviewed the five open OBS 33.0.3 candidates and the eight removal and
+  deprecation notes. The encoder-profile check, theme-file guidance, file
+  extension filter, NVIDIA Broadcast SDK effects and
+  `obs_canvas_video_active()` stay declined (OBS/libobs internals, contributor
+  docs, or no core counterpart). The audio-monitoring hotkeys note is accepted
+  as a scoped follow-up to #486 and tracked in new issue #512 (M6, roadmap row
+  "Audio monitoring hotkeys"). No removal breaks the OBS import or a
+  documented workflow; the two deprecated libobs APIs are recorded on the M11
+  OBS plugin bridge (#147). `docs/obs-vision-candidates.md` and
+  `docs/obs-vision-roadmap.md` updated.
 - feat(onboarding): **guided Gaming setup assistant (#495).** An empty collection
   offers a skippable in-app assistant (also opened from **Set up Gaming scene**
   in the Scenes view) that walks through game/screen capture, webcam and audio,
