@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+- ci(deps): **`softprops/action-gh-release` moves to v3.1.1.** Upstream released
+  v3.1.1 while the open PRs were in review, which made the blocking
+  `Stale Action Pins (gate)` fail; the workflow pins, generated pin table and
+  pinning test move together.
 - feat(onboarding): **guided Gaming setup assistant (#495).** An empty collection
   offers a skippable in-app assistant (also opened from **Set up Gaming scene**
   in the Scenes view) that walks through game/screen capture, webcam and audio,
