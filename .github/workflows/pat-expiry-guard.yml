@@ -9,11 +9,14 @@
 #   1. Probe the token live: auth (401 = expired/revoked) and read access to
 #      the exact bucket path the promotion touches (403/404 = scope or
 #      repository-selection problem — the 2026-09-20 failure class).
-#   2. Countdown reminder: the repo variable SCOOP_BUCKET_TOKEN_EXPIRES_AT
-#      (YYYY-MM-DD) is compared daily; inside the 14-day window the guard
-#      opens one `pat-rotation` reminder issue, and it closes it again once
-#      the token is rotated (variable moved into the future). Create the
-#      label once: `gh label create pat-rotation --color E99695`.
+#   2. Countdown reminder: the live token expiry from GitHub's
+#      `github-authentication-token-expiration` response header (falling back
+#      to the repo variable SCOOP_BUCKET_TOKEN_EXPIRES_AT when the header is
+#      absent) is compared daily; inside the 14-day window the guard opens
+#      one `pat-rotation` reminder issue, and it closes it again once the
+#      token is rotated (expiry moved into the future). A stale recorded
+#      variable is reported as a warning with the exact value to set.
+#      Create the label once: `gh label create pat-rotation --color E99695`.
 #   3. Without the secret the guard warns (artifact-fallback mode) instead
 #      of failing, mirroring weekly-promotion.yml.
 #
@@ -66,7 +69,12 @@ jobs:
           # 1) Authentication probe — catches expiry/revocation. A
           #    fine-grained PAT without any repo selection still resolves
           #    /user, so this check is about the token's lifetime only.
-          if ! gh api -H "Authorization: Bearer $SCOOP_BUCKET_TOKEN" /user >/dev/null 2>&1; then
+          #    Keep the response headers: GitHub reports the token's real
+          #    expiry in `github-authentication-token-expiration` (classic
+          #    tokens use UTC, fine-grained tokens use an offset). The header
+          #    is the source of truth for the countdown; the repo variable
+          #    remains the fallback and is compared against it.
+          if ! auth_response="$(gh api -i -H "Authorization: Bearer $SCOOP_BUCKET_TOKEN" /user 2>/dev/null)"; then
             echo "::error::SCOOP_BUCKET_TOKEN is expired or revoked (auth probe failed) — the next weekly promotion will fail at the bucket push. Create a fresh PAT (fine-grained, Contents: Read and write on thoser666/scoop-bucket) and update the secret."
             {
               echo "## PAT expiry guard — SCOOP_BUCKET_TOKEN"
@@ -92,14 +100,32 @@ jobs:
             exit 1
           fi
 
-          # 3) Countdown reminder (advisory — never fails the run).
+          live_expiry_raw="$(printf '%s\n' "$auth_response" | tr -d '\r' | awk -F': ' 'tolower($1) == "github-authentication-token-expiration" { print $2; exit }')"
+          live_expiry=""
+          if [[ -n "$live_expiry_raw" ]]; then
+            live_expiry="$(date -u -d "$live_expiry_raw" +%F 2>/dev/null || true)"
+          fi
+
+          # 3) Countdown reminder (advisory — never fails the run). The live
+          #    token header wins over the recorded repo variable when present.
           status="valid; bucket readable"
+          if [[ -n "$live_expiry" ]]; then
+            status="$status; live token expiry $live_expiry"
+          fi
+          if [[ -n "$EXPIRES_AT" && -n "$live_expiry" && "$EXPIRES_AT" != "$live_expiry" ]]; then
+            status="$status; recorded variable SCOOP_BUCKET_TOKEN_EXPIRES_AT=$EXPIRES_AT is stale"
+            echo "::warning::SCOOP_BUCKET_TOKEN_EXPIRES_AT=$EXPIRES_AT differs from the live token expiry $live_expiry — update the repo variable: gh variable set SCOOP_BUCKET_TOKEN_EXPIRES_AT --body $live_expiry"
+          fi
+          expiry="$EXPIRES_AT"
+          if [[ -n "$live_expiry" ]]; then
+            expiry="$live_expiry"
+          fi
           remind=false
           days=""
           title=""
           detail=""
-          if [[ -n "$EXPIRES_AT" ]]; then
-            if exp_epoch="$(date -u -d "$EXPIRES_AT" +%s 2>/dev/null)"; then
+          if [[ -n "$expiry" ]]; then
+            if exp_epoch="$(date -u -d "$expiry" +%s 2>/dev/null)"; then
               days=$(( (exp_epoch - $(date -u +%s)) / 86400 ))
               if (( days < 0 )); then
                 overdue=$(( -days ))
@@ -107,23 +133,23 @@ jobs:
                 if (( overdue == 1 )); then
                   unit="day"
                 fi
-                status="$status; recorded expiry $EXPIRES_AT passed $overdue $unit ago"
-                title="SCOOP_BUCKET_TOKEN expiry date passed $EXPIRES_AT — rotate the PAT"
-                detail="The daily PAT expiry guard found that the recorded expiry $EXPIRES_AT passed $overdue $unit ago. The live token probes are still green."
+                status="$status; expiry $expiry passed $overdue $unit ago"
+                title="SCOOP_BUCKET_TOKEN expiry date passed $expiry — rotate the PAT"
+                detail="The daily PAT expiry guard found that the expiry $expiry passed $overdue $unit ago. The live token probes are still green."
                 remind=true
               else
-                status="$status; expires $EXPIRES_AT ($days days left)"
+                status="$status; expires $expiry ($days days left)"
                 title="SCOOP_BUCKET_TOKEN expires in $days days — rotate the PAT"
-                detail="The daily PAT expiry guard measured $days days until the recorded expiry. The live token probes are still green — this is the advance warning."
+                detail="The daily PAT expiry guard measured $days days until the expiry $expiry. The live token probes are still green — this is the advance warning."
                 if (( days <= WARN_DAYS )); then
                   remind=true
                 fi
               fi
             else
-              status="$status; SCOOP_BUCKET_TOKEN_EXPIRES_AT='$EXPIRES_AT' is not a parseable date (use YYYY-MM-DD)"
+              status="$status; expiry '$expiry' is not a parseable date (use YYYY-MM-DD)"
             fi
           else
-            status="$status; no expiry recorded — set the repo variable SCOOP_BUCKET_TOKEN_EXPIRES_AT (YYYY-MM-DD) to enable the countdown reminder"
+            status="$status; no expiry available — set the repo variable SCOOP_BUCKET_TOKEN_EXPIRES_AT (YYYY-MM-DD) to enable the countdown reminder"
           fi
 
           # Reminder issue lifecycle: open one while the countdown is inside
@@ -137,7 +163,7 @@ jobs:
             if ! gh issue create --repo "$OWNER_REPO" \
               --title "$title" \
               --label pat-rotation \
-              --body "$detail Rotate: create a fresh fine-grained PAT (Contents: Read and write on thoser666/scoop-bucket), run \`gh secret set SCOOP_BUCKET_TOKEN --repo thoser666/Rivulet\`, then update the repo variable \`SCOOP_BUCKET_TOKEN_EXPIRES_AT\` to the new expiry date."; then
+              --body "$detail Rotate: create a fresh fine-grained PAT (Contents: Read and write on thoser666/scoop-bucket), run \`gh secret set SCOOP_BUCKET_TOKEN --repo thoser666/Rivulet\`, then update the repo variable \`SCOOP_BUCKET_TOKEN_EXPIRES_AT\` to the new expiry date (the guard compares it with the live token header and warns when it is stale)."; then
               echo "::warning::Could not open the pat-rotation reminder issue; the token probes are still green."
             fi
           elif [[ "$remind" == "false" && -n "$existing" ]]; then

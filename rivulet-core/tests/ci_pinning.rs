@@ -5323,9 +5323,22 @@ fn pat_expiry_guard_watches_the_scoop_bucket_token() {
     );
     assert!(
         guard.contains("if (( days < 0 )); then")
-            && guard.contains("recorded expiry $EXPIRES_AT passed $overdue $unit ago")
-            && guard.contains("SCOOP_BUCKET_TOKEN expiry date passed $EXPIRES_AT"),
-        "an already-passed recorded expiry must use past-tense title, body and summary instead of negative days left"
+            && guard.contains("expiry $expiry passed $overdue $unit ago")
+            && guard.contains("SCOOP_BUCKET_TOKEN expiry date passed $expiry"),
+        "an already-passed expiry must use past-tense title, body and summary instead of negative days left"
+    );
+    assert!(
+        guard.contains("gh api -i -H \"Authorization: Bearer $SCOOP_BUCKET_TOKEN\" /user")
+            && guard.contains("github-authentication-token-expiration")
+            && guard.contains("live_expiry=\"$(date -u -d \"$live_expiry_raw\" +%F"),
+        "the guard must read the live token expiry from the authentication response header (GitHub's source of truth)"
+    );
+    assert!(
+        guard.contains("expiry=\"$EXPIRES_AT\"")
+            && guard.contains("expiry=\"$live_expiry\"")
+            && guard.contains("differs from the live token expiry $live_expiry")
+            && guard.contains("gh variable set SCOOP_BUCKET_TOKEN_EXPIRES_AT --body $live_expiry"),
+        "the live header expiry must win over the recorded variable, and a stale variable must warn with the exact value to set"
     );
     // The rotation duty must stay documented where the token was introduced.
     let spec = read("docs/winget-pkgs-submission.md");

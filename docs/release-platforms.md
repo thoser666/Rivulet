@@ -104,7 +104,12 @@ unverified binary.
    and pushes it to the bucket via `SCOOP_BUCKET_TOKEN` (fine-grained PAT,
    contents:write on the bucket repo). Without the secret it publishes the
    manifest as a workflow artifact with a warning instead of failing — set
-   the secret once and the bucket updates itself.
+   the secret once and the bucket updates itself. The daily
+   `pat-expiry-guard` workflow probes the token live and reads its real
+   expiry from GitHub's `github-authentication-token-expiration` response
+   header; when `SCOOP_BUCKET_TOKEN_EXPIRES_AT` disagrees with that
+   header, the run warns with the exact date to set
+   (`gh variable set SCOOP_BUCKET_TOKEN_EXPIRES_AT --body YYYY-MM-DD`).
 
 ### Chocolatey
 
