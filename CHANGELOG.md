@@ -1,5 +1,16 @@
 ## [Unreleased]
 
+- fix(ci): **the PAT expiry guard reads the live token expiry and flags a
+  stale recorded date.** `pat-expiry-guard.yml` now keeps the authentication
+  response headers and parses GitHub's
+  `github-authentication-token-expiration` header, so the countdown and the
+  `pat-rotation` reminder issue use the token's real expiry date instead of
+  only the repo variable `SCOOP_BUCKET_TOKEN_EXPIRES_AT`. The variable stays
+  as the fallback when the header is absent; if it differs from the live
+  expiry, the run warns with the exact value to set
+  (`gh variable set SCOOP_BUCKET_TOKEN_EXPIRES_AT --body YYYY-MM-DD`). The
+  pinning test covers the header probe, the live-first precedence and the
+  stale-variable warning, and the token rotation docs mention the probe.
 - fix(deps): **`zbus` and `field-offset` move to fixed releases, so the
   `Security` check is green again.** RustSec published `RUSTSEC-2026-0724` on
   2026-12-26 (`zbus` stops reading from D-Bus on an unknown header field;
@@ -45,6 +56,17 @@
   optional Ollama alternative ([#515](https://github.com/thoser666/Rivulet/issues/515))
   and to the viewer-memory draft. Draft for review only — not accepted into
   M10 and nothing implemented.
+- docs(roadmap): **the OBS 33.0.3 weekly vision review is triaged (#496).**
+  Reviewed the five open OBS 33.0.3 candidates and the eight removal and
+  deprecation notes. The encoder-profile check, theme-file guidance, file
+  extension filter, NVIDIA Broadcast SDK effects and
+  `obs_canvas_video_active()` stay declined (OBS/libobs internals, contributor
+  docs, or no core counterpart). The audio-monitoring hotkeys note is accepted
+  as a scoped follow-up to #486 and tracked in new issue #512 (M6, roadmap row
+  "Audio monitoring hotkeys"). No removal breaks the OBS import or a
+  documented workflow; the two deprecated libobs APIs are recorded on the M11
+  OBS plugin bridge (#147). `docs/obs-vision-candidates.md` and
+  `docs/obs-vision-roadmap.md` updated.
 - feat(onboarding): **guided Gaming setup assistant (#495).** An empty collection
   offers a skippable in-app assistant (also opened from **Set up Gaming scene**
   in the Scenes view) that walks through game/screen capture, webcam and audio,
@@ -73,6 +95,23 @@
   example a missing OBS type). Repeated source names keep a binding per source.
   Pre-1.0 API migration row, `docs/scene-management.md`, roadmap and pinning
   guards updated; existing `SourceManager` JSON loads unchanged.
+- feat(audio): **Advanced Audio Properties for routed audio sources (#486).**
+  Every source now carries sync offset (-950..=+2000 ms, applied once at the
+  capture boundary as a delay queue or leading trim), monitoring
+  (`Off`/`MonitorOnly`/`MonitorAndOutput` with an optional output device;
+  `MonitorOnly` mutes record/stream/track outputs), pan (-1..=+1 emitted as
+  `audiopanorama`), and an ordered filter chain with enable/add/remove/move
+  controls whose unsupported GStreamer elements are skipped and reported. The
+  Mixer's filter panel becomes the **Advanced audio** dialog with a per-source
+  undo/redo stack, monitoring status/error line and device picker, and
+  `sync_audio_monitoring` starts/stops playback while a session runs or on a
+  manual request. Monitoring a missing device fails without starting, clears
+  its error when the config changes, and never blocks recording. The OBS
+  importer reports `sync`, `monitoring_type` and `balance` as not carried
+  (`AudioPropertiesNotCarried`). Existing `audio_routing_v1` configs load
+  unchanged (`#[serde(default)]`), EN/DE i18n keys, tests,
+  `docs/m6-audio-routing.md`, API overview, README and the OBS vision roadmap
+  updated.
 - docs(readme): **the README and OBS vision roadmap now reflect #488 and the
   accepted triage points.** Multi-view is described as delivered (persisted
   scene-grid toggle and scene tiles; click previews in Studio Mode, double

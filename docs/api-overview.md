@@ -61,7 +61,7 @@ re-export that disappeared.
 | `alerts_ingest` | Native alert event ingestion for the chat dock (follows/subs/donations/raids). | 13 | yes |
 | `alerts_webhook` | Local webhook receiver that feeds the alert chat dock (M5 alerts row). | 7 | yes |
 | `audio` | (no module documentation) | 3 | yes |
-| `audio_source` | Audio source model for multi-track audio routing (issue #154, M6). | 21 | yes |
+| `audio_source` | Audio source model for multi-track audio routing (issue #154, M6). | 28 | yes |
 | `autoclip` | Chat-driven auto-clip: save replay-buffer highlights when chat activity | 4 | yes |
 | `benchmark` | G5 – Performance verification: frame-time benchmarking and overhead budget checking. | 6 | yes |
 | `browser_source` | (no module documentation) | 14 | yes |
@@ -216,7 +216,7 @@ its own path.
 | `webcam_source` | `PixelFormat`, `Resolution`, `WebcamSource` |
 | `color_source` | `ColorSource` |
 | `media_source` | `MediaSource`, `MediaType`, `PlaybackMode` |
-| `audio_source` | `AUDIO_TRACK_MAX`, `AUDIO_TRACK_SCHEMA_VERSION`, `AudioBus`, `AudioFilterConfig`, `AudioRouting`, `AudioRoutingConfig`, `AudioSource`, `AudioSourceKind`, `AudioTrackConfig`, `AudioTrackConfigError`, `DeviceTarget`, `device_target`, `migrate_routing_to_tracks` |
+| `audio_source` | `AUDIO_SYNC_OFFSET_MAX_MS`, `AUDIO_SYNC_OFFSET_MIN_MS`, `AUDIO_TRACK_MAX`, `AUDIO_TRACK_SCHEMA_VERSION`, `AudioAdvanced`, `AudioBus`, `AudioFilterConfig`, `AudioFilterEntry`, `AudioFilterKind`, `AudioMonitoring`, `AudioRouting`, `AudioRoutingConfig`, `AudioSource`, `AudioSourceKind`, `AudioTrackConfig`, `AudioTrackConfigError`, `DeviceTarget`, `device_target`, `migrate_routing_to_tracks`, `pan_balance_gains` |
 | `browser_source` | `BrowserAppliedState`, `BrowserFrame`, `BrowserInput`, `BrowserMouseButton`, `BrowserSource`, `BrowserSourceBackend`, `BrowserSourceError`, `SyntheticBrowserBackend`, `prime_browser_backend`, `sync_browser_backend` |
 | `alerts` | `AlertOverlayError`, `AlertProvider` |
 | `benchmark` | `BenchmarkReport`, `FramePercentiles`, `OverheadBudget`, `OverheadResult`, `SampleSet` |

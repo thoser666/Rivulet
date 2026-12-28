@@ -1273,6 +1273,49 @@ fn m6_audio_routing_phase2_gui_surface_is_pinned() {
     // feature-i18n parity test at the end of this file.
 }
 
+#[test]
+fn issue_486_advanced_audio_properties_are_pinned() {
+    let source = read("rivulet-core/src/audio_source.rs");
+    let lib = read("rivulet-core/src/lib.rs");
+    let monitor = read("rivulet-core/src/audio_monitor.rs");
+    let gui = read("rivulet-gui/src/app.rs");
+    let mixer = read("rivulet-gui/src/app/views/mixer.rs");
+    let obs = read("rivulet-core/src/obs_import.rs");
+    let docs = read("docs/m6-audio-routing.md");
+    let changelog = read("CHANGELOG.md");
+    for needle in [
+        "pub struct AudioAdvanced",
+        "pub enum AudioMonitoring",
+        "pub enum AudioFilterKind",
+        "pub fn pan_balance_gains",
+        "pub fn effective_order",
+        "pub fn skipped_elements",
+    ] {
+        assert!(source.contains(needle), "audio_source must pin {needle}");
+    }
+    for needle in [
+        "pub fn set_audio_source_advanced",
+        "pub fn start_audio_monitoring",
+        "pub fn stop_audio_monitoring",
+        "fn next_sync_frames",
+    ] {
+        assert!(lib.contains(needle), "engine must pin {needle}");
+    }
+    assert!(monitor.contains("pub(crate) fn monitoring_sink_plan"));
+    for needle in [
+        "fn apply_audio_advanced_edit",
+        "fn undo_audio_advanced",
+        "fn redo_audio_advanced",
+        "audio_advanced_undo",
+    ] {
+        assert!(gui.contains(needle), "GUI must pin {needle}");
+    }
+    assert!(mixer.contains("fn sync_audio_monitoring"));
+    assert!(obs.contains("AudioPropertiesNotCarried"));
+    assert!(docs.contains("Advanced audio properties (issue #486)"));
+    assert!(changelog.contains("Advanced Audio Properties for routed audio sources (#486)"));
+}
+
 /// Consolidates the three backend-phase pins (issue #231 phase 3, was
 /// m6_audio_routing_phase3_windows_backend_is_pinned,
 /// m6_audio_routing_phase4_linux_backend_is_pinned and
@@ -5280,9 +5323,22 @@ fn pat_expiry_guard_watches_the_scoop_bucket_token() {
     );
     assert!(
         guard.contains("if (( days < 0 )); then")
-            && guard.contains("recorded expiry $EXPIRES_AT passed $overdue $unit ago")
-            && guard.contains("SCOOP_BUCKET_TOKEN expiry date passed $EXPIRES_AT"),
-        "an already-passed recorded expiry must use past-tense title, body and summary instead of negative days left"
+            && guard.contains("expiry $expiry passed $overdue $unit ago")
+            && guard.contains("SCOOP_BUCKET_TOKEN expiry date passed $expiry"),
+        "an already-passed expiry must use past-tense title, body and summary instead of negative days left"
+    );
+    assert!(
+        guard.contains("gh api -i -H \"Authorization: Bearer $SCOOP_BUCKET_TOKEN\" /user")
+            && guard.contains("github-authentication-token-expiration")
+            && guard.contains("live_expiry=\"$(date -u -d \"$live_expiry_raw\" +%F"),
+        "the guard must read the live token expiry from the authentication response header (GitHub's source of truth)"
+    );
+    assert!(
+        guard.contains("expiry=\"$EXPIRES_AT\"")
+            && guard.contains("expiry=\"$live_expiry\"")
+            && guard.contains("differs from the live token expiry $live_expiry")
+            && guard.contains("gh variable set SCOOP_BUCKET_TOKEN_EXPIRES_AT --body $live_expiry"),
+        "the live header expiry must win over the recorded variable, and a stale variable must warn with the exact value to set"
     );
     // The rotation duty must stay documented where the token was introduced.
     let spec = read("docs/winget-pkgs-submission.md");
