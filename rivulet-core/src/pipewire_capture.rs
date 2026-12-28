@@ -85,16 +85,16 @@ pub async fn request_portal_session(prefer_monitor: bool) -> Result<(OwnedFd, Po
         .context("Failed to create screencast session")?;
 
     let source_type = if prefer_monitor {
-        SourceType::Monitor.into()
+        SourceType::MONITOR
     } else {
-        SourceType::Monitor | SourceType::Window
+        SourceType::MONITOR | SourceType::WINDOW
     };
 
     proxy
         .select_sources(
             &session,
             SelectSourcesOptions::default()
-                .set_cursor_mode(CursorMode::Hidden)
+                .set_cursor_mode(CursorMode::HIDDEN)
                 .set_sources(source_type)
                 .set_multiple(false)
                 .set_persist_mode(PersistMode::DoNot),

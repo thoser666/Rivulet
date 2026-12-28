@@ -63,7 +63,7 @@ image = { version = "0.25.1", default-features = false, features = ["png", "ico"
 
 # Monitor/display capture on all platforms; used for monitor previews in the
 # region editor (on Linux also for capture itself)
-xcap = "=0.9.8"
+xcap = "=0.11.0"
 
 # winit is needed for the picker configuration on Windows
 [target.'cfg(target_os = "windows")'.dependencies.winit]
@@ -71,7 +71,7 @@ version = "0.30"
 
 # Linux-specific dependencies
 [target.'cfg(target_os = "linux")'.dependencies]
-ashpd = { version = "0.13.10", features = ["tokio", "screencast"] }
+ashpd = { version = "0.14.3", default-features = false, features = ["async-io", "screencast"] }
 pipewire = { version = "0.10.0", features = ["v0_3_33"] }
 rivulet-audio = { path = "../rivulet-audio" }
 rivulet-capture = { path = "../rivulet-capture" }
