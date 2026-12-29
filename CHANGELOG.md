@@ -67,6 +67,13 @@
   documented workflow; the two deprecated libobs APIs are recorded on the M11
   OBS plugin bridge (#147). `docs/obs-vision-candidates.md` and
   `docs/obs-vision-roadmap.md` updated.
+- docs(readme): **the README reflects the shipped OBS import and the M11 work
+  packages.** The status badge follows the 0.65 alpha line, "Currently
+  Available" lists the OBS collection import (#367) and placeholder sources
+  for unknown plugin types (#461), the M9 importer bullet records the
+  placeholder import, and the M11 P1/P2 bullets link their issues (#500,
+  #501). The OBS vision roadmap links the M11 layout/view work packages and
+  the delivered placeholder sources as well.
 - feat(onboarding): **guided Gaming setup assistant (#495).** An empty collection
   offers a skippable in-app assistant (also opened from **Set up Gaming scene**
   in the Scenes view) that walks through game/screen capture, webcam and audio,
