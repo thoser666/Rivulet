@@ -1,5 +1,18 @@
 ## [Unreleased]
 
+- fix(ci): **the reproducible-build comparison records the MSVC toolset and the
+  Windows SDK and reports a skew as `not-comparable` (#459).** Two rebuilds of
+  one commit on different `windows-latest` images produced different Windows
+  executables while every recorded build input matched: the runner image moved
+  the VC runtime from `14.51.36247` to `14.52.37029`, and the new MSVC linker
+  produced different bytes. `scripts/reproducible-build.py` now probes the
+  installed MSVC toolset (`VC\Tools\MSVC\<version>`, via `vswhere -latest`)
+  and the highest Windows SDK under the Kits `Lib` directory, records both on
+  Windows (`null` elsewhere) and compares them. A difference exits 2 and names
+  the field instead of reporting a payload divergence; a matching toolset
+  stays comparable. The self-test covers a toolset skew, an SDK skew, a
+  matching pair and the numeric version ordering. `docs/release-platforms.md`
+  documents the two inputs.
 - fix(deps): **`zbus` and `zvariant` move past `RUSTSEC-2026-0740` and
   `RUSTSEC-2026-0741`, so the `Security` check is green again.** RustSec
   published `RUSTSEC-2026-0740` (`zbus`: one message can cut a program off

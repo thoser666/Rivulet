@@ -12025,6 +12025,23 @@ fn release_rebuild_and_compare_is_pinned_to_the_release_workflow() {
             "reproducible-build.py must keep {required} -- without it a divergence, a documented drift and an unmeasured pair become the same report"
         );
     }
+    // The Windows toolchain is a comparable build input (issue #459): two
+    // runner images with different MSVC toolsets linked the same commit into
+    // different executables while every other input matched. The tool must
+    // keep probing and comparing both versions, otherwise a toolset skew is
+    // reported as a payload divergence again.
+    for required in [
+        "\"msvc\"",
+        "\"windows_sdk\"",
+        "collect_msvc_toolset",
+        "collect_windows_sdk",
+        "newest_dotted_version",
+    ] {
+        assert!(
+            tool.contains(required),
+            "reproducible-build.py must keep recording {required} (issue #459): a Windows toolset skew is not a determinism failure"
+        );
+    }
     let env_script = read("scripts/release-build-env.sh");
     for required in [
         "--remap-path-prefix",
@@ -12110,6 +12127,8 @@ fn release_rebuild_and_compare_is_pinned_to_the_release_workflow() {
         "payload",
         "container",
         "not comparable",
+        "MSVC toolset",
+        "Windows SDK",
     ] {
         assert!(
             platforms.contains(required),

@@ -28,9 +28,11 @@ name: Reproducible Build
 # staging step (`scripts/stage-release-payload.sh`), so a reproducible
 # rebuild of the same commit implies a reproducible release build.
 #
-# A pair that cannot be compared is not a pass: differing toolchain, target,
-# GStreamer version, commit, `SOURCE_DATE_EPOCH`, remap targets or linker
-# arguments produce `not-comparable` and fail the job as well.
+# A pair that cannot be compared is not a pass: differing toolchain (including
+# the MSVC toolset and Windows SDK on Windows, which hosted runner images move
+# between builds, issue #459), target, GStreamer version, commit,
+# `SOURCE_DATE_EPOCH`, remap targets or linker arguments produce
+# `not-comparable` and fail the job as well.
 #
 # Non-blocking for publishing
 # ---------------------------

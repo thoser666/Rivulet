@@ -34,6 +34,13 @@ or commits, the result is ``not-comparable`` with the field named - a different
 compiler legitimately produces different bytes, and calling that "divergence"
 or "reproducible" would both be wrong.
 
+On Windows the toolchain includes the MSVC linker toolset and the Windows SDK.
+Hosted runner images change both independently of the repository, and two
+images linked the same commit into different executables (issue #459): the
+recorded VC runtime moved from ``14.51.36247`` to ``14.52.37029`` while every
+other build input matched. Both versions are therefore build inputs: a skew is
+``not-comparable``, not a payload divergence.
+
 Usage::
 
     scripts/reproducible-build.py fingerprint --dir staging --out fingerprint.json
@@ -47,6 +54,7 @@ Exit codes for ``compare``: 0 reproducible, 1 payload divergence,
 from __future__ import annotations
 
 import argparse
+import glob
 import hashlib
 import json
 import os
@@ -93,6 +101,10 @@ COMPARABLE_FIELDS = (
     "rustc",
     "cargo",
     "gstreamer",
+    # Windows linker/toolset versions: hosted runner images move them, and a
+    # new MSVC toolset links different bytes from identical inputs (#459).
+    "msvc",
+    "windows_sdk",
     "commit",
     "source_date_epoch",
     "remap_targets",
@@ -215,6 +227,102 @@ def _command_output(command: list[str]) -> str | None:
     return result.stdout.strip()
 
 
+def _version_key(name: str) -> tuple[int, ...]:
+    """Numeric sort key for a dotted version, or empty when it is not one."""
+    parts = name.split(".")
+    if not parts or not all(part.isdigit() for part in parts):
+        return ()
+    return tuple(int(part) for part in parts)
+
+
+def newest_dotted_version(directories: list[str]) -> str | None:
+    """Highest dotted version among the subdirectories of ``directories``.
+
+    Used for the installed MSVC toolsets and Windows SDK versions. Ordering is
+    numeric, so ``10.0.26100.0`` beats ``9.0.1``; a missing directory or a
+    non-version name is skipped, never guessed.
+    """
+    candidates = []
+    for directory in directories:
+        try:
+            names = os.listdir(directory)
+        except OSError:
+            continue
+        for name in names:
+            if not os.path.isdir(os.path.join(directory, name)):
+                continue
+            key = _version_key(name)
+            if key:
+                candidates.append((key, name))
+    return max(candidates)[1] if candidates else None
+
+
+def _windows_program_dirs() -> list[str]:
+    """Program Files directories from the environment, 32-bit first."""
+    return [
+        root
+        for root in (os.environ.get("ProgramFiles(x86)"), os.environ.get("ProgramFiles"))
+        if root
+    ]
+
+
+def collect_msvc_toolset() -> str | None:
+    """MSVC toolset version that links the Windows build; ``None`` off Windows.
+
+    The linker ships in the toolset directory (``VC\\Tools\\MSVC\\14.51.36247``).
+    Two runner images with different toolsets link the same objects into
+    different bytes (issue #459), so the version is a build input.
+    """
+    if platform.system() != "Windows":
+        return None
+    program_dirs = _windows_program_dirs()
+    candidates = []
+    for root in program_dirs:
+        vswhere = os.path.join(root, "Microsoft Visual Studio", "Installer", "vswhere.exe")
+        if not os.path.isfile(vswhere):
+            continue
+        install = _command_output(
+            [
+                vswhere,
+                "-latest",
+                "-products",
+                "*",
+                "-requires",
+                "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+                "-property",
+                "installationPath",
+            ]
+        )
+        if install:
+            candidates.append(os.path.join(install.splitlines()[0].strip(), "VC", "Tools", "MSVC"))
+        break
+    toolset = newest_dotted_version(candidates)
+    if toolset:
+        return toolset
+    # No usable vswhere answer: fall back to the install layout.
+    fallback = []
+    for root in program_dirs:
+        fallback.extend(
+            glob.glob(os.path.join(root, "Microsoft Visual Studio", "*", "*", "VC", "Tools", "MSVC"))
+        )
+    return newest_dotted_version(fallback)
+
+
+def collect_windows_sdk() -> str | None:
+    """Installed Windows SDK version (``10.0.26100.0``); ``None`` off Windows.
+
+    The SDK's libraries and headers are linked into the payload too, so a
+    runner image that ships a new SDK is a changed build input (issue #459).
+    The versions live in ``Windows Kits\\10\\Lib``; the registry's ``KitsRoot10``
+    key sits in the 32-bit registry view on 64-bit hosts and is not read.
+    """
+    if platform.system() != "Windows":
+        return None
+    return newest_dotted_version(
+        [os.path.join(root, "Windows Kits", "10", "Lib") for root in _windows_program_dirs()]
+    )
+
+
 def collect_provenance(target: str | None, commit: str | None) -> dict:
     """Gather the build inputs from the current environment.
 
@@ -233,6 +341,8 @@ def collect_provenance(target: str | None, commit: str | None) -> dict:
         "rustc": rustc,
         "cargo": cargo,
         "gstreamer": gstreamer,
+        "msvc": collect_msvc_toolset(),
+        "windows_sdk": collect_windows_sdk(),
         # Only the *destination* of each remap is comparable: the source is the
         # runner's checkout path, which is exactly what remapping normalizes.
         "remap_targets": [
@@ -553,6 +663,8 @@ def _provenance(**overrides) -> dict:
         "rustc": "rustc 1.90.0 (1159e78c4 2026-09-14)",
         "cargo": "cargo 1.90.0 (1159e78c4 2026-09-14)",
         "gstreamer": "1.26.11",
+        "msvc": None,
+        "windows_sdk": None,
         "commit": "0123456789abcdef0123456789abcdef01234567",
         "source_date_epoch": 1762000000,
         "remap_targets": ["/rivulet", "/cargo"],
@@ -698,6 +810,65 @@ def run_self_test() -> int:
         result["status"] == REPRODUCIBLE,
         "the fingerprint must not record the remapped-away source path as an input",
     )
+
+    # 8b. The MSVC toolset and Windows SDK are part of the Windows toolchain
+    #     (issue #459): two runner images linked the same commit into different
+    #     executables. A skew is not-comparable, never a payload divergence.
+    for field, value in (
+        ("msvc", "14.52.37029"),
+        ("windows_sdk", "10.0.26100.0"),
+    ):
+        result = compare(
+            left,
+            _fingerprint({**payload, **container, "LICENSE": b"MIT"}, "run-b", **{field: value}),
+        )
+        _expect(
+            result["status"] == NOT_COMPARABLE,
+            f"a different {field} must be not-comparable, got {result['status']}",
+        )
+        _expect(
+            field in " ".join(result["reasons"]),
+            f"the reason must name {field}, got {result['reasons']}",
+        )
+        _expect(_exit_code([result]) == 2, f"a different {field} must exit 2")
+    windows_a = _fingerprint(
+        {**payload, **container, "LICENSE": b"MIT"},
+        "run-a",
+        msvc="14.51.36247",
+        windows_sdk="10.0.26100.0",
+    )
+    windows_b = _fingerprint(
+        {**payload, **container, "LICENSE": b"MIT"},
+        "run-b",
+        msvc="14.51.36247",
+        windows_sdk="10.0.26100.0",
+    )
+    result = compare(windows_a, windows_b)
+    _expect(
+        result["status"] == REPRODUCIBLE,
+        f"a matching MSVC toolset and SDK must stay comparable, got {result['status']}: {result['reasons']}",
+    )
+
+    # 8c. Version discovery orders numerically, not as strings, and ignores
+    #     entries that are not version directories.
+    versions_root = tempfile.mkdtemp(prefix="rivulet_repro_versions_")
+    try:
+        for name in ("9.0.1", "10.0.26100.0", "14.51.36247", "wine", "14.51.36247.bak"):
+            os.makedirs(os.path.join(versions_root, name))
+        with open(os.path.join(versions_root, "10.0.1"), "w", encoding="utf-8") as handle:
+            handle.write("not a directory")
+        _expect(
+            newest_dotted_version([versions_root, os.path.join(versions_root, "missing")])
+            == "14.51.36247",
+            "newest_dotted_version must pick the highest dotted version numerically "
+            "and skip missing paths, files and non-version names",
+        )
+        _expect(
+            newest_dotted_version([]) is None and newest_dotted_version(["no-such-dir"]) is None,
+            "newest_dotted_version must return None when nothing is installed",
+        )
+    finally:
+        shutil.rmtree(versions_root, ignore_errors=True)
 
     # 9. An empty payload proves nothing, even when both sides are empty.
     empty_left = _fingerprint({}, "run-a")
