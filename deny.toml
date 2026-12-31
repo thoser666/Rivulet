@@ -5,15 +5,10 @@
 version = 2
 yanked = "deny"
 unmaintained = "workspace"
-# RUSTSEC-2026-0724 (zbus, D-Bus unknown-header denial of service, published
-# 2026-12-26) is fixed only in zbus >= 6.9.0. The lockfile still resolves
-# zbus 5.19.0 for the Linux/BSD `accesskit_unix` tree of `accesskit_winit`,
-# which rivulet-gui never enables on Linux (accesskit is switched on only for
-# non-Linux targets, where accesskit_winit uses accesskit_macos/windows and
-# not accesskit_unix). Every target that actually compiles zbus now uses 6.9.0
-# through ashpd 0.14.3. The entry names that single advisory and disappears
-# once accesskit_unix moves to zbus 6; see docs/security.md.
-ignore = ["RUSTSEC-2026-0724"]
+# No advisory is ignored. RUSTSEC-2026-0724 (zbus), RUSTSEC-2026-0740 (zbus)
+# and RUSTSEC-2026-0741 (zvariant) are fixed in the locked releases; see
+# docs/security.md for the history and the patched bands.
+ignore = []
 
 [bans]
 multiple-versions = "warn"

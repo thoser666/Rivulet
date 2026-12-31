@@ -11,7 +11,10 @@
 //! writes, keeping the field names (and their OBS quirks) intact.
 
 use rivulet_core::obs_import::{import_collection, source_kind};
-use rivulet_core::{ObsImport, ObsImportError, ObsImportNote, SceneKind, SourceKind};
+use rivulet_core::{
+    AudioSourceKind, ChromaKey, MediaType, ObsImport, ObsImportError, ObsImportNote, SceneKind,
+    Source, SourceKind,
+};
 
 fn import(json: &str) -> ObsImport {
     import_collection(json).expect("fixture must import")
@@ -1116,5 +1119,242 @@ fn canvases_name_a_canvas_without_carrying_its_resolution() {
             .any(|note| matches!(note, ObsImportNote::CanvasRescaled { .. })),
         "no resolution, no scaling: {:?}",
         imported.report.notes
+    );
+}
+
+#[test]
+fn obs_chroma_key_filter_maps_all_fields_and_the_disabled_case() {
+    let imported = import(
+        r#"{
+          "name": "Chroma",
+          "scene_order": [{"name": "Main"}],
+          "sources": [
+            {"name": "Main", "id": "scene", "settings": {"items": [{"name": "Cam"}, {"name": "Cam Off"}, {"name": "Cam Blue"}]}},
+            {
+              "name": "Cam",
+              "id": "v4l2_input",
+              "settings": {"device_id": "/dev/video0"},
+              "filters": [{
+                "name": "Key",
+                "id": "chroma_key_filter_v2",
+                "enabled": true,
+                "settings": {"key_color_type": "custom", "key_color": 197121, "similarity": 650, "smoothness": 120, "spill": 300}
+              }]
+            },
+            {
+              "name": "Cam Off",
+              "id": "dshow_input",
+              "settings": {"device_id": "cam-2"},
+              "filters": [{
+                "name": "Key",
+                "id": "chroma_key_filter",
+                "enabled": false,
+                "settings": {"key_color_type": "green", "key_color": 65280, "similarity": 500, "smoothness": 50, "spill": 250}
+              }]
+            },
+            {
+              "name": "Cam Blue",
+              "id": "dshow_input",
+              "settings": {"device_id": "cam-3"},
+              "filters": [{
+                "name": "Key",
+                "id": "chroma_key_filter_v2",
+                "enabled": true,
+                "settings": {"key_color_type": "blue", "key_color": 255, "similarity": 400, "smoothness": 80, "spill": 100}
+              }]
+            }
+          ]
+        }"#,
+    );
+
+    let cam = imported
+        .sources
+        .get_source(source_id(&imported, "Cam"))
+        .unwrap();
+    assert_eq!(
+        cam.chroma_key,
+        ChromaKey {
+            enabled: true,
+            color: [1, 2, 3],
+            similarity: 0.65,
+            smoothness: 0.12,
+            spill_reduction: 0.30,
+        },
+        "the custom key colour unpacks 0xAABBGGRR and the sliders scale to 0..1"
+    );
+
+    let off = imported
+        .sources
+        .get_source(source_id(&imported, "Cam Off"))
+        .unwrap();
+    assert_eq!(
+        off.chroma_key,
+        ChromaKey {
+            enabled: false,
+            color: [0, 255, 0],
+            similarity: 0.5,
+            smoothness: 0.05,
+            spill_reduction: 0.25,
+        },
+        "a disabled OBS filter keeps its configured values and stays disabled"
+    );
+
+    let blue = imported
+        .sources
+        .get_source(source_id(&imported, "Cam Blue"))
+        .unwrap();
+    assert_eq!(
+        blue.chroma_key.color,
+        [0, 153, 255],
+        "OBS's blue preset is the light blue of the filter, not its stored key_color"
+    );
+    assert!(
+        !imported
+            .report
+            .notes
+            .iter()
+            .any(|note| matches!(note, ObsImportNote::FilterNotCarried { .. })),
+        "a mapped chroma key is not reported as dropped: {:?}",
+        imported.report.notes
+    );
+}
+
+#[test]
+fn obs_unknown_filters_are_reported_per_filter_with_their_obs_id() {
+    let imported = import(
+        r#"{
+          "name": "Filters",
+          "scene_order": [{"name": "Main"}],
+          "sources": [
+            {"name": "Main", "id": "scene", "settings": {"items": [{"name": "Cam"}]}},
+            {
+              "name": "Cam",
+              "id": "dshow_input",
+              "settings": {"device_id": "cam"},
+              "filters": [
+                {"name": "Key", "id": "chroma_key_filter_v2", "enabled": true, "settings": {"key_color_type": "green"}},
+                {"name": "Colour", "id": "color_filter_v2", "enabled": true, "settings": {}},
+                {"name": "", "id": "sharpness_filter_v2", "enabled": false, "settings": {}}
+              ]
+            }
+          ]
+        }"#,
+    );
+
+    let dropped: Vec<&ObsImportNote> = imported
+        .report
+        .notes
+        .iter()
+        .filter(|note| matches!(note, ObsImportNote::FilterNotCarried { .. }))
+        .collect();
+    assert_eq!(
+        dropped.len(),
+        2,
+        "one note per unsupported filter: {dropped:?}"
+    );
+    assert_eq!(
+        dropped[0],
+        &ObsImportNote::FilterNotCarried {
+            source: "Cam".to_string(),
+            filter: "Colour".to_string(),
+            obs_id: "color_filter_v2".to_string(),
+        }
+    );
+    assert_eq!(
+        dropped[1],
+        &ObsImportNote::FilterNotCarried {
+            source: "Cam".to_string(),
+            filter: "sharpness_filter_v2".to_string(),
+            obs_id: "sharpness_filter_v2".to_string(),
+        },
+        "a nameless filter falls back to its OBS id"
+    );
+    let text = imported.report.describe();
+    assert!(text.contains("color_filter_v2"), "{text}");
+    assert!(text.contains("sharpness_filter_v2"), "{text}");
+    assert_eq!(
+        dropped[0].checklist_hint(),
+        "obs_check_hint_recreate_effect"
+    );
+}
+
+#[test]
+fn obs_volume_and_mute_land_in_audio_and_media_payloads_other_kinds_report_them() {
+    let imported = import(
+        r#"{
+          "name": "Levels",
+          "scene_order": [{"name": "Main"}],
+          "sources": [
+            {"name": "Main", "id": "scene", "settings": {"items": [{"name": "Mic"}, {"name": "Clip"}, {"name": "Logo"}, {"name": "Neutral"}]}},
+            {"name": "Mic", "id": "wasapi_input_capture", "volume": 0.5, "muted": true, "settings": {"device_id": "default"}},
+            {"name": "Clip", "id": "ffmpeg_source", "volume": 0.35, "muted": true, "settings": {"local_file": "C:/clips/intro.mp4"}},
+            {"name": "Logo", "id": "image_source", "volume": 0.25, "muted": true, "settings": {"file": "logo.png"}},
+            {"name": "Neutral", "id": "color_source", "volume": 1.0, "muted": false, "settings": {}}
+          ]
+        }"#,
+    );
+
+    let mic_id = source_id(&imported, "Mic");
+    let mic = imported.sources.get_source(mic_id).unwrap();
+    let audio = mic.audio.as_ref().expect("audio source carries a payload");
+    assert_eq!(audio.id, mic_id);
+    assert_eq!(audio.name, "Mic");
+    assert_eq!(audio.device_id, "default");
+    assert_eq!(audio.kind, AudioSourceKind::InputDevice);
+    assert!((audio.volume - 0.5).abs() < f32::EPSILON);
+    assert!(audio.muted);
+
+    let clip = imported
+        .sources
+        .get_source(source_id(&imported, "Clip"))
+        .unwrap();
+    let media = clip.media.as_ref().expect("media source carries a payload");
+    assert_eq!(media.media_type, MediaType::Video);
+    assert_eq!(media.path, std::path::Path::new("C:/clips/intro.mp4"));
+    assert!((media.volume - 0.35).abs() < f32::EPSILON);
+    assert!(media.muted);
+
+    let logo_id = source_id(&imported, "Logo");
+    let logo = imported.sources.get_source(logo_id).unwrap();
+    assert!(logo.audio.is_none() && logo.media.is_none());
+    let volume_note = ObsImportNote::PayloadNotCarried {
+        source: "Logo".to_string(),
+        field: "volume".to_string(),
+    };
+    let muted_note = ObsImportNote::PayloadNotCarried {
+        source: "Logo".to_string(),
+        field: "muted".to_string(),
+    };
+    assert!(imported.report.notes.contains(&volume_note));
+    assert!(imported.report.notes.contains(&muted_note));
+    assert!(
+        !imported.report.notes.iter().any(|note| matches!(
+            note,
+            ObsImportNote::PayloadNotCarried { source, field }
+                if (source == "Mic" || source == "Clip") && (field == "volume" || field == "muted" || field == "local_file")
+        )),
+        "values carried in the audio/media payload are not reported as dropped: {:?}",
+        imported.report.notes
+    );
+    assert!(
+        !imported.report.notes.iter().any(|note| matches!(
+            note,
+            ObsImportNote::PayloadNotCarried { source, .. } if source == "Neutral"
+        )),
+        "default volume/mute on a non-audio kind are not reported: {:?}",
+        imported.report.notes
+    );
+
+    let mic_round_trip: Source =
+        serde_json::from_str(&serde_json::to_string(mic).unwrap()).unwrap();
+    assert_eq!(
+        &mic_round_trip, mic,
+        "the audio payload survives persistence"
+    );
+    let clip_round_trip: Source =
+        serde_json::from_str(&serde_json::to_string(clip).unwrap()).unwrap();
+    assert_eq!(
+        &clip_round_trip, clip,
+        "the media payload survives persistence"
     );
 }

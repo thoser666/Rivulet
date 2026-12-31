@@ -340,6 +340,11 @@ The importer maps:
 | `crop_left` / `crop_top` / `crop_right` / `crop_bottom` | `Crop` on the binding |
 | `visible` / `locked` on the item | Binding visibility and lock |
 | `device_id`, `video_device_id`, `device`, `window`, `monitor` | `Source::device_id`, in OBS's own vocabulary |
+| `filters[]` entries with `chroma_key_filter` / `chroma_key_filter_v2` | `Source::chroma_key`: `enabled`, key colour (green/blue/magenta presets or packed custom `0xAABBGGRR`), similarity, smoothness and spill reduction (OBS sliders 1..=1000 divided by 1000) |
+| `volume` / `muted` on an audio source | `AudioSource` payload in `Source::audio` (capture kind from the OBS type, device id, volume clamped to 0..2, mute) |
+| `volume` / `muted` on a media source | `MediaSource` payload in `Source::media` (file path when named, volume clamped to 0..1, mute) |
+| Any other `filters[]` entry, including a second chroma key | Not carried; `ObsImportNote::FilterNotCarried` names the filter and its OBS id |
+| `volume` / `muted` on any other source kind | Not carried; `ObsImportNote::PayloadNotCarried` names `volume` / `muted` when they differ from OBS's neutral `1.0` / unmuted |
 | Unknown plugin source type | `SourceKind::Placeholder { obs_id }`, keeping the binding, transform, crop and visibility; the renderer paints a layout tile without a capture backend |
 | `current_scene` | The active scene |
 
@@ -351,10 +356,21 @@ that name keeps a binding.
 Everything that has no one-to-one counterpart is reported as an
 `ObsImportNote` rather than dropped quietly:
 
-- **Source payloads.** `url`, `file`, `local_file`, `input_file` and `text`
-  have no field on `Source`; the payload lives in the per-kind source modules.
-  The source and its binding are still imported, and the report names the key
-  that was not carried.
+- **Source payloads.** `url` and `text` - and `file` / `local_file` / `input_file`
+  on kinds other than media - still have no field in the imported source model;
+  the source and its binding are imported, and the report names the key that
+  was not carried. A media source's path lands in its `MediaSource` payload.
+- **OBS filters.** Only the chroma key exists in Rivulet's model, so the first
+  `chroma_key_filter` / `chroma_key_filter_v2` maps all five fields of
+  `Source::chroma_key`, including a disabled filter. Every other filter - and
+  any second chroma key - is reported per filter as
+  `ObsImportNote::FilterNotCarried` with the filter name and OBS id; filter
+  order and effect chains are not carried.
+- **Volume and mute.** OBS stores `volume` and `muted` on the source object. For
+  audio sources they land in `Source::audio` (`AudioSource`), for media sources
+  in `Source::media` (`MediaSource`). Other source kinds have no audio payload;
+  non-default values (`volume` != 1.0 or `muted: true`) are reported as
+  `ObsImportNote::PayloadNotCarried`. Neutral OBS defaults are not reported.
 - **Placeholder source types.** An OBS plugin source with no Rivulet
   counterpart is imported as `SourceKind::Placeholder { obs_id }`. It keeps its
   original OBS type, scene binding, transform, crop, visibility and lock, and
@@ -507,7 +523,10 @@ group's members and their bindings, nested groups and a self-containing group
 that is cut off, transform/crop/visibility/lock, every alignment anchor, the
 reversed item order (first OBS item front-most), unknown plugin types as
 placeholders (in a scene, inside a group, and twice with the same name), a
-missing source type still skipped, payload keys, device ids, the global
+missing source type still skipped, payload keys, device ids, chroma-key
+filters (enabled, disabled, custom colour and presets), unsupported filters
+reported one by one with their OBS id, volume/mute in the audio and media
+payloads versus reported on other kinds, the global
 transition, a dangling item, an unknown
 `current_scene`, a missing `scene_order`, the JSON report shape, and the typed
 errors for invalid JSON, an empty collection and a missing file. A collection
