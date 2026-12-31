@@ -12993,3 +12993,315 @@ fn assets_tool_resolver_keeps_stdout_for_the_image_reference_only() {
         "docker output must go to stderr so `--resolve` prints only the reference"
     );
 }
+#[test]
+fn issue_525_workspace_manager_and_secret_free_export_are_pinned() {
+    let core = read("rivulet-core/src/workspace.rs");
+    for needle in [
+        "pub const WORKSPACE_VERSION: u32 = 1;",
+        "pub struct WorkspaceStore",
+        "pub struct SceneCollection",
+        "pub struct Profile",
+        "pub struct ProfilesExport",
+        "#[serde(default)]",
+        "pub fn create_collection(",
+        "pub fn rename_collection(",
+        "pub fn duplicate_collection(",
+        "pub fn delete_collection(",
+        "pub fn switch_collection(",
+        "pub fn create_profile(",
+        "pub fn rename_profile(",
+        "pub fn duplicate_profile(",
+        "pub fn delete_profile(",
+        "pub fn switch_profile(",
+        "WorkspaceError::LastCollection",
+        "WorkspaceError::LastProfile",
+        "pub fn export_collection_json(",
+        "pub fn export_profiles_json(",
+        "SceneManager::export_json",
+        "pub fn repair(",
+        "clear_history",
+        "set_context_names",
+    ] {
+        assert!(core.contains(needle), "workspace store must keep {needle}");
+    }
+    // Exports must stay secret-free: no credential or token field may enter
+    // the production workspace model or its export structs (the workspace test
+    // module asserts that the exported JSON has no secret fields).
+    let (production, _) = core.split_once("#[cfg(test)]").unwrap_or((&core, ""));
+    for forbidden in [
+        "stream_key",
+        "access_token",
+        "refresh_token",
+        "oauth",
+        "client_secret",
+        "password",
+    ] {
+        assert!(
+            !production.contains(forbidden),
+            "workspace exports must not carry {forbidden}"
+        );
+    }
+    let export_profiles = core
+        .split_once("pub fn export_profiles_json(")
+        .map(|(_, rest)| {
+            rest.split_once("\n    }")
+                .map(|(body, _)| body)
+                .unwrap_or(rest)
+        })
+        .expect("export_profiles_json must exist");
+    assert!(
+        export_profiles.contains("ProfilesExport")
+            && !export_profiles.contains("sources")
+            && !export_profiles.contains("scenes"),
+        "profile export must only carry id and name"
+    );
+    let profile_struct = production
+        .split_once("pub struct Profile {")
+        .map(|(_, rest)| {
+            rest.split_once(
+                "
+}",
+            )
+            .map(|(body, _)| body)
+            .unwrap_or(rest)
+        })
+        .expect("Profile struct must exist");
+    assert!(
+        profile_struct.contains("pub id: Uuid")
+            && profile_struct.contains("pub name: String")
+            && !profile_struct.contains("token")
+            && !profile_struct.contains("secret"),
+        "Profile must stay named app context (id + name) only"
+    );
+    let collections = core
+        .split_once("pub fn export_collection_json(")
+        .map(|(_, rest)| {
+            rest.split_once("\n    }")
+                .map(|(body, _)| body)
+                .unwrap_or(rest)
+        })
+        .expect("export_collection_json must exist");
+    assert!(
+        collections.contains("export_json()")
+            && !collections.contains("sources")
+            && !collections.contains("stream_key"),
+        "collection export must use the existing secret-free scene JSON"
+    );
+
+    let views = read("rivulet-gui/src/app/views/workspace.rs");
+    for needle in [
+        "migrate_workspace_from_legacy",
+        "sync_workspace_from_live",
+        "load_collection_into_live",
+        "load_active_collection_into_live",
+        "handle_workspace_repairs",
+        "switch_collection(",
+        "switch_profile(",
+        "create_workspace_collection(",
+        "create_workspace_profile(",
+        "duplicate_workspace_collection(",
+        "duplicate_workspace_profile(",
+        "rename_workspace_collection(",
+        "rename_workspace_profile(",
+        "delete_workspace_collection(",
+        "delete_workspace_profile(",
+        "request_delete_workspace_collection(",
+        "request_delete_workspace_profile(",
+        "export_workspace_collection_file(",
+        "export_profiles_file(",
+        "import_workspace_collection_file(",
+        "import_obs_collection_into(",
+        "workspace_switch_blocked_output",
+        "PendingConfirmation::DeleteCollection",
+        "PendingConfirmation::DeleteProfile",
+        "workspace_active_pair",
+    ] {
+        assert!(
+            views.contains(needle),
+            "the workspace GUI manager must keep {needle}"
+        );
+    }
+    let scenes = read("rivulet-gui/src/app/views/scenes.rs");
+    for needle in [
+        "workspace_active_pair",
+        "workspace_manager_open",
+        "export_workspace_collection_file(",
+        "import_workspace_collection_file(",
+        "dispatch_scene_undo()",
+        "dispatch_scene_redo()",
+        "set_studio_mode(",
+    ] {
+        assert!(
+            scenes.contains(needle),
+            "the Scenes view must keep {needle}"
+        );
+    }
+    let gui = read("rivulet-gui/src/app.rs");
+    for needle in [
+        "migrate_workspace_from_legacy()",
+        "sync_workspace_from_live()",
+        "handle_workspace_repairs(",
+        "load_active_collection_into_live()",
+        "workspace_warning",
+        "PendingConfirmation::DeleteCollection",
+        "PendingConfirmation::DeleteProfile",
+    ] {
+        assert!(gui.contains(needle), "the app must keep {needle}");
+    }
+    let i18n = read("rivulet-core/src/i18n.rs");
+    for key in [
+        "workspace_manager_open",
+        "workspace_manager_title",
+        "workspace_manager_hint",
+        "workspace_active_pair",
+        "workspace_active_entry",
+        "workspace_collections_section",
+        "workspace_profiles_section",
+        "workspace_switch_blocked_output",
+        "workspace_last_collection",
+        "workspace_last_profile",
+        "workspace_repaired_warning",
+        "confirm_dialog_delete_collection_title",
+        "confirm_dialog_delete_collection_message",
+        "confirm_dialog_delete_profile_title",
+        "confirm_dialog_delete_profile_message",
+    ] {
+        assert_eq!(
+            i18n.matches(&format!("\"{key}\"")).count(),
+            2,
+            "{key} must exist in both the English and the German locale"
+        );
+    }
+    let scene_doc = read("docs/scene-management.md");
+    assert!(
+        scene_doc.contains("Scene collections and profiles (#525)")
+            && scene_doc.contains("WorkspaceStore")
+            && scene_doc.contains("secret-free"),
+        "docs/scene-management.md must document the workspace manager and export boundary"
+    );
+    assert!(
+        read("docs/ui-design.md").contains("Menu bar (#526)")
+            && read("docs/ui-design.md").contains("Profile settings follow-up (#525)"),
+        "docs/ui-design.md must document the menu bar and the profile-settings follow-up"
+    );
+    assert!(
+        read("docs/user-guide.md").contains("Szenensammlungen und Profile (#525)"),
+        "docs/user-guide.md must document collections and profiles"
+    );
+    let changelog = read("CHANGELOG.md");
+    assert!(
+        changelog.contains("(#525)") && changelog.contains("(#526)"),
+        "CHANGELOG.md must mention both issues"
+    );
+}
+
+#[test]
+fn issue_526_menu_structure_and_shared_action_paths_are_pinned() {
+    let gui = read("rivulet-gui/src/app.rs");
+    let top_bar = gui
+        .split_once("fn draw_top_bar(")
+        .map(|(_, rest)| {
+            rest.split_once("\n    fn menu_hotkey_hint")
+                .map(|(body, _)| body)
+                .unwrap_or(rest)
+        })
+        .expect("draw_top_bar must exist");
+    for call in [
+        "self.draw_file_menu(ui);",
+        "self.draw_edit_menu(ui);",
+        "self.draw_view_menu(ui);",
+        "self.draw_docks_menu(ui);",
+        "self.draw_profile_menu(ui);",
+        "self.draw_collection_menu(ui);",
+        "self.draw_tools_menu(ui);",
+        "self.draw_help_menu(ui);",
+    ] {
+        assert!(top_bar.contains(call), "the top bar must keep {call}");
+    }
+    for needle in [
+        "fn draw_file_menu(",
+        "fn draw_edit_menu(",
+        "fn draw_view_menu(",
+        "fn draw_docks_menu(",
+        "fn draw_profile_menu(",
+        "fn draw_collection_menu(",
+        "fn draw_tools_menu(",
+        "fn draw_help_menu(",
+        "fn menu_item(",
+        ".shortcut_text(",
+        ".binding_for_action(action)",
+        ".map(|_| self.hotkeys.label_for(action))",
+        "self.dispatch_scene_undo()",
+        "self.dispatch_scene_redo()",
+        "self.copy_selected_composition_source()",
+        "self.paste_scene_item_clipboard()",
+        "self.delete_selected_composition_source()",
+        "self.set_studio_mode(!studio_enabled)",
+        "self.set_replay_buffer_enabled(!replay_active)",
+        "self.save_replay_now()",
+        "self.open_workspace_manager()",
+        "self.switch_collection(*id)",
+        "self.switch_profile(*id)",
+        "on_disabled_hover_text(self.tr(\"workspace_switch_blocked_output\"))",
+        "for view in AppView::all()",
+        "view.shortcut_hint()",
+        "self.navigate_to_settings_section(",
+        "self.open_logs_folder()",
+        "self.tr(\"crash_report_menu\")",
+        "ui.add_enabled(crashed, upload)",
+        ".selected(self.view == *view)",
+        "self.tr(\"view_reset_layout_unavailable\")",
+        "self.tr(\"dock_user_docks_unavailable\")",
+    ] {
+        assert!(gui.contains(needle), "the menu bar must keep {needle}");
+    }
+    let scenes = read("rivulet-gui/src/app/views/scenes.rs");
+    for needle in [
+        "self.dispatch_scene_undo()",
+        "self.dispatch_scene_redo()",
+        "self.set_studio_mode(studio_enabled)",
+        "workspace_active_pair",
+        "workspace_manager_open",
+    ] {
+        assert!(
+            scenes.contains(needle),
+            "the Scenes controls must share the menu action path: {needle}"
+        );
+    }
+    let stream = read("rivulet-gui/src/app/views/stream.rs");
+    assert!(
+        stream.contains("chat_dock_visible") && stream.contains("alerts_dock_visible"),
+        "the Docks menu must control the real Stream docks"
+    );
+    let i18n = read("rivulet-core/src/i18n.rs");
+    for key in [
+        "file_menu",
+        "edit_menu",
+        "view_menu",
+        "docks_menu",
+        "profile_menu",
+        "collection_menu",
+        "tools_menu",
+        "help_menu",
+        "edit_undo",
+        "edit_redo",
+        "view_switch_workspace",
+        "view_enter_studio_mode",
+        "view_leave_studio_mode",
+        "dock_chat",
+        "dock_alerts",
+        "dock_stats",
+        "tools_replay_buffer",
+        "help_documentation",
+    ] {
+        assert_eq!(
+            i18n.matches(&format!("\"{key}\"")).count(),
+            2,
+            "{key} must exist in both the English and the German locale"
+        );
+    }
+    assert!(
+        read("docs/user-guide.md").contains("Menüleiste und Tastenkürzel (#526)"),
+        "docs/user-guide.md must document the menu bar"
+    );
+}

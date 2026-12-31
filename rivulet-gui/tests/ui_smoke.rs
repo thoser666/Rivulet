@@ -1089,3 +1089,50 @@ fn the_source_list_has_the_context_menu_and_drag_order() {
         );
     }
 }
+
+#[test]
+fn workspace_manager_contract_exposes_active_pair_and_actions() {
+    let source = gui_source();
+    for needle in [
+        "workspace_active_pair",
+        "workspace_manager_open",
+        "workspace_manager_hint",
+        "workspace_switch_blocked_output",
+        "workspace_last_collection",
+        "workspace_last_profile",
+        "open_workspace_manager",
+        "request_delete_workspace_collection",
+        "request_delete_workspace_profile",
+        "export_workspace_collection_file",
+        "import_workspace_collection_file",
+        "import_obs_collection_into",
+        "PendingConfirmation::DeleteCollection",
+        "PendingConfirmation::DeleteProfile",
+    ] {
+        assert!(
+            source.contains(needle),
+            "the workspace manager must keep {needle}"
+        );
+    }
+}
+
+#[test]
+fn menu_bar_contract_exposes_eight_menus_and_live_hints() {
+    let source = gui_source();
+    for needle in [
+        "self.draw_file_menu(ui);",
+        "self.draw_edit_menu(ui);",
+        "self.draw_view_menu(ui);",
+        "self.draw_docks_menu(ui);",
+        "self.draw_profile_menu(ui);",
+        "self.draw_collection_menu(ui);",
+        "self.draw_tools_menu(ui);",
+        "self.draw_help_menu(ui);",
+        "fn menu_item(",
+        ".shortcut_text(",
+        "binding_for_action(action)",
+        "View::all()",
+    ] {
+        assert!(source.contains(needle), "the menu bar must keep {needle}");
+    }
+}

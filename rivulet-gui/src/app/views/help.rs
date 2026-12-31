@@ -21,5 +21,17 @@ impl RivuletApp {
             });
         }
         ui.small(self.tr("help_open_from_repository"));
+        ui.separator();
+        ui.label(
+            egui::RichText::new(self.tr_fmt(
+                "help_about_version",
+                &[env!("CARGO_PKG_VERSION").to_owned()],
+            ))
+            .strong(),
+        );
+        ui.hyperlink_to(
+            self.tr("help_repository_link"),
+            "https://github.com/thoser666/Rivulet",
+        );
     }
 }

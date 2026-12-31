@@ -636,6 +636,11 @@ fn default_delete_binding() -> HotkeyBinding {
     HotkeyBinding::plain(egui::Key::Delete)
 }
 
+/// Docks start visible so a fresh install keeps the Stream workspace layout.
+fn default_dock_visible() -> bool {
+    true
+}
+
 /// Keyboard shortcut sequence definition (serde-friendly; each enum is matched
 /// by name in tests).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -974,6 +979,18 @@ enum PendingConfirmation {
     RemoveScenes {
         ids: Vec<uuid::Uuid>,
     },
+    /// Delete one scene collection (#525) after confirmation. The last
+    /// remaining collection is refused by the workspace store.
+    DeleteCollection {
+        id: uuid::Uuid,
+        name: String,
+    },
+    /// Delete one profile (#525) after confirmation. The last remaining
+    /// profile is refused by the workspace store.
+    DeleteProfile {
+        id: uuid::Uuid,
+        name: String,
+    },
 }
 
 impl PendingConfirmation {
@@ -985,6 +1002,10 @@ impl PendingConfirmation {
             PendingConfirmation::RemoveAudioSource { .. } => "confirm_dialog_remove_audio_title",
             PendingConfirmation::RemoveChatAccount { .. } => "confirm_dialog_remove_chat_title",
             PendingConfirmation::RemoveScenes { .. } => "confirm_dialog_bulk_delete_title",
+            PendingConfirmation::DeleteCollection { .. } => {
+                "confirm_dialog_delete_collection_title"
+            }
+            PendingConfirmation::DeleteProfile { .. } => "confirm_dialog_delete_profile_title",
         }
     }
 
@@ -996,6 +1017,10 @@ impl PendingConfirmation {
             PendingConfirmation::RemoveAudioSource { .. } => "confirm_dialog_remove_audio_message",
             PendingConfirmation::RemoveChatAccount { .. } => "confirm_dialog_remove_chat_message",
             PendingConfirmation::RemoveScenes { .. } => "confirm_dialog_bulk_delete_message",
+            PendingConfirmation::DeleteCollection { .. } => {
+                "confirm_dialog_delete_collection_message"
+            }
+            PendingConfirmation::DeleteProfile { .. } => "confirm_dialog_delete_profile_message",
         }
     }
 
@@ -1007,6 +1032,10 @@ impl PendingConfirmation {
             PendingConfirmation::RemoveAudioSource { .. } => "confirm_dialog_remove_audio_confirm",
             PendingConfirmation::RemoveChatAccount { .. } => "confirm_dialog_remove_chat_confirm",
             PendingConfirmation::RemoveScenes { .. } => "confirm_dialog_bulk_delete_confirm",
+            PendingConfirmation::DeleteCollection { .. } => {
+                "confirm_dialog_delete_collection_confirm"
+            }
+            PendingConfirmation::DeleteProfile { .. } => "confirm_dialog_delete_profile_confirm",
         }
     }
 
@@ -1020,6 +1049,8 @@ impl PendingConfirmation {
             // The message template says "{0} scenes", so the subject is the
             // count rather than a name list that would not fit in the dialog.
             PendingConfirmation::RemoveScenes { ids } => ids.len().to_string(),
+            PendingConfirmation::DeleteCollection { name, .. }
+            | PendingConfirmation::DeleteProfile { name, .. } => name.clone(),
         }
     }
 }
@@ -2515,10 +2546,35 @@ pub struct RivuletApp {
     /// drop zone. Not persisted.
     #[serde(skip)]
     scene_drop_hover: Option<Option<uuid::Uuid>>,
+    /// Scene collections and profiles (#525): versioned store with one active
+    /// collection and one active profile. Persisted with the app state; a
+    /// legacy blob without it is migrated from the live scene state on restore.
+    #[serde(default)]
+    workspace: rivulet_core::WorkspaceStore,
+    /// Collections/Profiles manager dialog open state (Scenes view or menu).
     #[serde(skip)]
-    scene_collection_input: String,
+    workspace_manager_open: bool,
+    /// Name input for creating or renaming a collection in the manager.
     #[serde(skip)]
-    scene_profile_input: String,
+    workspace_collection_name: String,
+    /// Name input for creating or renaming a profile in the manager.
+    #[serde(skip)]
+    workspace_profile_name: String,
+    /// Selected collection row in the manager dialog.
+    #[serde(skip)]
+    workspace_selected_collection: Option<uuid::Uuid>,
+    /// Selected profile row in the manager dialog.
+    #[serde(skip)]
+    workspace_selected_profile: Option<uuid::Uuid>,
+    /// Repair report from the last restore, shown in Scenes/manager.
+    #[serde(skip)]
+    workspace_warning: Option<String>,
+    /// Stream workspace: the chat dock is visible (Docks menu toggle).
+    #[serde(default = "default_dock_visible")]
+    chat_dock_visible: bool,
+    /// Stream workspace: the alerts dock is visible (Docks menu toggle).
+    #[serde(default = "default_dock_visible")]
+    alerts_dock_visible: bool,
     #[serde(skip)]
     scene_hotkey_key: egui::Key,
     #[serde(skip)]
@@ -3305,8 +3361,15 @@ impl Default for RivuletApp {
             scene_selection: rivulet_core::SceneSelection::new(),
             scene_visible_ids: Vec::new(),
             scene_drop_hover: None,
-            scene_collection_input: String::new(),
-            scene_profile_input: String::new(),
+            workspace: rivulet_core::WorkspaceStore::default(),
+            workspace_manager_open: false,
+            workspace_collection_name: String::new(),
+            workspace_profile_name: String::new(),
+            workspace_selected_collection: None,
+            workspace_selected_profile: None,
+            workspace_warning: None,
+            chat_dock_visible: true,
+            alerts_dock_visible: true,
             scene_hotkey_key: egui::Key::F1,
             auto_switch_enabled: false,
             auto_switch_rules: Vec::new(),
@@ -6293,6 +6356,14 @@ impl RivuletApp {
             "scenes_export_failed",
             "scenes_import_failed",
             "obs_import_failed",
+            "workspace_switch_blocked_output",
+            "workspace_last_collection",
+            "workspace_last_profile",
+            "workspace_name_required",
+            "workspace_unknown_entry",
+            "workspace_operation_failed",
+            "logs_open_failed",
+            "help_open_failed",
         ] {
             let localized = Self::static_tr(key);
             let prefix = localized
@@ -6409,6 +6480,20 @@ impl RivuletApp {
     /// visible. The Scenes view and the Live workspace both go through here, so
     /// `Take` cannot mean two different things depending on where it was
     /// clicked.
+    /// Enable or disable Studio Mode through the shared path used by the
+    /// Scenes checkbox and the View menu (#526).
+    fn set_studio_mode(&mut self, enabled: bool) {
+        self.studio_mode.set_enabled(enabled, self.scenes.active());
+        self.scene_status = Some(
+            self.tr(if enabled {
+                "studio_mode_enabled"
+            } else {
+                "studio_mode_disabled"
+            })
+            .to_owned(),
+        );
+    }
+
     fn take_studio_preview(&mut self) {
         let preview_name = self
             .studio_mode
@@ -7255,6 +7340,7 @@ impl RivuletApp {
         });
         self.pending_obs_import = None;
         self.obs_import_merge = false;
+        self.sync_workspace_from_live();
     }
 
     /// Add a staged import to the live collection instead of replacing it
@@ -7299,6 +7385,7 @@ impl RivuletApp {
         });
         self.pending_obs_import = None;
         self.obs_import_merge = false;
+        self.sync_workspace_from_live();
     }
 
     /// Discard a staged import without touching the live collection.
@@ -10497,6 +10584,19 @@ impl RivuletApp {
     /// before every recording start so the capture branches are part of the
     /// pipeline, and whenever the user changes the setting (even mid-
     /// recording).
+    /// Shared replay-buffer switch for the OBS WebSocket commands and the
+    /// Tools menu (#526): starts the 30 s buffer or turns it off, pushes the
+    /// setting to the engine and refreshes the published WebSocket state.
+    fn set_replay_buffer_enabled(&mut self, enabled: bool) -> bool {
+        if enabled == self.replay_duration_secs.is_some() {
+            return false;
+        }
+        self.replay_duration_secs = if enabled { Some(30) } else { None };
+        self.apply_replay_setting();
+        self.obs_ws_last_public_state = Some(self.obs_ws_public_state());
+        true
+    }
+
     fn apply_replay_setting(&mut self) {
         match self.replay_duration_secs {
             Some(secs) => self
@@ -11970,9 +12070,7 @@ impl RivuletApp {
                         comment: "Replay buffer already active".into(),
                     }
                 } else {
-                    self.replay_duration_secs = Some(30);
-                    self.apply_replay_setting();
-                    self.obs_ws_last_public_state = Some(self.obs_ws_public_state());
+                    self.set_replay_buffer_enabled(true);
                     rivulet_obs_websocket::ObsCommandResult::Success(vec![
                         ObsEvent::ReplayBufferStateChanged { active: true },
                     ])
@@ -11985,9 +12083,7 @@ impl RivuletApp {
                         comment: "Replay buffer not active".into(),
                     }
                 } else {
-                    self.replay_duration_secs = None;
-                    self.apply_replay_setting();
-                    self.obs_ws_last_public_state = Some(self.obs_ws_public_state());
+                    self.set_replay_buffer_enabled(false);
                     rivulet_obs_websocket::ObsCommandResult::Success(vec![
                         ObsEvent::ReplayBufferStateChanged { active: false },
                     ])
@@ -12444,6 +12540,10 @@ impl RivuletApp {
                 }
             }
             PendingConfirmation::RemoveScenes { ids } => self.remove_scenes(&ids),
+            PendingConfirmation::DeleteCollection { id, .. } => {
+                self.delete_workspace_collection(id)
+            }
+            PendingConfirmation::DeleteProfile { id, .. } => self.delete_workspace_profile(id),
         }
     }
 
@@ -12791,6 +12891,7 @@ impl RivuletApp {
         self.scene_drag = None;
         self.scene_item_clipboard = None;
         self.selected_composition_source = None;
+        self.sync_workspace_from_live();
         self.scene_status = Some(self.tr("autosave_restored").to_owned());
         self.autosave_last = Some(std::time::Instant::now());
     }
@@ -13625,6 +13726,13 @@ impl RivuletApp {
     /// re-attaches the live engine and CLI parameters.
     fn restore_from_storage(storage: Option<&dyn eframe::Storage>) -> Option<Self> {
         let mut restored: Self = eframe::get_value::<RivuletApp>(storage?, eframe::APP_KEY)?;
+        // Scene collections and profiles (#525): a legacy blob has no store
+        // and migrates its live scene state into one collection plus one
+        // profile; a saved store is repaired and its active collection loaded.
+        restored.migrate_workspace_from_legacy();
+        let workspace_issues = restored.workspace.repair();
+        restored.handle_workspace_repairs(&workspace_issues);
+        restored.load_active_collection_into_live();
         // Migration: installs configured before the official application id
         // became the default saved an empty client id (adapter off). Those
         // users get the zero-config branded presence now; an explicitly
@@ -13724,6 +13832,9 @@ impl RivuletApp {
             // user's preferred language without requiring a manual switch.
             app.locale = detect_os_locale();
         }
+        // A fresh profile/collection pair exists from the first frame on.
+        app.migrate_workspace_from_legacy();
+        app.load_active_collection_into_live();
         // Apply the persisted color scheme (fonts + palette + preference)
         // immediately, so the first frame already renders with the right theme.
         theme::init(&cc.egui_ctx, app.theme);
@@ -13832,50 +13943,417 @@ impl RivuletApp {
             .frame(theme::glass_frame(ui))
             .show(ui, |ui| {
                 egui::MenuBar::new().ui(ui, |ui| {
-                    ui.menu_button(self.tr("file_menu"), |ui| {
-                        if theme::accent_button(ui, self.tr("quit")).clicked() {
-                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                        }
-                    });
-                    ui.menu_button(self.tr("language"), |ui| {
-                        for locale in Locale::all() {
-                            let response =
-                                ui.selectable_label(self.locale == *locale, locale.name());
-                            theme::paint_interaction_stroke(ui, &response);
-                            if response.clicked() {
-                                self.locale = *locale;
-                            }
-                        }
-                    });
-                    // Help -> Crash reports, the OBS path. A panic aborts the
-                    // process, so the upload cannot be offered then; it is
-                    // offered here on the next launch, and only on a click.
-                    ui.menu_button(self.tr("help_menu"), |ui| {
-                        ui.menu_button(self.tr("crash_report_menu"), |ui| {
-                            let crashed = !self.crash_record_pending.is_empty();
-                            let upload = egui::Button::new(self.tr("crash_upload_previous"));
-                            if ui.add_enabled(crashed, upload).clicked() {
-                                self.request_crash_report();
-                            }
-                            if !crashed {
-                                ui.small(self.tr("crash_upload_none"));
-                            }
-                            ui.separator();
-                            if ui.button(self.tr("crash_report_button")).clicked() {
-                                self.request_crash_report();
-                            }
-                        });
-                    });
+                    self.draw_file_menu(ui);
+                    self.draw_edit_menu(ui);
+                    self.draw_view_menu(ui);
+                    self.draw_docks_menu(ui);
+                    self.draw_profile_menu(ui);
+                    self.draw_collection_menu(ui);
+                    self.draw_tools_menu(ui);
+                    self.draw_help_menu(ui);
                     // Only a hint: the check runs on the first frame, and
                     // nothing is downloaded or installed without a click.
                     self.draw_update_hint(ui);
                 });
             });
     }
+
+    /// Hotkey hint for a menu item, read live from the registry so a rebind in
+    /// Settings → Hotkeys shows up on the next frame.
+    fn menu_hotkey_hint(&self, action: &str) -> Option<String> {
+        self.hotkeys
+            .binding_for_action(action)
+            .map(|_| self.hotkeys.label_for(action))
+    }
+
+    /// File menu: collections, settings and quit.
+    fn draw_file_menu(&mut self, ui: &mut egui::Ui) {
+        ui.menu_button(self.tr("file_menu"), |ui| {
+            if menu_item(ui, self.tr("file_new_collection").to_owned(), None, true) {
+                let name = String::new();
+                self.create_workspace_collection(&name);
+            }
+            if menu_item(ui, self.tr("file_import_collection").to_owned(), None, true) {
+                self.import_scene_collection();
+            }
+            if menu_item(ui, self.tr("file_export_collection").to_owned(), None, true) {
+                self.export_scene_collection();
+            }
+            if menu_item(
+                ui,
+                self.tr("file_import_obs_collection").to_owned(),
+                None,
+                true,
+            ) {
+                self.import_obs_collection();
+            }
+            ui.separator();
+            if menu_item(ui, self.tr("file_settings").to_owned(), None, true) {
+                self.view = AppView::Settings;
+            }
+            ui.separator();
+            if menu_item(ui, self.tr("quit").to_owned(), None, true) {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        });
+    }
+
+    /// Edit menu: shared scene/source undo/redo and clipboard actions.
+    fn draw_edit_menu(&mut self, ui: &mut egui::Ui) {
+        let can_undo = self.newest_undo_stamp().is_some();
+        let can_redo = self.newest_redo_stamp().is_some();
+        let horizontal = self.active_composition_scene().is_some();
+        let can_copy = horizontal && self.selected_composition_source.is_some();
+        let can_paste = horizontal && self.scene_item_clipboard.is_some();
+        let can_delete = horizontal && self.selected_composition_source.is_some();
+        let delete_hint = self.menu_hotkey_hint("delete_source");
+        ui.menu_button(self.tr("edit_menu"), |ui| {
+            if menu_item(
+                ui,
+                self.tr("edit_undo").to_owned(),
+                Some(command_shortcut("Z")),
+                can_undo,
+            ) {
+                self.dispatch_scene_undo();
+            }
+            if menu_item(
+                ui,
+                self.tr("edit_redo").to_owned(),
+                Some(command_shortcut("Y")),
+                can_redo,
+            ) {
+                self.dispatch_scene_redo();
+            }
+            ui.separator();
+            if menu_item(
+                ui,
+                self.tr("edit_copy_source").to_owned(),
+                Some(command_shortcut("C")),
+                can_copy,
+            ) {
+                self.copy_selected_composition_source();
+            }
+            if menu_item(
+                ui,
+                self.tr("edit_paste_source").to_owned(),
+                Some(command_shortcut("V")),
+                can_paste,
+            ) {
+                self.paste_scene_item_clipboard();
+            }
+            if menu_item(
+                ui,
+                self.tr("edit_delete_source").to_owned(),
+                delete_hint,
+                can_delete,
+            ) {
+                self.delete_selected_composition_source();
+            }
+        });
+    }
+
+    /// View menu: workspaces, Studio Mode, reset layout (disabled until #484)
+    /// and the language picker.
+    fn draw_view_menu(&mut self, ui: &mut egui::Ui) {
+        let studio_enabled = self.studio_mode.enabled();
+        ui.menu_button(self.tr("view_menu"), |ui| {
+            ui.menu_button(self.tr("view_switch_workspace"), |ui| {
+                for view in AppView::all() {
+                    let button = egui::Button::new(self.tr(view.nav_key()))
+                        .shortcut_text(view.shortcut_hint())
+                        .selected(self.view == *view);
+                    if ui.add(button).clicked() {
+                        self.view = *view;
+                    }
+                }
+            });
+            let studio_item = if studio_enabled {
+                self.tr("view_leave_studio_mode")
+            } else {
+                self.tr("view_enter_studio_mode")
+            }
+            .to_owned();
+            if menu_item(ui, studio_item, None, true) {
+                self.set_studio_mode(!studio_enabled);
+            }
+            ui.separator();
+            let reset = ui.add_enabled(false, egui::Button::new(self.tr("view_reset_layout")));
+            let _ = reset.on_disabled_hover_text(self.tr("view_reset_layout_unavailable"));
+            ui.separator();
+            ui.menu_button(self.tr("language"), |ui| {
+                for locale in Locale::all() {
+                    let response = ui.selectable_label(self.locale == *locale, locale.name());
+                    theme::paint_interaction_stroke(ui, &response);
+                    if response.clicked() {
+                        self.locale = *locale;
+                    }
+                }
+            });
+        });
+    }
+
+    /// Docks menu: visibility of the existing docks, user docks disabled until
+    /// #484 lands.
+    fn draw_docks_menu(&mut self, ui: &mut egui::Ui) {
+        ui.menu_button(self.tr("docks_menu"), |ui| {
+            let chat_label = self.tr("dock_chat");
+            let alerts_label = self.tr("dock_alerts");
+            let stats_label = self.tr("dock_stats");
+            ui.checkbox(&mut self.chat_dock_visible, chat_label);
+            ui.checkbox(&mut self.alerts_dock_visible, alerts_label);
+            ui.checkbox(&mut self.stats_open, stats_label);
+            ui.separator();
+            let user_docks = ui.add_enabled(false, egui::Button::new(self.tr("dock_user_docks")));
+            let _ = user_docks.on_disabled_hover_text(self.tr("dock_user_docks_unavailable"));
+        });
+    }
+
+    /// Profile menu: active entry marked, switch/create/rename/duplicate/delete.
+    fn draw_profile_menu(&mut self, ui: &mut egui::Ui) {
+        let profiles: Vec<(uuid::Uuid, String)> = self
+            .workspace
+            .profiles()
+            .iter()
+            .map(|entry| (entry.id, entry.name.clone()))
+            .collect();
+        let active_id = self.workspace.active_profile_id();
+        let output_running = self.update_install_blocked();
+        let can_delete = profiles.len() > 1 && !output_running;
+        ui.menu_button(self.tr("profile_menu"), |ui| {
+            for (id, name) in &profiles {
+                let active = active_id == Some(*id);
+                let entry_text = if active {
+                    self.tr_fmt("workspace_active_entry", std::slice::from_ref(name))
+                } else {
+                    name.clone()
+                };
+                let button = egui::Button::new(entry_text).selected(active);
+                let response = ui.add_enabled(!active && !output_running, button);
+                let response = if output_running {
+                    response.on_disabled_hover_text(self.tr("workspace_switch_blocked_output"))
+                } else {
+                    response
+                };
+                if response.clicked() {
+                    self.switch_profile(*id);
+                }
+            }
+            ui.separator();
+            if menu_item(ui, self.tr("manage_profiles").to_owned(), None, true) {
+                self.open_workspace_manager();
+            }
+            if menu_item(ui, self.tr("new_profile").to_owned(), None, true) {
+                let name = String::new();
+                self.create_workspace_profile(&name);
+            }
+            if menu_item(ui, self.tr("rename_profile").to_owned(), None, true) {
+                self.open_workspace_manager_for_profile_rename();
+            }
+            if menu_item(ui, self.tr("duplicate_profile").to_owned(), None, true) {
+                self.duplicate_workspace_profile(None);
+            }
+            let delete = ui.add_enabled(can_delete, egui::Button::new(self.tr("delete_profile")));
+            let delete = if output_running {
+                delete.on_disabled_hover_text(self.tr("workspace_switch_blocked_output"))
+            } else {
+                delete
+            };
+            if delete.clicked() {
+                self.request_delete_workspace_profile(None);
+            }
+        });
+    }
+
+    /// Scene collection menu: active entry marked and manager entry points.
+    fn draw_collection_menu(&mut self, ui: &mut egui::Ui) {
+        let collections: Vec<(uuid::Uuid, String)> = self
+            .workspace
+            .collections()
+            .iter()
+            .map(|entry| (entry.id, entry.name.clone()))
+            .collect();
+        let active_id = self.workspace.active_collection_id();
+        let output_running = self.update_install_blocked();
+        let can_delete = collections.len() > 1 && !output_running;
+        ui.menu_button(self.tr("collection_menu"), |ui| {
+            for (id, name) in &collections {
+                let active = active_id == Some(*id);
+                let entry_text = if active {
+                    self.tr_fmt("workspace_active_entry", std::slice::from_ref(name))
+                } else {
+                    name.clone()
+                };
+                let button = egui::Button::new(entry_text).selected(active);
+                let response = ui.add_enabled(!active && !output_running, button);
+                let response = if output_running {
+                    response.on_disabled_hover_text(self.tr("workspace_switch_blocked_output"))
+                } else {
+                    response
+                };
+                if response.clicked() {
+                    self.switch_collection(*id);
+                }
+            }
+            ui.separator();
+            if menu_item(ui, self.tr("manage_collections").to_owned(), None, true) {
+                self.open_workspace_manager();
+            }
+            if menu_item(ui, self.tr("new_collection").to_owned(), None, true) {
+                let name = String::new();
+                self.create_workspace_collection(&name);
+            }
+            if menu_item(ui, self.tr("rename_collection").to_owned(), None, true) {
+                self.open_workspace_manager_for_collection_rename();
+            }
+            if menu_item(ui, self.tr("duplicate_collection").to_owned(), None, true) {
+                self.duplicate_workspace_collection(None);
+            }
+            let delete =
+                ui.add_enabled(can_delete, egui::Button::new(self.tr("delete_collection")));
+            let delete = if output_running {
+                delete.on_disabled_hover_text(self.tr("workspace_switch_blocked_output"))
+            } else {
+                delete
+            };
+            if delete.clicked() {
+                self.request_delete_workspace_collection(None);
+            }
+        });
+    }
+
+    /// Tools menu: existing settings/actions, opened through their shared
+    /// methods, with the replay hotkey hint from the registry.
+    fn draw_tools_menu(&mut self, ui: &mut egui::Ui) {
+        let replay_active = self.replay_duration_secs.is_some();
+        let can_save_replay = replay_active && self.is_recording_active();
+        let save_hint = self.menu_hotkey_hint("save_replay");
+        ui.menu_button(self.tr("tools_menu"), |ui| {
+            if menu_item(ui, self.tr("tools_obs_websocket").to_owned(), None, true) {
+                self.navigate_to_settings_section(SettingsGroup::Streaming, "obs_ws_section");
+            }
+            if menu_item(ui, self.tr("tools_hotkeys").to_owned(), None, true) {
+                self.navigate_to_settings_section(SettingsGroup::Recording, "hotkeys_section");
+            }
+            ui.separator();
+            let replay =
+                ui.add(egui::Button::new(self.tr("tools_replay_buffer")).selected(replay_active));
+            if replay.clicked() {
+                self.set_replay_buffer_enabled(!replay_active);
+            }
+            if menu_item(
+                ui,
+                self.tr("save_replay").to_owned(),
+                save_hint,
+                can_save_replay,
+            ) {
+                self.save_replay_now();
+            }
+            ui.separator();
+            if menu_item(ui, self.tr("tools_logs").to_owned(), None, true) {
+                self.open_logs_folder();
+            }
+            if menu_item(ui, self.tr("tools_check_updates").to_owned(), None, true) {
+                self.view = AppView::Settings;
+                self.settings_groups.set_open(SettingsGroup::Advanced, true);
+                self.settings_scroll_updates = true;
+                self.update_check_clicked = true;
+            }
+        });
+    }
+
+    /// Help menu: help view, docs, issue link, crash reports and about/version.
+    fn draw_help_menu(&mut self, ui: &mut egui::Ui) {
+        let version = env!("CARGO_PKG_VERSION");
+        ui.menu_button(self.tr("help_menu"), |ui| {
+            if menu_item(ui, self.tr("help_open_help").to_owned(), None, true) {
+                self.view = AppView::Help;
+            }
+            if menu_item(ui, self.tr("help_documentation").to_owned(), None, true) {
+                let url = help_document_url("docs/user-guide.md");
+                self.open_menu_link(&url);
+            }
+            if menu_item(ui, self.tr("help_report_issue").to_owned(), None, true) {
+                self.open_menu_link("https://github.com/thoser666/Rivulet/issues/new");
+            }
+            ui.separator();
+            // Help -> Crash reports, the OBS path. A panic aborts the
+            // process, so the upload cannot be offered then; it is
+            // offered here on the next launch, and only on a click.
+            ui.menu_button(self.tr("crash_report_menu"), |ui| {
+                let crashed = !self.crash_record_pending.is_empty();
+                let upload = egui::Button::new(self.tr("crash_upload_previous"));
+                if ui.add_enabled(crashed, upload).clicked() {
+                    self.request_crash_report();
+                }
+                if !crashed {
+                    ui.small(self.tr("crash_upload_none"));
+                }
+                ui.separator();
+                if ui.button(self.tr("crash_report_button")).clicked() {
+                    self.request_crash_report();
+                }
+            });
+            ui.separator();
+            let about = self.tr_fmt("help_about_version", &[version.to_owned()]);
+            if menu_item(ui, about, None, true) {
+                self.view = AppView::Help;
+            }
+        });
+    }
+
+    /// Jump to a Settings section through the existing filter/group state.
+    fn navigate_to_settings_section(&mut self, group: SettingsGroup, section_key: &str) {
+        self.view = AppView::Settings;
+        self.settings_groups.set_open(group, true);
+        self.settings_filter = self.tr(section_key).to_owned();
+    }
+
+    /// Open a URL from a menu and report a failure in the status line.
+    fn open_menu_link(&mut self, url: &str) {
+        if let Err(error) = open::that(url) {
+            self.scene_status = Some(self.tr_fmt("help_open_failed", &[error.to_string()]));
+        }
+    }
+
+    /// Open the local log folder for diagnostics.
+    fn open_logs_folder(&mut self) {
+        let dir = crate::logging::LogConfig::default_directory();
+        let result = std::fs::create_dir_all(&dir).and_then(|()| open::that(&dir));
+        match result {
+            Ok(()) => {
+                self.scene_status = Some(self.tr_fmt("logs_opened", &[dir.display().to_string()]))
+            }
+            Err(error) => {
+                self.scene_status = Some(self.tr_fmt("logs_open_failed", &[error.to_string()]));
+            }
+        }
+    }
+}
+
+/// One menu item: localized text, an optional live hotkey hint and an honest
+/// enabled state.
+fn menu_item(ui: &mut egui::Ui, text: String, shortcut: Option<String>, enabled: bool) -> bool {
+    let button = egui::Button::new(text);
+    let button = match shortcut {
+        Some(shortcut) => button.shortcut_text(shortcut),
+        None => button,
+    };
+    ui.add_enabled(enabled, button).clicked()
+}
+
+/// Platform command shortcut hint for built-in menu shortcuts (undo/copy/…).
+fn command_shortcut(key: &str) -> String {
+    let modifier = if cfg!(target_os = "macos") {
+        "Cmd"
+    } else {
+        "Ctrl"
+    };
+    format!("{modifier}+{key}")
 }
 
 impl eframe::App for RivuletApp {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        self.sync_workspace_from_live();
         eframe::set_value(storage, eframe::APP_KEY, self);
         // The per-track bus config lives under its own versioned key so a
         // schema bump never has to touch the main app blob (issue #242).
@@ -14499,6 +14977,7 @@ impl eframe::App for RivuletApp {
 
         // Destructive confirmation modal: rendered last so it always sits on
         // top of every dock and drawer.
+        self.draw_workspace_manager_window(ui.ctx());
         self.draw_confirmation_modal(ui.ctx());
 
         // The question before a switch to a scene that is not ready.
@@ -25356,7 +25835,9 @@ type = {{ kind = "ui_panel", entry_point = "plugin.wasm" }}
         let mut info = available_update();
         info.version = "0.66.0-alpha.55+build.20261209123456".to_owned();
         let label = format!("Update {}", info.version);
-        for width in [480.0_f32, 320.0, 260.0] {
+        // Eight menus need more room than the old three; the hint still has to
+        // be cut before them once the bar gets tight.
+        for width in [720.0_f32, 560.0, 480.0] {
             let app = app_with_update(UpdateUi::Available(info.clone()));
             let mut harness = egui_kittest::Harness::new_ui_state(
                 |ui: &mut egui::Ui, app: &mut RivuletApp| app.draw_top_bar(ui),
@@ -25506,7 +25987,7 @@ type = {{ kind = "ui_panel", entry_point = "plugin.wasm" }}
         harness.run();
         harness.run();
         let mut reached = false;
-        for _ in 0..8 {
+        for _ in 0..14 {
             harness.key_press(egui::Key::Tab);
             harness.run();
             let focused = harness
@@ -25571,6 +26052,274 @@ type = {{ kind = "ui_panel", entry_point = "plugin.wasm" }}
             only_on(record, AppView::Record, "Record");
             only_on(settings, AppView::Settings, "Settings");
         }
+    }
+
+    /// Remove one named field from a RON struct string, keeping the rest
+    /// intact: builds an app blob from before the field existed.
+    fn strip_ron_field(input: &str, field: &str) -> String {
+        let needle = format!("{field}:");
+        let Some(pos) = input.find(&needle) else {
+            return input.to_owned();
+        };
+        let bytes = input.as_bytes();
+        let mut i = pos + needle.len();
+        while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\n') {
+            i += 1;
+        }
+        let mut depth = 0_i32;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        i += 1;
+                        break;
+                    }
+                }
+                b',' if depth == 0 => break,
+                _ => {}
+            }
+            i += 1;
+        }
+        let mut end = i;
+        if input[end..].starts_with(',') {
+            end += 1;
+            if input[end..].starts_with(' ') {
+                end += 1;
+            }
+        }
+        format!("{}{}", &input[..pos], &input[end..])
+    }
+
+    #[test]
+    fn legacy_app_blob_migrates_to_one_collection_and_profile() {
+        let mut app = RivuletApp::default();
+        app.scenes.set_collection("Legacy Show");
+        app.scenes.set_profile("Legacy Profile");
+        app.scenes
+            .add(rivulet_core::Scene::new("Legacy scene".to_owned()));
+        let mut storage = MemoryStorage::default();
+        eframe::set_value(&mut storage, eframe::APP_KEY, &app);
+        let ron =
+            eframe::Storage::get_string(&storage, eframe::APP_KEY).expect("serialized app blob");
+        let legacy = strip_ron_field(&ron, "workspace");
+        assert_ne!(legacy, ron, "the legacy blob must not contain a workspace");
+        eframe::Storage::set_string(&mut storage, eframe::APP_KEY, legacy);
+
+        let restored =
+            RivuletApp::restore_from_storage(Some(&storage)).expect("legacy blob must still load");
+        assert_eq!(restored.workspace.collections().len(), 1);
+        assert_eq!(restored.workspace.profiles().len(), 1);
+        assert_eq!(restored.active_collection_name(), "Legacy Show");
+        assert_eq!(restored.active_profile_name(), "Legacy Profile");
+        assert_eq!(restored.scenes.scenes().len(), 1);
+        assert_eq!(restored.scenes.scenes()[0].name, "Legacy scene");
+        assert!(restored.scenes.undo_seq().is_none());
+        assert!(restored.workspace_warning.is_none());
+    }
+
+    #[test]
+    fn workspace_manager_operations_and_switch_guards() {
+        let mut app = RivuletApp::default();
+        app.migrate_workspace_from_legacy();
+        let first = app
+            .workspace
+            .active_collection_id()
+            .expect("first collection");
+        app.scenes
+            .add(rivulet_core::Scene::new("Scene A".to_owned()));
+        assert!(app.newest_undo_stamp().is_some());
+
+        let second = app.create_workspace_collection("Gaming");
+        assert_ne!(first, second);
+        assert_eq!(app.workspace.active_collection_id(), Some(second));
+        assert!(app.scenes.scenes().is_empty());
+        assert!(app.newest_undo_stamp().is_none());
+        assert!(app.rename_workspace_collection(Some(second), "Streaming"));
+        assert_eq!(app.active_collection_name(), "Streaming");
+        let copy = app
+            .duplicate_workspace_collection(Some(second))
+            .expect("duplicate collection");
+        assert_ne!(copy, second);
+        assert_eq!(app.workspace.collections().len(), 3);
+        assert_eq!(
+            app.workspace.collection(copy).expect("copy").name,
+            "Streaming copy"
+        );
+
+        app.scenes
+            .add(rivulet_core::Scene::new("Scene B".to_owned()));
+        assert!(app.newest_undo_stamp().is_some());
+        assert!(app.switch_collection(first));
+        assert_eq!(app.scenes.scenes().len(), 1);
+        assert_eq!(app.scenes.scenes()[0].name, "Scene A");
+        assert!(app.newest_undo_stamp().is_none());
+        assert!(app.switch_collection(second));
+        assert_eq!(app.scenes.scenes().len(), 1);
+        assert_eq!(app.scenes.scenes()[0].name, "Scene B");
+        assert!(app.newest_undo_stamp().is_none());
+
+        // Switching while an output runs is refused and reports a message.
+        let blocked = app
+            .scenes
+            .add(rivulet_core::Scene::new("Blocked".to_owned()));
+        let _ = blocked;
+        app.is_aux_recording = true;
+        assert!(!app.switch_collection(first));
+        assert_eq!(
+            app.scene_status.as_deref(),
+            Some(app.tr("workspace_switch_blocked_output"))
+        );
+        assert_eq!(app.workspace.active_collection_id(), Some(second));
+        app.is_aux_recording = false;
+
+        // Deleting the last collection is refused.
+        app.delete_workspace_collection(second);
+        app.delete_workspace_collection(copy);
+        assert_eq!(app.workspace.collections().len(), 1);
+        app.delete_workspace_collection(first);
+        assert_eq!(app.workspace.collections().len(), 1);
+        assert_eq!(
+            app.scene_status.as_deref(),
+            Some(app.tr("workspace_last_collection"))
+        );
+
+        // Profiles follow the same create/rename/duplicate/switch/delete path.
+        let p1 = app.workspace.active_profile_id().expect("first profile");
+        let p2 = app.create_workspace_profile("Recording");
+        assert_ne!(p1, p2);
+        assert_eq!(app.workspace.active_profile_id(), Some(p2));
+        assert!(app.rename_workspace_profile(Some(p2), "Streaming"));
+        assert_eq!(app.active_profile_name(), "Streaming");
+        let p3 = app
+            .duplicate_workspace_profile(Some(p2))
+            .expect("duplicate profile");
+        assert_eq!(app.workspace.profiles().len(), 3);
+        assert!(app.switch_profile(p1));
+        assert_eq!(
+            app.active_profile_name(),
+            app.workspace.profile(p1).unwrap().name
+        );
+        app.delete_workspace_profile(p2);
+        app.delete_workspace_profile(p3);
+        app.request_delete_workspace_profile(Some(p1));
+        assert!(app.pending_confirmation.is_none());
+        assert_eq!(
+            app.scene_status.as_deref(),
+            Some(app.tr("workspace_last_profile"))
+        );
+    }
+
+    #[test]
+    fn workspace_startup_repairs_broken_store_and_reports_warning() {
+        let broken: rivulet_core::WorkspaceStore = serde_json::from_str(
+            r#"{
+                "version": 99,
+                "collections": [
+                    {"id": "00000000-0000-0000-0000-000000000000", "name": ""}
+                ],
+                "profiles": [],
+                "active_collection": "11111111-1111-1111-1111-111111111111"
+            }"#,
+        )
+        .expect("broken workspace JSON deserializes with defaults");
+        let mut app = RivuletApp {
+            workspace: broken,
+            ..Default::default()
+        };
+        let mut storage = MemoryStorage::default();
+        eframe::App::save(&mut app, &mut storage);
+        let restored =
+            RivuletApp::restore_from_storage(Some(&storage)).expect("repaired workspace must load");
+        assert_eq!(
+            restored.workspace.version(),
+            rivulet_core::WORKSPACE_VERSION
+        );
+        assert_eq!(restored.workspace.collections().len(), 1);
+        assert_eq!(restored.workspace.profiles().len(), 1);
+        assert!(!restored.workspace.collections()[0].name.trim().is_empty());
+        assert_eq!(
+            restored.workspace.active_collection_id(),
+            Some(restored.workspace.collections()[0].id)
+        );
+        let warning = restored
+            .workspace_warning
+            .expect("repairs must be reported in the UI");
+        assert!(warning.contains('1') || !warning.is_empty());
+    }
+
+    #[test]
+    fn workspace_save_round_trips_multiple_entries_and_active_pair() {
+        let mut app = RivuletApp::default();
+        let first = app.workspace.active_collection_id();
+        let _ = first;
+        app.migrate_workspace_from_legacy();
+        let first = app
+            .workspace
+            .active_collection_id()
+            .expect("first collection");
+        let second = app.create_workspace_collection("Podcast");
+        app.scenes.add(rivulet_core::Scene::new("Intro".to_owned()));
+        let profile = app.create_workspace_profile("Podcast profile");
+        let mut storage = MemoryStorage::default();
+        eframe::App::save(&mut app, &mut storage);
+        let restored = RivuletApp::restore_from_storage(Some(&storage)).expect("round trip");
+        assert_eq!(restored.workspace.collections().len(), 2);
+        assert_eq!(restored.workspace.profiles().len(), 2);
+        assert_eq!(restored.workspace.active_collection_id(), Some(second));
+        assert_eq!(restored.workspace.active_profile_id(), Some(profile));
+        assert_eq!(restored.scenes.scenes().len(), 1);
+        assert_ne!(Some(first), Some(second));
+    }
+
+    #[test]
+    fn top_bar_offers_the_eight_obs_menus_and_manager_entry() {
+        use egui_kittest::kittest::Queryable;
+
+        let opened = std::sync::Arc::new(std::sync::Mutex::new(false));
+        let probe = std::sync::Arc::clone(&opened);
+        let app = RivuletApp::default();
+        let mut harness = egui_kittest::Harness::new_ui_state(
+            move |ui: &mut egui::Ui, app: &mut RivuletApp| {
+                app.draw_top_bar(ui);
+                *probe.lock().unwrap_or_else(|e| e.into_inner()) = app.workspace_manager_open;
+            },
+            app,
+        );
+        harness.set_size(egui::vec2(1024.0, 300.0));
+        harness.run();
+        harness.run();
+        for label in [
+            "File",
+            "Edit",
+            "View",
+            "Docks",
+            "Profile",
+            "Scene collection",
+            "Tools",
+            "Help",
+        ] {
+            harness.root().get_by_label(label);
+        }
+        harness.root().get_by_label("Scene collection").click();
+        harness.run();
+        harness
+            .root()
+            .get_by_label_contains("Manage scene collections")
+            .click();
+        harness.run();
+        assert!(*opened.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+
+    #[test]
+    fn menu_hotkey_hints_follow_a_rebind() {
+        let mut app = RivuletApp::default();
+        assert_eq!(app.menu_hotkey_hint("save_replay").as_deref(), Some("F12"));
+        assert!(app
+            .hotkeys
+            .set_binding_for_action("save_replay", HotkeyBinding::plain(egui::Key::F8)));
+        assert_eq!(app.menu_hotkey_hint("save_replay").as_deref(), Some("F8"));
     }
 }
 

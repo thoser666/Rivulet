@@ -1707,17 +1707,34 @@ impl RivuletApp {
         //    vertically so the chat connect/send controls never clip
         //    off-screen. ──
         ui.separator();
+        let show_chat = self.chat_dock_visible;
+        let show_alerts = self.alerts_dock_visible;
         if ui.available_width() >= STREAM_WORKSPACE_ALERTS_WIDTH {
-            ui.columns(3, |cols| {
-                self.draw_chat_dock(&mut cols[0], chat_list_height);
-                self.draw_alerts_dock(&mut cols[1], chat_list_height);
-                self.draw_stream_information_panel(&mut cols[2], colors);
-            });
+            match (show_chat, show_alerts) {
+                (true, true) => ui.columns(3, |cols| {
+                    self.draw_chat_dock(&mut cols[0], chat_list_height);
+                    self.draw_alerts_dock(&mut cols[1], chat_list_height);
+                    self.draw_stream_information_panel(&mut cols[2], colors);
+                }),
+                (true, false) => ui.columns(2, |cols| {
+                    self.draw_chat_dock(&mut cols[0], chat_list_height);
+                    self.draw_stream_information_panel(&mut cols[1], colors);
+                }),
+                (false, true) => ui.columns(2, |cols| {
+                    self.draw_alerts_dock(&mut cols[0], chat_list_height);
+                    self.draw_stream_information_panel(&mut cols[1], colors);
+                }),
+                (false, false) => self.draw_stream_information_panel(ui, colors),
+            }
         } else {
-            self.draw_chat_dock(ui, chat_list_height);
-            ui.separator();
-            self.draw_alerts_dock(ui, chat_list_height);
-            ui.separator();
+            if show_chat {
+                self.draw_chat_dock(ui, chat_list_height);
+                ui.separator();
+            }
+            if show_alerts {
+                self.draw_alerts_dock(ui, chat_list_height);
+                ui.separator();
+            }
             self.draw_stream_information_panel(ui, colors);
         }
 

@@ -298,6 +298,11 @@ pub use region::CaptureRegion;
 
 pub mod scene;
 pub use scene::{next_change_seq, Scene, SceneHierarchyError, SceneKind, SceneManager};
+pub mod workspace;
+pub use workspace::{
+    Profile, ProfilesExport, SceneCollection, WorkspaceError, WorkspaceIssue, WorkspaceStore,
+    WORKSPACE_VERSION,
+};
 
 pub mod scene_dock;
 pub use scene_dock::{
