@@ -697,6 +697,12 @@ impl SourceManager {
         true
     }
 
+    /// Drops the paste/duplicate undo and redo history (collection switch).
+    pub fn clear_history(&mut self) {
+        self.paste_undo_stack.clear();
+        self.paste_redo_stack.clear();
+    }
+
     /// Redo the most recently undone paste/duplicate.
     pub fn redo_paste(&mut self) -> bool {
         let Some(next) = self.paste_redo_stack.pop() else {

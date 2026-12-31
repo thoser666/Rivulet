@@ -13,6 +13,7 @@ mod record;
 mod scenes;
 mod settings;
 mod stream;
+mod workspace;
 
 /// A finite width for a widget that should fill the space it is given.
 ///

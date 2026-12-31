@@ -1,5 +1,28 @@
 ## [Unreleased]
 
+- feat(workspace): **scene collections and profiles have a real manager
+  (#525).** New `rivulet_core::WorkspaceStore` (`WORKSPACE_VERSION = 1`)
+  stores named scene collections (scenes, sources, transitions, scene state)
+  and profiles (named app context) with stable ids, exactly one active entry of
+  each, and create/rename/duplicate/delete/switch operations; the last
+  collection or profile cannot be deleted. Legacy `APP_KEY` blobs without a
+  workspace migrate to one collection plus one profile, broken saved entries
+  are repaired and reported, and collection/profile exports stay secret-free
+  (collection JSON is the existing scene format; profile JSON carries only id
+  and name). The Scenes view and the menu bar open the manager, show the active
+  pair near scene controls, confirm deletions, and refuse switches while an
+  output runs with a localized message; successful switches clear undo/redo
+  history. EN/DE texts, docs (`docs/scene-management.md`, `docs/ui-design.md`,
+  `docs/user-guide.md`), tests and `ci_pinning` guards are included.
+- feat(ui): **OBS-style top menu bar with live hotkey hints (#526).** The
+  in-app top bar now offers File, Edit, View, Docks, Profile, Scene collection,
+  Tools and Help on all platforms. Every item uses the same action as its View
+  button, shows honest disabled states (undo/redo without history, save replay
+  without a replay buffer, switches during an output), reads hotkey hints live
+  from the registry after rebinds, and keeps labels localized in EN/DE. The
+  sidebar, Ctrl/Cmd+1..8 shortcuts and existing View buttons stay in place;
+  docs, user guide, UI test contracts (`ui_smoke`, `ui_accessibility`) and
+  `ci_pinning` guards cover the menu structure and shared action paths.
 - fix(ci): **the PAT expiry guard reads the live token expiry and flags a
   stale recorded date.** `pat-expiry-guard.yml` now keeps the authentication
   response headers and parses GitHub's

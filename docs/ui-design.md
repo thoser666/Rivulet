@@ -204,6 +204,27 @@ The top bar and navigation use the shared translucent `theme::glass_frame()`.
   hard-coded alpha color. Component fills and text colors should derive from
   this palette or `StatusColors`; image white is only valid as a texture tint.
 - **Scene management**: keep the active collection and profile visible near scene controls. Duplication must create a fresh identity and must not implicitly bind the copy to existing scenes; provide explicit feedback for the resulting action. Collections/profiles expose named context and JSON import/export; imported state starts with empty undo/redo history, while applying profile-specific settings remains a follow-up.
+- **Menu bar (#526)**: the in-app top bar carries the OBS-style menus
+  **File, Edit, View, Docks, Profile, Scene collection, Tools, Help** on every
+  platform. Every item calls the same method or action as its View button (for
+  example Undo/Redo dispatch the shared scene history, Studio Mode uses the
+  shared setter, replay buffer and save-replay use the shared helpers), so the
+  menu can never drift from the visible controls. Disabled states are honest:
+  Undo/Redo without history, Save replay without an active replay buffer, and
+  collection/profile switches while an output runs are disabled with a reason.
+  Hotkey hints come live from the hotkey registry (`binding_for_action` /
+  `label_for`) and update after a rebind in Settings → Hotkeys. Labels are
+  localized in English and German; the menus use egui's keyboard focus and
+  screen-reader semantics, and text focus never triggers global hotkeys.
+  The sidebar, Ctrl/Cmd+1..8 view shortcuts and the existing View buttons stay
+  in place; no view is removed. Language remains a submenu under View, crash
+  reports stay under Help, and future dockable panels (#484) are the disabled
+  entries until that work lands.
+- **Profile settings follow-up (#525)**: the workspace store carries profiles
+  as named app context (id + name) today. Applying per-profile settings beyond
+  that — for example output, audio or hotkey overrides per profile — remains a
+  follow-up; the model and manager are ready for it without changing the
+  secret-free export boundary.
 - **Composition**: scene bindings own their transform, crop, visibility, lock, and z-order. Composition edits must target the binding—not the source default—so the same source can be laid out differently per scene. The Scenes view exposes these properties in a layer/source editor; its layer list shows the front layer in the top row (matching paint order), drops a dragged row in front of or behind another row based on the hovered half, and offers explicit back, backward, forward and front buttons. Native media rendering, transform copy/paste, and binding-level undo history remain follow-up work.
 - **Transitions**: expose Cut and Fade beside scene controls. Fade duration is bounded and shown in
   milliseconds; scene switches start a transition without blocking the egui frame loop. Use

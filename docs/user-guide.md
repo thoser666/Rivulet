@@ -27,6 +27,37 @@ Die Anwendung prüft beim Start auf Updates. Unter **Settings → Updates** kann
 
 ## 2. Die Navigation
 
+### Menüleiste und Tastenkürzel (#526)
+
+Oben in der App gibt es eine Menüleiste mit **Datei**, **Bearbeiten**,
+**Ansicht**, **Docks**, **Profil**, **Szenensammlung**, **Werkzeuge** und
+**Hilfe**. Jeder Eintrag ruft dieselbe Aktion wie der entsprechende Button in
+der Ansicht auf; nicht verfügbare Aktionen (z. B. Rückgängig ohne Verlauf,
+Replay speichern ohne Puffer oder Sammlungswechsel während Aufnahme/Stream)
+sind ausgegraut und nennen den Grund. Tastenkürzel-Hinweise kommen aus der
+Hotkey-Registry und aktualisieren sich sofort, wenn du in den Einstellungen
+u. a. unter Werkzeuge → Tastenkürzel neu belegst. Die Sprache bleibt als
+Untermenü unter Ansicht; Absturzberichte bleiben unter Hilfe. Seitenleiste,
+Ctrl/Cmd+1…8 und die Buttons in den Ansichten funktionieren weiter wie bisher,
+und globale Hotkeys lösen nicht aus, während ein Textfeld den Fokus hat.
+
+### Szenensammlungen und Profile (#525)
+
+Eine **Szenensammlung** enthält Szenen, Quellen, Übergänge und Szenen-Zustand;
+ein **Profil** trägt den benannten App-Kontext. Jede Sammlung und jedes Profil
+hat eine feste ID und einen Namen (Namen dürfen mehrfach vorkommen). Genau eine
+Sammlung und ein Profil sind aktiv; das aktive Paar steht direkt bei den
+Szenen-Steuerelementen. Über **Sammlungen & Profile verwalten…** in der
+Szenen-Ansicht oder die Menüs **Profil** und **Szenensammlung** kannst du
+Einträge anlegen, umbenennen, duplizieren, wechseln und löschen (mit
+Bestätigung). Die letzte Sammlung und das letzte Profil lassen sich nicht
+löschen. Ein Wechsel während Aufnahme oder Stream wird mit einer Meldung
+abgelehnt; ein erfolgreicher Wechsel startet mit leerem Undo/Redo-Verlauf.
+Exportiere eine Sammlung als JSON (ohne Stream-Schlüssel oder Tokens); Profile
+exportierst du als JSON mit ID und Name. Der OBS-Import zielt auf die
+gewählte Sammlung. Beschädigte gespeicherte Einträge werden beim Start
+repariert und gemeldet.
+
 Die linke Sidebar ist in folgende Bereiche aufgeteilt:
 
 - **Record** – Aufnahmequelle, Vorschau und Aufnahmeaktionen

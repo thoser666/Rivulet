@@ -165,3 +165,40 @@ fn screen_reader_bridge_enabled() -> bool {
 fn has_all_labels(labels: &[&str]) -> bool {
     labels.iter().all(|label| !label.trim().is_empty())
 }
+
+/// The OBS-style menu bar and the workspace manager keep semantic labels,
+/// keyboard focus through egui buttons and explicit disabled reasons instead
+/// of mouse-only or unlabelled controls.
+#[test]
+fn menu_bar_and_workspace_manager_have_accessible_semantics() {
+    let source = gui_source();
+    for needle in [
+        "self.draw_file_menu(ui);",
+        "self.draw_edit_menu(ui);",
+        "self.draw_view_menu(ui);",
+        "self.draw_docks_menu(ui);",
+        "self.draw_profile_menu(ui);",
+        "self.draw_collection_menu(ui);",
+        "self.draw_tools_menu(ui);",
+        "self.draw_help_menu(ui);",
+        "fn menu_item(",
+        ".shortcut_text(",
+        "self.tr(\"file_menu\")",
+        "self.tr(\"edit_menu\")",
+        "self.tr(\"view_menu\")",
+        "self.tr(\"docks_menu\")",
+        "self.tr(\"profile_menu\")",
+        "self.tr(\"collection_menu\")",
+        "self.tr(\"tools_menu\")",
+        "self.tr(\"help_menu\")",
+        "on_disabled_hover_text",
+        "workspace_active_pair",
+        "workspace_manager_open",
+        "workspace_switch_blocked_output",
+    ] {
+        assert!(
+            source.contains(needle),
+            "the accessible menu/manager contract must keep {needle}"
+        );
+    }
+}

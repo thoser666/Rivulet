@@ -47,16 +47,7 @@ impl RivuletApp {
             .checkbox(&mut studio_enabled, self.tr("studio_mode"))
             .changed()
         {
-            self.studio_mode
-                .set_enabled(studio_enabled, self.scenes.active());
-            self.scene_status = Some(
-                self.tr(if studio_enabled {
-                    "studio_mode_enabled"
-                } else {
-                    "studio_mode_disabled"
-                })
-                .to_string(),
-            );
+            self.set_studio_mode(studio_enabled);
         }
         if self.studio_mode.enabled() {
             let program_name = self
@@ -133,42 +124,43 @@ impl RivuletApp {
         ui.horizontal(|ui| {
             let undo_response = ui
                 .add_enabled(
-                    self.scenes.can_undo(),
+                    self.newest_undo_stamp().is_some(),
                     egui::Button::new(self.tr("scenes_undo")),
                 )
                 .on_hover_text(self.tr("scenes_undo_hint"));
             theme::paint_interaction_stroke(ui, &undo_response);
             if undo_response.clicked() {
-                self.scenes.undo();
+                self.dispatch_scene_undo();
             }
             let redo_response = ui
                 .add_enabled(
-                    self.scenes.can_redo(),
+                    self.newest_redo_stamp().is_some(),
                     egui::Button::new(self.tr("scenes_redo")),
                 )
                 .on_hover_text(self.tr("scenes_redo_hint"));
             theme::paint_interaction_stroke(ui, &redo_response);
             if redo_response.clicked() {
-                self.scenes.redo();
+                self.dispatch_scene_redo();
             }
         });
 
         ui.separator();
+        let collection_name = self.active_collection_name();
+        let profile_name = self.active_profile_name();
+        ui.label(
+            egui::RichText::new(
+                self.tr_fmt("workspace_active_pair", &[collection_name, profile_name]),
+            )
+            .strong(),
+        );
+        if let Some(warning) = &self.workspace_warning {
+            ui.colored_label(colors.warning, warning);
+        }
         ui.horizontal(|ui| {
-            ui.label(self.tr("scenes_collection"));
-            ui.text_edit_singleline(&mut self.scene_collection_input);
-            if theme::accent_button(ui, self.tr("scenes_collection")).clicked()
-                && !self.scene_collection_input.trim().is_empty()
-            {
-                self.scenes
-                    .set_collection(self.scene_collection_input.trim());
-            }
-            ui.label(self.tr("scenes_profile"));
-            ui.text_edit_singleline(&mut self.scene_profile_input);
-            if theme::accent_button(ui, self.tr("scenes_profile")).clicked()
-                && !self.scene_profile_input.trim().is_empty()
-            {
-                self.scenes.set_profile(self.scene_profile_input.trim());
+            let manage = theme::accent_button(ui, self.tr("workspace_manager_open"))
+                .on_hover_text(self.tr("workspace_manager_hint"));
+            if manage.clicked() {
+                self.open_workspace_manager();
             }
             if theme::accent_button(ui, self.tr("scenes_export")).clicked() {
                 self.export_scene_collection();
@@ -194,11 +186,6 @@ impl RivuletApp {
                 self.check_obs_import_file();
             }
         });
-        ui.label(format!(
-            "{} / {}",
-            self.scenes.collection(),
-            self.scenes.profile()
-        ));
 
         if let Some(active_id) = self.scenes.active() {
             let current = self
@@ -272,54 +259,19 @@ impl RivuletApp {
     }
 
     pub(crate) fn export_scene_collection(&mut self) {
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter("JSON", &["json"])
-            .set_file_name("rivulet-scenes.json")
-            .save_file()
-        else {
+        self.migrate_workspace_from_legacy();
+        let Some(id) = self.workspace.active_collection_id() else {
             return;
         };
-        match self
-            .scenes
-            .export_json()
-            .and_then(|json| std::fs::write(&path, json).map_err(serde_json::Error::io))
-        {
-            Ok(()) => {
-                self.scene_status =
-                    Some(self.tr_fmt("scenes_exported", &[path.display().to_string()]))
-            }
-            Err(error) => {
-                self.scene_status = Some(self.tr_fmt("scenes_export_failed", &[error.to_string()]))
-            }
-        }
+        self.export_workspace_collection_file(id);
     }
 
     pub(crate) fn import_scene_collection(&mut self) {
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter("JSON", &["json"])
-            .pick_file()
-        else {
+        self.migrate_workspace_from_legacy();
+        let Some(id) = self.workspace.active_collection_id() else {
             return;
         };
-        match std::fs::read_to_string(&path)
-            .map_err(|error| error.to_string())
-            .and_then(|json| {
-                rivulet_core::SceneManager::import_json(&json).map_err(|error| error.to_string())
-            }) {
-            Ok(manager) => {
-                self.scenes = manager;
-                // The selection names IDs of the previous collection, and a
-                // staged compound step would restore a collection that is no
-                // longer loaded.
-                self.scene_selection.clear();
-                self.scene_visible_ids.clear();
-                self.compound_undo.clear();
-                self.compound_redo.clear();
-                self.scene_status =
-                    Some(self.tr_fmt("scenes_imported", &[path.display().to_string()]));
-            }
-            Err(error) => self.scene_status = Some(self.tr_fmt("scenes_import_failed", &[error])),
-        }
+        self.import_workspace_collection_file(id);
     }
 
     /// Open the file dialog for an OBS Studio scene collection and stage the

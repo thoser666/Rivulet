@@ -704,6 +704,26 @@ impl SceneManager {
         self.record_change(before);
     }
 
+    /// Sets the collection/profile context names without an undo step.
+    ///
+    /// The workspace manager (issue #525) owns the active pair; keeping the
+    /// context in sync with a manager operation must not dirty the scene
+    /// history or create a step.
+    pub fn set_context_names(&mut self, collection: impl Into<String>, profile: impl Into<String>) {
+        self.collection = collection.into();
+        self.profile = profile.into();
+    }
+
+    /// Drops the session navigation stack and the undo/redo history.
+    ///
+    /// Used when a collection/profile switch or import replaces the live
+    /// state: the target starts with empty history.
+    pub fn clear_history(&mut self) {
+        self.history.clear();
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+    }
+
     /// Serialize the current scene collection and profile context.
     pub fn export_json(&self) -> Result<String, serde_json::Error> {
         serde_json::to_string_pretty(self)
@@ -1038,6 +1058,21 @@ mod tests {
         assert_eq!(mgr.collection(), "Default");
         assert!(mgr.redo());
         assert_eq!(mgr.collection(), "Gaming");
+    }
+
+    #[test]
+    fn set_context_names_and_clear_history_leave_no_undo_step() {
+        let mut mgr = SceneManager::new();
+        mgr.add(Scene::new("Main".to_string()));
+        let undo_before = mgr.undo_seq();
+        mgr.set_context_names("Gaming", "Streaming");
+        assert_eq!(mgr.collection(), "Gaming");
+        assert_eq!(mgr.profile(), "Streaming");
+        assert_eq!(mgr.undo_seq(), undo_before, "context names are not an edit");
+        mgr.clear_history();
+        assert!(!mgr.can_undo());
+        assert!(!mgr.can_redo());
+        assert_eq!(mgr.last_active(), None);
     }
 
     #[test]

@@ -526,6 +526,58 @@ replacing an existing one, and the failure exit codes and messages.
 No GStreamer, hardware or filesystem access is involved; the suites run in
 milliseconds.
 
+## Scene collections and profiles (#525)
+
+A production is split into two layers, matching OBS:
+
+- a **scene collection** holds scenes, source bindings, transitions and the
+  scene state (auto-switch rules and default transition);
+- a **profile** holds the named app context today. Applying profile-specific
+  settings beyond the stored context is a documented follow-up in
+  [`ui-design.md`](ui-design.md).
+
+`rivulet_core::WorkspaceStore` (`rivulet-core/src/workspace.rs`) is the
+versioned store (`WORKSPACE_VERSION = 1`). Every collection and profile has a
+stable `Uuid` plus a name; names need not be unique and every operation
+addresses entries by id. Exactly one collection and one profile are active at a
+time. Operations are create, rename, duplicate, delete and switch; deleting the
+last collection or profile is refused with a typed error. Duplicated entries
+get a fresh id and an independent copy, and undo/redo history is cleared when
+an entry is loaded or switched.
+
+The store uses `serde` with `#[serde(default)]`, so an old `APP_KEY` app blob
+without a workspace loads and is migrated into exactly one collection plus one
+profile from the existing live scene state (covered by the migration test).
+`WorkspaceStore::repair()` fixes broken saved data (empty names, nil or duplicate
+ids, missing lists, unknown or missing active ids falling back to the first
+entry) and returns the issues so the GUI can report them in a non-blocking
+warning.
+
+Exports stay secret-free and per collection:
+
+- `export_collection_json` is the existing scene-tree and transition JSON
+  (`SceneManager::export_json`); it carries no sources, stream keys or tokens.
+- `export_profiles_json` contains only `version` and each profile's `id` and
+  `name`.
+
+Stream keys and tokens stay in app settings or the OS credential store and are
+never part of the workspace store or its exports. Collection export/import
+remains per collection, and the OBS collection import targets the selected
+collection (switching first, refused while recording or streaming).
+
+The GUI manager is reachable from the Scenes view and from the Profile and
+Scene collection menus: it lists both sets, shows and marks the active pair,
+and offers create, rename, duplicate, delete (with the existing confirmation
+modal) and switch. The active collection/profile pair stays visible near the
+scene controls. Switching while recording or streaming is refused with a
+localized message; a successful switch applies the target atomically and starts
+with an empty undo/redo history. Unknown or missing ids during restore fall
+back to the first entry and are reported through the repair warning.
+
+The `ci_pinning` guard pins the manager methods and the secret-free export
+boundary, and the UI test contracts (`ui_smoke`, `ui_accessibility`) cover the
+manager surface and the active-pair display.
+
 ## Related work
 
 - [#294](https://github.com/thoser666/Rivulet/issues/294) — studio mode

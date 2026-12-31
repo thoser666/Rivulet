@@ -46,8 +46,8 @@ has a named milestone, a testable definition of done, and an issue.
 | Statistics dock | dropped frames, render and encode time, bandwidth | **delivered** — a floating dock formats the engine's recording and stream metrics (`docs/statistics.md`) | done |
 | Video filter chain on sources | colour correction, crop/pad, sharpen, LUT, chained and reorderable | chroma key only, configured in the composition panel | engine [#361](https://github.com/thoser666/Rivulet/issues/361), import [#462](https://github.com/thoser666/Rivulet/issues/462) |
 | Source groups in the sources list | groups sources in place and collapses them | OBS groups become folders that hold scenes; the sources list has no nesting | none yet |
-| Scene collection and profile manager | creates, switches, duplicates and deletes collections and profiles | name fields exist; no create/switch/duplicate/delete UI | none yet |
-| OBS-style menu bar | File, Edit, Docks, Profile, Scene Collection, Tools and Help with hotkey hints | a top bar of workspaces plus a Settings view | none yet |
+| Scene collection and profile manager | creates, switches, duplicates and deletes collections and profiles | **delivered** — versioned workspace store plus manager in Scenes and the menu bar (`docs/scene-management.md`, [#525](https://github.com/thoser666/Rivulet/issues/525)) | done |
+| OBS-style menu bar | File, Edit, Docks, Profile, Scene Collection, Tools and Help with hotkey hints | **delivered** — in-app menu bar with live hotkey hints and shared action paths (`docs/ui-design.md`, [#526](https://github.com/thoser666/Rivulet/issues/526)) | done |
 
 Delivered in the OBS switcher batch: the first-start welcome step, the import
 checklist (the differences as fix hints), the close guard while an output runs
