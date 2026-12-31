@@ -424,8 +424,10 @@ change. Do not silence the advisory or pin back to the yanked release.
   circumvents fuel consumption defeats the per-call fuel budget the plugin
   sandbox relies on. These minimums are regression-tested against the
   committed lockfile; those advisories are not silenced with an ignore entry.
-- The policy carries **one narrow ignore entry** (`RUSTSEC-2026-0724`, recorded
-  below), and no other. One day of history is still worth recording here,
+- The policy carries **no ignore entries**. One narrow entry
+  (`RUSTSEC-2026-0724`) was used while the lockfile still resolved `zbus
+  5.19.0`; it was removed with the 2026-12-31 update below. History is still
+  worth recording here,
   because an entry may be proposed again: on 2026-11-17 RustSec
   published `RUSTSEC-2026-0543`, which marks `chrono` unmaintained with "No safe
   upgrade is available". `chrono` was then a direct dependency of `rivulet-core`
@@ -509,9 +511,10 @@ change. Do not silence the advisory or pin back to the yanked release.
 - On 2026-12-26 the RustSec database published `RUSTSEC-2026-0724` (`zbus`
   stops reading from the D-Bus connection when a message carries an unknown
   header field, so any peer that can send a message can cut the program off
-  from the bus). It is patched only in `zbus >= 6.9.0`; `5.19.1` is not covered
-  by the patched range. On Linux the lockfile reached `zbus` through
-  `ashpd 0.13.13` and `xcap 0.9.8`, both of which compiled it into the build.
+  from the bus). RustSec lists `^5.19.1` and `>= 6.9.0` as patched; the
+  lockfile carried `5.19.0` at the time. On Linux the lockfile reached `zbus`
+  through `ashpd 0.13.13` and `xcap 0.9.8`, both of which compiled it into the
+  build.
   `ashpd` moves to `0.14.3` (which uses `zbus 6.9.0`) and `xcap` to `0.11.0`
   (which has no `zbus` dependency any more). Both crates declare `ashpd` with
   `default-features = false, features = ["async-io", "screencast"]`: `xcap`
@@ -526,16 +529,29 @@ change. Do not silence the advisory or pin back to the yanked release.
   Flatpak offline crate pin (`packaging/flatpak/cargo/cargo-sources.json`) move
   together.
 
-  One vulnerable copy stays in `Cargo.lock`: `zbus 5.19.0` is still resolved for
-  the Linux/BSD `accesskit_unix` tree of `accesskit_winit`, which Cargo locks
+  A second `zbus` copy stays in `Cargo.lock`: `zbus` is also resolved for the
+  Linux/BSD `accesskit_unix` tree of `accesskit_winit`, which Cargo locks
   regardless of target. It is never compiled on any shipped target:
   `rivulet-gui` enables eframe's `accesskit` feature only on non-Linux targets,
   where `accesskit_winit` uses `accesskit_macos`/`accesskit_windows` instead, and
   on Linux the feature is off, so `accesskit_unix`, `atspi` and `zbus 5` are
-  not built at all. `accesskit_unix 0.24.2` (the newest release) still requires
-  `zbus ^5.19`, so no upgrade can remove the entry yet. `deny.toml` and
-  `.cargo/audit.toml` ignore exactly `RUSTSEC-2026-0724`; the entry ends when
-  `accesskit_unix` moves to `zbus 6`.
+  not built at all. `accesskit_unix 0.21.1` still requires `zbus ^5.19`, so the
+  lockfile keeps a 5.x copy next to `ashpd`'s 6.x one. That copy moved to
+  `5.19.2` on 2026-12-31 (see the next bullet), which fixes
+  `RUSTSEC-2026-0724` and `RUSTSEC-2026-0740`; no ignore entry remains.
+- On 2026-12-31 the RustSec database published `RUSTSEC-2026-0740` (`zbus`:
+  one message can cut a program off from D-Bus or use up its memory; patched
+  in `^5.19.2` and `>= 6.10.0`) and `RUSTSEC-2026-0741` (`zvariant`:
+  untrusted data can use up memory or cause a panic; patched in `>= 5.15.2`),
+  both against the releases the lockfile then carried (`zbus 5.19.0`,
+  `zbus 6.9.0`, `zvariant 5.14.0`). `cargo update` moves `zbus` to `5.19.2`
+  (the `accesskit_unix` tree) and `6.11.1` (the `ashpd` tree) and `zvariant` to
+  `5.15.2`, with `zbus_macros`, `zbus_utils`, `zvariant_derive`,
+  `zvariant_utils`, `zocket` and `zruntime` moving along. `zbus 5.19.2` also
+  sits above the `^5.19.1` patch line of `RUSTSEC-2026-0724`, so the ignore
+  entry is removed from `deny.toml` and `.cargo/audit.toml` and no new entry
+  is added. `Cargo.lock`, `fuzz/Cargo.lock` and the Flatpak offline crate pin
+  (`packaging/flatpak/cargo/cargo-sources.json`) move together.
 - The `zstd` family is removed rather than ignored, because no upgrade can
   reach a fixed release. `RUSTSEC-2026-0391` (`zstd >= 0.14.3`),
   `RUSTSEC-2026-0398` and `RUSTSEC-2026-0403` (`zstd-safe >= 8.2.0`) and
@@ -580,11 +596,11 @@ cargo deny check --all-features
 The CI actions install and run these tools in isolated Ubuntu jobs. The lockfile
 is committed so CI and local audits resolve the same dependency versions.The GUI and capture crates disable unused optional image codecs so the yanked
 
-`core2` crate is not pulled in through AVIF support. One security advisory is
-ignored at present: `RUSTSEC-2026-0724` (`zbus 5.19.0`, unreachable on every
-shipped target, see above), in `deny.toml` and `.cargo/audit.toml`. If a future
-audit reports a new advisory, upgrade the dependency or document a bounded,
-reviewed mitigation before considering any temporary exception.
+`core2` crate is not pulled in through AVIF support. No security advisory is
+ignored at present: `deny.toml` and `.cargo/audit.toml` carry an empty `ignore`
+list (the `RUSTSEC-2026-0724` entry was removed on 2026-12-31, see above). If a
+future audit reports a new advisory, upgrade the dependency or document a
+bounded, reviewed mitigation before considering any temporary exception.
 
 The required Scorecard job runs the CLI and needs no `id-token: write`: only
 `security-events: write` for the SARIF upload sits on it. The OIDC scope lives on

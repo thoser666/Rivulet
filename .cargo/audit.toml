@@ -1,4 +1,4 @@
 # cargo-audit configuration for Rivulet.
 # Keep the ignore list narrow and every entry documented in docs/security.md.
 [advisories]
-ignore = ["RUSTSEC-2026-0724"]
+ignore = []
