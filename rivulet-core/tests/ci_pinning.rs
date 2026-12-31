@@ -568,8 +568,15 @@ fn m5_surfaces_are_pinned() {
         "GUI must wire the delete dispatch"
     );
     assert!(
-        gui.contains("\"record\", \"pause\", \"mute\", \"save_replay\", \"delete_source\"]"),
-        "Hotkeys settings must list delete_source for rebinding"
+        gui.contains("for action in [")
+            && gui.contains("\"record\",")
+            && gui.contains("\"pause\",")
+            && gui.contains("\"mute\",")
+            && gui.contains("\"save_replay\",")
+            && gui.contains("\"delete_source\",")
+            && gui.contains("\"monitor_toggle\",")
+            && gui.contains("\"monitor_cycle\","),
+        "Hotkeys settings must list every action for rebinding"
     );
     assert!(
         gui.contains("is deliberately NOT registered here"),
@@ -1314,6 +1321,94 @@ fn issue_486_advanced_audio_properties_are_pinned() {
     assert!(obs.contains("AudioPropertiesNotCarried"));
     assert!(docs.contains("Advanced audio properties (issue #486)"));
     assert!(changelog.contains("Advanced Audio Properties for routed audio sources (#486)"));
+}
+
+#[test]
+fn issue_512_audio_monitoring_hotkeys_are_pinned() {
+    let source = read("rivulet-core/src/audio_source.rs");
+    let lib = read("rivulet-core/src/lib.rs");
+    let gui = read("rivulet-gui/src/app.rs");
+    let hotkeys_docs = read("docs/hotkeys.md");
+    let routing_docs = read("docs/m6-audio-routing.md");
+    let roadmap = read("docs/obs-vision-roadmap.md");
+    let changelog = read("CHANGELOG.md");
+    let i18n = read("rivulet-core/src/i18n.rs");
+    for key in [
+        "hotkey_monitor_toggle",
+        "hotkey_monitor_cycle",
+        "hotkey_monitor_toggle_hint",
+        "hotkey_monitor_cycle_hint",
+        "hotkey_unbound",
+        "audio_monitoring_no_source",
+        "audio_monitoring_select_hint",
+    ] {
+        assert_eq!(
+            i18n.matches(&format!("\"{key}\"")).count(),
+            2,
+            "i18n key {key} must exist exactly once in EN and once in DE"
+        );
+    }
+    for needle in ["pub fn cycled", "pub fn toggled", "pub fn active_mode"] {
+        assert!(source.contains(needle), "audio_source must pin {needle}");
+    }
+    for needle in [
+        "pub fn start_audio_monitoring",
+        "pub fn stop_audio_monitoring",
+    ] {
+        assert!(lib.contains(needle), "engine must pin {needle}");
+    }
+    for needle in [
+        "fn selected_audio_source_id",
+        "fn adjust_selected_audio_monitoring",
+        "audio_monitor_last_mode",
+        "\"monitor_toggle\" => self.monitor_toggle = Some(binding),",
+        "\"monitor_cycle\" => self.monitor_cycle = Some(binding),",
+        "(\"monitor_toggle\", self.hotkeys.monitor_toggle)",
+        "(\"monitor_cycle\", self.hotkeys.monitor_cycle)",
+        "self.hotkeys.monitor_toggle.is_some_and(|b| b.pressed_in(i))",
+        "self.hotkeys.monitor_cycle.is_some_and(|b| b.pressed_in(i))",
+        "audio_monitoring_no_source",
+        "audio_monitoring_manual",
+    ] {
+        assert!(gui.contains(needle), "GUI must pin {needle}");
+    }
+    assert!(
+        gui.contains("for action in [")
+            && gui.contains("\"monitor_toggle\",")
+            && gui.contains("\"monitor_cycle\","),
+        "Hotkeys settings must list both monitoring actions for rebinding"
+    );
+    assert!(
+        gui.contains("self.selected_audio_source = Some(source.id);"),
+        "the mixer must select the audio source the hotkeys act on"
+    );
+    assert!(hotkeys_docs.contains("| `monitor_toggle`"));
+    assert!(hotkeys_docs.contains("| `monitor_cycle`"));
+    for needle in [
+        "Audio monitoring hotkeys",
+        "unbound",
+        "last active",
+        "text-input guard",
+        "scenes carry no audio-source records",
+    ] {
+        assert!(
+            hotkeys_docs.contains(needle),
+            "hotkeys doc must document {needle}"
+        );
+    }
+    for needle in [
+        "Monitoring hotkeys (issue #512)",
+        "audio_monitoring_no_source",
+        "audio_monitoring_select_hint",
+    ] {
+        assert!(
+            routing_docs.contains(needle),
+            "routing doc must document {needle}"
+        );
+    }
+    assert!(roadmap.contains("| Audio monitoring hotkeys |"));
+    assert!(roadmap.contains("**Done** — `monitor_toggle` and `monitor_cycle`"));
+    assert!(changelog.contains("audio monitoring hotkeys toggle and cycle"));
 }
 
 /// Consolidates the three backend-phase pins (issue #231 phase 3, was

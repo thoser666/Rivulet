@@ -310,16 +310,31 @@ impl RivuletApp {
             egui::Key::Num1,
             egui::Key::Space,
         ];
-        let mut binding = self.hotkeys.binding_for_action(action).unwrap_or_default();
+        let bound = self.hotkeys.binding_for_action(action);
+        let mut binding = bound.unwrap_or_default();
         let mut changed = false;
+        let action_label = self.tr(&format!("hotkey_{action}")).to_owned();
+        let action_hint = match action {
+            "monitor_toggle" => Some(self.tr("hotkey_monitor_toggle_hint").to_owned()),
+            "monitor_cycle" => Some(self.tr("hotkey_monitor_cycle_hint").to_owned()),
+            _ => None,
+        };
+        let unbound_label = self.tr("hotkey_unbound").to_owned();
         ui.horizontal(|ui| {
-            ui.label(self.tr(&format!("hotkey_{action}")));
+            let label = ui.label(action_label);
+            if let Some(hint) = action_hint {
+                label.on_hover_text(hint);
+            }
             egui::ComboBox::from_id_salt(format!("hotkey_key_{action}"))
-                .selected_text(key_name(binding.key))
+                .selected_text(if bound.is_some() {
+                    key_name(binding.key).to_owned()
+                } else {
+                    unbound_label.clone()
+                })
                 .show_ui(ui, |ui| {
                     for key in keys {
                         if ui
-                            .selectable_label(binding.key == key, key_name(key))
+                            .selectable_label(bound.is_some() && binding.key == key, key_name(key))
                             .clicked()
                         {
                             binding.key = key;
@@ -339,7 +354,12 @@ impl RivuletApp {
                 binding.shift = !binding.shift;
                 changed = true;
             }
-            ui.label(egui::RichText::new(binding.label()).weak());
+            let shown = if bound.is_some() || changed {
+                binding.label()
+            } else {
+                unbound_label
+            };
+            ui.label(egui::RichText::new(shown).weak());
         });
         if changed {
             self.hotkeys.set_binding_for_action(action, binding);
@@ -997,7 +1017,15 @@ impl RivuletApp {
             let modifier_alt = self.tr("modifier_alt");
             let modifier_shift = self.tr("modifier_shift");
             self.settings_section_header(ui, "hotkeys_section", hotkeys_section);
-            for action in ["record", "pause", "mute", "save_replay", "delete_source"] {
+            for action in [
+                "record",
+                "pause",
+                "mute",
+                "save_replay",
+                "delete_source",
+                "monitor_toggle",
+                "monitor_cycle",
+            ] {
                 self.draw_hotkey_rebind_row(ui, action);
             }
             ui.small(hotkeys_hint);

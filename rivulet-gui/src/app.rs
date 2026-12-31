@@ -646,6 +646,12 @@ struct HotkeyConfig {
     save_replay: HotkeyBinding,
     #[serde(default = "default_delete_binding")]
     delete_source: HotkeyBinding,
+    /// Per-source audio monitoring hotkeys (issue #512). `None` = unbound by
+    /// default; old configs without the fields deserialize unchanged.
+    #[serde(default)]
+    monitor_toggle: Option<HotkeyBinding>,
+    #[serde(default)]
+    monitor_cycle: Option<HotkeyBinding>,
     #[serde(default)]
     scene_hotkeys: std::collections::BTreeMap<uuid::Uuid, HotkeyBinding>,
 }
@@ -658,6 +664,8 @@ impl Default for HotkeyConfig {
             mute: HotkeyBinding::plain(egui::Key::F11),
             save_replay: HotkeyBinding::plain(egui::Key::F12),
             delete_source: HotkeyBinding::plain(egui::Key::Delete),
+            monitor_toggle: None,
+            monitor_cycle: None,
             scene_hotkeys: std::collections::BTreeMap::new(),
         }
     }
@@ -846,6 +854,8 @@ impl HotkeyConfig {
             "mute" => Some(self.mute),
             "save_replay" => Some(self.save_replay),
             "delete_source" => Some(self.delete_source),
+            "monitor_toggle" => self.monitor_toggle,
+            "monitor_cycle" => self.monitor_cycle,
             _ => None,
         }
     }
@@ -857,6 +867,8 @@ impl HotkeyConfig {
             "mute" => self.mute = binding,
             "save_replay" => self.save_replay = binding,
             "delete_source" => self.delete_source = binding,
+            "monitor_toggle" => self.monitor_toggle = Some(binding),
+            "monitor_cycle" => self.monitor_cycle = Some(binding),
             _ => return false,
         }
         true
@@ -2757,6 +2769,14 @@ pub struct RivuletApp {
     /// Filter panel: the id of the source whose filter chain is being edited.
     #[serde(skip)]
     audio_mixer_filter_source: Option<uuid::Uuid>,
+    /// The audio source selected in the Mixer; the monitoring hotkeys act on
+    /// it (issue #512). Transient, like the source selection.
+    #[serde(skip)]
+    selected_audio_source: Option<uuid::Uuid>,
+    /// Last active monitoring mode per source so `monitor_toggle` restores it
+    /// (issue #512).
+    #[serde(skip)]
+    audio_monitor_last_mode: Vec<(uuid::Uuid, AudioMonitoring)>,
     #[serde(skip)]
     audio_mixer_new_source_name: String,
     #[serde(skip)]
@@ -3401,6 +3421,8 @@ impl Default for RivuletApp {
             // until the user adds routed sources in the Mixer view.
             audio_sources: Vec::new(),
             audio_mixer_filter_source: None,
+            selected_audio_source: None,
+            audio_monitor_last_mode: Vec::new(),
             audio_mixer_new_source_name: String::new(),
             audio_mixer_new_source_kind: 0,
             audio_mixer_needs_sync: false,
@@ -3812,7 +3834,14 @@ impl RivuletApp {
                 let display_name = audio_device_strip_label(source, &self.audio_device_list());
                 #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
                 let display_name = source.name.clone();
-                ui.label(format!("{} {}", source.kind.icon(), display_name));
+                let selected = self.selected_audio_source == Some(id);
+                if ui
+                    .selectable_label(selected, format!("{} {}", source.kind.icon(), display_name))
+                    .on_hover_text(self.tr("audio_monitoring_select_hint"))
+                    .clicked()
+                {
+                    self.selected_audio_source = Some(id);
+                }
                 // Live level of the source's own capture thread, so a silent
                 // routed source is visible before a take starts.
                 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
@@ -3912,6 +3941,7 @@ impl RivuletApp {
         }
         self.audio_mixer_needs_sync = true;
         if open_filters {
+            self.selected_audio_source = Some(id);
             self.audio_mixer_filter_source = Some(id);
         }
     }
@@ -3953,6 +3983,7 @@ impl RivuletApp {
         }
         let monitor_changed = current.advanced.monitoring != advanced.monitoring
             || current.advanced.monitoring_device != advanced.monitoring_device;
+        let active_monitor_mode = advanced.monitoring.active_mode();
         if let Some(source) = self.audio_sources.iter_mut().find(|s| s.id == id) {
             source.advanced = advanced.clone();
             source.filters = filters.clone();
@@ -3964,8 +3995,77 @@ impl RivuletApp {
             self.audio_monitor_stopped.retain(|stopped| *stopped != id);
             self.audio_monitoring_manual.retain(|manual| *manual != id);
         }
+        if let Some(mode) = active_monitor_mode {
+            self.remember_audio_monitor_mode(id, mode);
+        }
         self.audio_mixer_needs_sync = true;
         true
+    }
+
+    /// Remember the last active monitoring mode of one source so
+    /// `monitor_toggle` restores it (issue #512). Only an enabled mode is
+    /// stored; `Off` keeps the previously remembered mode.
+    fn remember_audio_monitor_mode(&mut self, id: uuid::Uuid, mode: AudioMonitoring) {
+        let Some(mode) = mode.active_mode() else {
+            return;
+        };
+        self.audio_monitor_last_mode
+            .retain(|(owner, _)| *owner != id);
+        self.audio_monitor_last_mode.push((id, mode));
+    }
+
+    /// The audio source the monitoring hotkeys act on: the source selected in
+    /// the Mixer (its row or the Advanced audio dialog). A missing, stale or
+    /// non-audio selection resolves to `None`.
+    fn selected_audio_source_id(&self) -> Option<uuid::Uuid> {
+        self.selected_audio_source
+            .filter(|id| self.audio_sources.iter().any(|source| source.id == *id))
+    }
+
+    /// Apply `monitor_toggle` / `monitor_cycle` to the selected audio source
+    /// (issue #512). Reuses the #486 edit path, so the configured output
+    /// device and the existing status/error line apply, and the monitoring
+    /// sync starts or stops playback on the next frame without blocking an
+    /// active recording or stream. A missing selection is a no-op with the
+    /// Mixer status hint.
+    fn adjust_selected_audio_monitoring(&mut self, cycle: bool) -> bool {
+        let Some(id) = self.selected_audio_source_id() else {
+            self.audio_warning = Some(self.tr("audio_monitoring_no_source").to_owned());
+            return false;
+        };
+        let Some(snapshot) = self.audio_advanced_snapshot(id) else {
+            self.audio_warning = Some(self.tr("audio_monitoring_no_source").to_owned());
+            return false;
+        };
+        let current = snapshot.advanced.monitoring;
+        let last_active = self
+            .audio_monitor_last_mode
+            .iter()
+            .rev()
+            .find(|(owner, _)| *owner == id)
+            .map(|(_, mode)| *mode)
+            .unwrap_or(AudioMonitoring::MonitorAndOutput);
+        let next = if cycle {
+            current.cycled()
+        } else {
+            current.toggled(last_active)
+        };
+        if let Some(mode) = current.active_mode() {
+            self.remember_audio_monitor_mode(id, mode);
+        }
+        let mut advanced = snapshot.advanced;
+        advanced.monitoring = next;
+        let changed = self.apply_audio_advanced_edit(id, advanced, snapshot.filters, true);
+        if changed {
+            if next.is_enabled() {
+                // Run outside a session too, like the dialog's Start button.
+                self.audio_monitoring_manual.retain(|manual| *manual != id);
+                self.audio_monitoring_manual.push(id);
+            } else {
+                self.audio_monitoring_manual.retain(|manual| *manual != id);
+            }
+        }
+        changed
     }
 
     /// Revert the newest advanced audio edit of one source.
@@ -11371,6 +11471,28 @@ impl RivuletApp {
                 });
             }
         }
+        // Audio monitoring hotkeys (issue #512) work like `mute`: when bound
+        // they are also registered at the OS level. Unbound is skipped.
+        for (action, binding) in [
+            ("monitor_toggle", self.hotkeys.monitor_toggle),
+            ("monitor_cycle", self.hotkeys.monitor_cycle),
+        ] {
+            let Some(binding) = binding else {
+                continue;
+            };
+            if let Some(vk) = vk_code(binding.key) {
+                out.push(GlobalBinding {
+                    action: action.to_string(),
+                    key: KeyCode(vk),
+                    mods: ModMask(
+                        (u8::from(binding.ctrl))
+                            | (u8::from(binding.alt) << 1)
+                            | (u8::from(binding.shift) << 2)
+                            | (u8::from(binding.super_mod) << 3),
+                    ),
+                });
+            }
+        }
         // Scene hotkeys are registered too so they keep working unfocused.
         for (scene_id, binding) in &self.hotkeys.scene_hotkeys {
             if let Some(vk) = vk_code(binding.key) {
@@ -12136,6 +12258,12 @@ impl RivuletApp {
             "delete_source" => {
                 self.delete_selected_composition_source();
             }
+            "monitor_toggle" => {
+                self.adjust_selected_audio_monitoring(false);
+            }
+            "monitor_cycle" => {
+                self.adjust_selected_audio_monitoring(true);
+            }
             _ => {}
         }
     }
@@ -12429,6 +12557,11 @@ impl RivuletApp {
                     self.audio_monitor_failed.retain(|failed| *failed != id);
                     self.audio_monitor_stopped.retain(|stopped| *stopped != id);
                     self.audio_monitoring_manual.retain(|manual| *manual != id);
+                    if self.selected_audio_source == Some(id) {
+                        self.selected_audio_source = None;
+                    }
+                    self.audio_monitor_last_mode
+                        .retain(|(owner, _)| *owner != id);
                     self.scene_status = Some(self.tr_fmt("audio_source_removed", &[name]));
                 }
             }
@@ -14089,6 +14222,14 @@ impl eframe::App for RivuletApp {
                     } else {
                         self.delete_selected_composition_source();
                     }
+                }
+                // Audio monitoring hotkeys (issue #512): always behind the
+                // text-input guard so typing never toggles monitoring.
+                if self.hotkeys.monitor_toggle.is_some_and(|b| b.pressed_in(i)) {
+                    self.adjust_selected_audio_monitoring(false);
+                }
+                if self.hotkeys.monitor_cycle.is_some_and(|b| b.pressed_in(i)) {
+                    self.adjust_selected_audio_monitoring(true);
                 }
                 // Multi-select shortcuts (#366). They sit behind the same
                 // text-input guard as the other scene keys, so `Ctrl+A`, `Esc`
@@ -19397,6 +19538,165 @@ mod tests {
         );
     }
 
+    // ── audio monitoring hotkeys (issue #512) ───────────────────
+
+    fn app_with_selected_audio_source(mode: AudioMonitoring) -> (RivuletApp, uuid::Uuid) {
+        let mut app = RivuletApp::default();
+        let mut source = AudioSource::new(
+            "Mic",
+            "default_input",
+            rivulet_core::AudioSourceKind::InputDevice,
+        );
+        source.advanced.monitoring = mode;
+        let id = app.engine.add_audio_source(source.clone());
+        app.audio_sources.push(source);
+        app.selected_audio_source = Some(id);
+        (app, id)
+    }
+
+    #[test]
+    fn monitor_hotkeys_are_unbound_by_default_and_migrate_legacy_configs() {
+        let mut hotkeys = HotkeyConfig::default();
+        assert!(hotkeys.monitor_toggle.is_none());
+        assert!(hotkeys.monitor_cycle.is_none());
+        assert!(hotkeys.binding_for_action("monitor_toggle").is_none());
+        assert!(hotkeys.binding_for_action("monitor_cycle").is_none());
+
+        // Configs saved before the fields existed load unchanged.
+        let json = serde_json::to_string(&hotkeys).expect("serialize hotkeys");
+        let restored: HotkeyConfig = serde_json::from_str(&json).expect("deserialize hotkeys");
+        assert!(restored.monitor_toggle.is_none());
+        assert!(restored.monitor_cycle.is_none());
+        let mut legacy = serde_json::to_value(&hotkeys).expect("serialize hotkeys");
+        let object = legacy.as_object_mut().expect("hotkey config object");
+        object.remove("monitor_toggle");
+        object.remove("monitor_cycle");
+        let migrated: HotkeyConfig =
+            serde_json::from_value(legacy).expect("deserialize legacy hotkeys");
+        assert!(migrated.monitor_toggle.is_none());
+        assert!(migrated.monitor_cycle.is_none());
+        assert_eq!(migrated.record, hotkeys.record);
+        assert_eq!(migrated.delete_source, hotkeys.delete_source);
+
+        // Rebinding persists across a restart.
+        let toggle = HotkeyBinding {
+            key: egui::Key::F7,
+            ctrl: true,
+            alt: false,
+            shift: false,
+            super_mod: false,
+        };
+        let cycle = HotkeyBinding::plain(egui::Key::F8);
+        assert!(hotkeys.set_binding_for_action("monitor_toggle", toggle));
+        assert!(hotkeys.set_binding_for_action("monitor_cycle", cycle));
+        assert_eq!(hotkeys.binding_for_action("monitor_toggle"), Some(toggle));
+        assert_eq!(hotkeys.binding_for_action("monitor_cycle"), Some(cycle));
+        assert_eq!(hotkeys.label_for("monitor_toggle"), "Ctrl+F7");
+        assert_eq!(hotkeys.label_for("monitor_cycle"), "F8");
+        let json = serde_json::to_string(&hotkeys).expect("serialize hotkeys");
+        let restored: HotkeyConfig = serde_json::from_str(&json).expect("deserialize hotkeys");
+        assert_eq!(restored.monitor_toggle, Some(toggle));
+        assert_eq!(restored.monitor_cycle, Some(cycle));
+    }
+
+    #[test]
+    fn bound_monitor_hotkeys_join_the_global_bindings() {
+        let mut app = RivuletApp::default();
+        assert_eq!(
+            app.current_global_bindings().len(),
+            4,
+            "unbound monitor actions must not register at the OS level"
+        );
+        app.hotkeys
+            .set_binding_for_action("monitor_toggle", HotkeyBinding::plain(egui::Key::F7));
+        app.hotkeys
+            .set_binding_for_action("monitor_cycle", HotkeyBinding::plain(egui::Key::F8));
+        let bindings = app.current_global_bindings();
+        assert_eq!(bindings.len(), 6);
+        assert!(bindings
+            .iter()
+            .any(|b| b.action == "monitor_toggle" && b.key == KeyCode(0x76)));
+        assert!(bindings
+            .iter()
+            .any(|b| b.action == "monitor_cycle" && b.key == KeyCode(0x77)));
+    }
+
+    #[test]
+    fn monitor_toggle_switches_the_selected_audio_source_and_remembers_the_mode() {
+        let (mut app, id) = app_with_selected_audio_source(AudioMonitoring::Off);
+        app.dispatch_hotkey_action("monitor_toggle");
+        assert_eq!(
+            app.audio_sources[0].advanced.monitoring,
+            AudioMonitoring::MonitorAndOutput
+        );
+        assert_eq!(
+            app.engine.audio_sources()[0].advanced.monitoring,
+            AudioMonitoring::MonitorAndOutput
+        );
+        assert!(
+            app.audio_monitoring_manual.contains(&id),
+            "enabling monitoring starts playback outside a session too"
+        );
+        app.dispatch_hotkey_action("monitor_toggle");
+        assert_eq!(
+            app.audio_sources[0].advanced.monitoring,
+            AudioMonitoring::Off
+        );
+        assert!(!app.audio_monitoring_manual.contains(&id));
+
+        // The last active mode is restored after switching back on.
+        let (mut app, _) = app_with_selected_audio_source(AudioMonitoring::MonitorOnly);
+        app.dispatch_hotkey_action("monitor_toggle");
+        assert_eq!(
+            app.audio_sources[0].advanced.monitoring,
+            AudioMonitoring::Off
+        );
+        app.dispatch_hotkey_action("monitor_toggle");
+        assert_eq!(
+            app.audio_sources[0].advanced.monitoring,
+            AudioMonitoring::MonitorOnly
+        );
+
+        // Removing the selected source clears the selection.
+        let selected = app.selected_audio_source.expect("selected source");
+        app.remove_audio_source(selected);
+        app.confirm_pending_confirmation();
+        assert_eq!(app.selected_audio_source, None);
+    }
+
+    #[test]
+    fn monitor_cycle_walks_off_only_output_and_back() {
+        let (mut app, _) = app_with_selected_audio_source(AudioMonitoring::Off);
+        for expected in [
+            AudioMonitoring::MonitorOnly,
+            AudioMonitoring::MonitorAndOutput,
+            AudioMonitoring::Off,
+        ] {
+            app.dispatch_hotkey_action("monitor_cycle");
+            assert_eq!(app.audio_sources[0].advanced.monitoring, expected);
+            assert_eq!(app.engine.audio_sources()[0].advanced.monitoring, expected);
+        }
+    }
+
+    #[test]
+    fn monitor_hotkeys_without_selection_or_non_audio_are_safe_noops() {
+        let mut app = RivuletApp::default();
+        let hint = app.tr("audio_monitoring_no_source").to_owned();
+        app.dispatch_hotkey_action("monitor_toggle");
+        assert_eq!(app.audio_warning.as_deref(), Some(hint.as_str()));
+        app.dispatch_hotkey_action("monitor_cycle");
+        assert_eq!(app.audio_warning.as_deref(), Some(hint.as_str()));
+
+        // A selection that names no audio source (stale or non-audio) is a
+        // safe no-op as well and leaves the hint visible.
+        app.audio_warning = None;
+        app.selected_audio_source = Some(uuid::Uuid::new_v4());
+        app.dispatch_hotkey_action("monitor_toggle");
+        assert_eq!(app.audio_warning.as_deref(), Some(hint.as_str()));
+        assert!(app.audio_monitor_last_mode.is_empty());
+        assert!(app.audio_sources.is_empty());
+    }
+
     #[test]
     fn scene_device_picker_lists_webcam_game_and_monitor_devices() {
         let mut app = RivuletApp::default();
@@ -19952,7 +20252,15 @@ mod tests {
         // Delete keeps working for ordinary text editing.
         let source = gui_source();
         assert!(
-            source.contains("\"record\", \"pause\", \"mute\", \"save_replay\", \"delete_source\"]")
+            source.contains("for action in [")
+                && source.contains("\"record\",")
+                && source.contains("\"pause\",")
+                && source.contains("\"mute\",")
+                && source.contains("\"save_replay\",")
+                && source.contains("\"delete_source\",")
+                && source.contains("\"monitor_toggle\",")
+                && source.contains("\"monitor_cycle\","),
+            "the Settings hotkey list must include every rebindable action"
         );
         let in_app_delete = source
             .find("self.hotkeys.delete_source.pressed_in(i)")

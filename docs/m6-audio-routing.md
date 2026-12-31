@@ -348,6 +348,15 @@ Every audio source carries an `AudioAdvanced` block and an ordered filter chain:
   remove, add, gain/EQ values). Edits go through a per-source undo/redo stack
   in `RivuletApp`, and `sync_audio_monitoring` starts/stops monitoring for an
   active session, a manual start, or stops it after a failure/user stop.
+- **Monitoring hotkeys (issue #512):** `monitor_toggle` and `monitor_cycle` in
+  the hotkey registry (unbound by default, rebindable in Settings → Hotkeys)
+  act on the audio source selected in the Mixer. Toggle switches off or back to
+  the last active monitoring mode (`AudioMonitoring::toggled`), cycle walks
+  off → monitor only → monitor and output → off (`AudioMonitoring::cycled`).
+  The dispatch reuses the #486 edit path and `audio_monitoring_manual`, so the
+  configured device and the existing error/status line apply and a missing or
+  stale selection is a no-op with the Mixer hint. Both stay behind the
+  text-input guard and never block an active recording or stream.
 - **Persistence and OBS:** `AudioAdvanced` and `AudioFilterConfig.order` use
   `#[serde(default)]`, so existing `audio_routing_v1` configs load unchanged.
   The OBS importer reports `sync`, `monitoring_type` and `balance` as
@@ -379,6 +388,8 @@ Every audio source carries an `AudioAdvanced` block and an ordered filter chain:
 | `audio_monitoring_running` | Monitoring active | Monitoring aktiv |
 | `audio_monitoring_stopped` | Monitoring stopped | Monitoring gestoppt |
 | `audio_monitoring_error` | Monitoring unavailable: {0} | Monitoring nicht verfügbar: {0} |
+| `audio_monitoring_no_source` | Select an audio source in the Mixer first. | Wähle zuerst eine Audio-Quelle im Mixer aus. |
+| `audio_monitoring_select_hint` | Select this audio source for the monitoring hotkeys | Diese Audio-Quelle für die Monitoring-Tastenkürzel auswählen |
 | `audio_filter_chain` | Filter chain | Filterkette |
 | `audio_filter_add` | Add filter | Filter hinzufügen |
 | `audio_filter_move_up` | Move up | Nach oben |

@@ -388,7 +388,17 @@ impl RivuletApp {
                 ui.strong("");
                 ui.end_row();
                 for source in self.audio_sources.clone() {
-                    ui.label(format!("{} {}", source.kind.icon(), source.name));
+                    let selected = self.selected_audio_source == Some(source.id);
+                    if ui
+                        .selectable_label(
+                            selected,
+                            format!("{} {}", source.kind.icon(), source.name),
+                        )
+                        .on_hover_text(self.tr("audio_monitoring_select_hint"))
+                        .clicked()
+                    {
+                        self.selected_audio_source = Some(source.id);
+                    }
                     self.draw_audio_source_strip(ui, &source, true);
                     let remove_label = self.tr("audio_source_remove");
                     if theme::icon_button(ui, "🗑")
@@ -402,6 +412,13 @@ impl RivuletApp {
             });
         if let Some(id) = remove_id {
             self.remove_audio_source(id);
+        }
+        // The monitoring status/error line from `sync_audio_monitoring` and
+        // the monitoring hotkeys (issue #512); Linux already shows it in the
+        // legacy panel above.
+        #[cfg(not(target_os = "linux"))]
+        if let Some(warning) = &self.audio_warning {
+            ui.colored_label(ui.visuals().warn_fg_color, warning);
         }
         self.draw_audio_source_filter_panel(ui);
     }
