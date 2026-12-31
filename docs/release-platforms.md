@@ -338,10 +338,24 @@ determinism. Both release runs consume the same recipe
 rebuild of the same commit implies a reproducible release build.
 
 A pair that cannot be compared is **not comparable**, not a pass: a differing
-target, `rustc`, `cargo`, GStreamer version, commit, `SOURCE_DATE_EPOCH`, remap
-destination or linker argument fails the job and names the field. A different
-compiler legitimately produces different bytes; calling that either
-"reproducible" or "diverged" would both be wrong.
+target, `rustc`, `cargo`, GStreamer version, MSVC toolset, Windows SDK, commit,
+`SOURCE_DATE_EPOCH`, remap destination or linker argument fails the job and
+names the field. A different compiler legitimately produces different bytes;
+calling that either "reproducible" or "diverged" would both be wrong.
+
+The Windows toolchain is a moving target on hosted runners: the runner image
+changes the MSVC toolset and the Windows SDK independently of this repository,
+and two such images linked the same commit into different executables
+([#459](https://github.com/thoser666/Rivulet/issues/459)). Measured on two
+`windows-latest` rebuild runs of one commit, the runner image moved from
+`20261103.298.1` to `20261116.315.1` and the VC runtime from `14.51.36247` to
+`14.52.37029` while the Windows SDK stayed `10.0.26100.0`, Rust, GStreamer and
+the remap/linker inputs matched, and all three Windows executables diverged.
+The fingerprint therefore records the installed MSVC toolset
+(`VC\Tools\MSVC\<version>`, via `vswhere -latest`) and the highest Windows SDK
+under the Kits `Lib` directory; both are `null` off Windows. A skew between
+the two rebuild runs is reported as `not-comparable` and names the field. Byte
+identity across a toolset change would require a pinned build container.
 
 The job runs in parallel to the GitHub release and is deliberately **not** part
 of its `needs`: the alpha channel publishes on every qualifying `develop` push,
@@ -358,6 +372,7 @@ workflow run.
 | timestamps | `SOURCE_DATE_EPOCH` = the commit timestamp | a build script that embeds a date must see a property of the source, not of the runner's clock |
 | Windows PE header | `-C link-arg=/Brepro -C link-arg=/DEBUG:NONE` | MSVC's linker defaults to a wall-clock `TimeDateStamp` and a PDB signature that changes on every link |
 | Windows version resource | `rivulet-gui/build.rs` writes the `.rc` itself, in a fixed field order | `winres::WindowsResource::new()` + `set_icon` keeps the version strings in a `HashMap` and writes them in iteration order, which is randomized per process |
+| Windows toolchain (compared, not normalized) | MSVC toolset and Windows SDK versions are recorded and compared | hosted runners move them between images, and a new MSVC toolset links different bytes; a skew is `not-comparable` instead of a false divergence |
 | Windows path spelling | POSIX paths from Git Bash are translated with `cygpath`, on Windows runners only | rustc embeds the native spelling (`D:\a\...`), so a remap against `/d/a/...` matches nothing and the build silently stays non-reproducible. Gating on the runner OS rather than on `cygpath` existing is load-bearing: Git Bash ships `cygpath` on every Windows runner, and translating the Linux half of the self-test turned `/home/runner/...` into `C:\Program Files\Git\home\...` |
 
 Measured while building this job (Windows workstation, rustc 1.99.1): two builds

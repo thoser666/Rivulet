@@ -1,5 +1,34 @@
 ## [Unreleased]
 
+- fix(ci): **the reproducible-build comparison records the MSVC toolset and the
+  Windows SDK and reports a skew as `not-comparable` (#459).** Two rebuilds of
+  one commit on different `windows-latest` images produced different Windows
+  executables while every recorded build input matched: the runner image moved
+  the VC runtime from `14.51.36247` to `14.52.37029`, and the new MSVC linker
+  produced different bytes. `scripts/reproducible-build.py` now probes the
+  installed MSVC toolset (`VC\Tools\MSVC\<version>`, via `vswhere -latest`)
+  and the highest Windows SDK under the Kits `Lib` directory, records both on
+  Windows (`null` elsewhere) and compares them. A difference exits 2 and names
+  the field instead of reporting a payload divergence; a matching toolset
+  stays comparable. The self-test covers a toolset skew, an SDK skew, a
+  matching pair and the numeric version ordering. `docs/release-platforms.md`
+  documents the two inputs.
+- fix(deps): **`zbus` and `zvariant` move past `RUSTSEC-2026-0740` and
+  `RUSTSEC-2026-0741`, so the `Security` check is green again.** RustSec
+  published `RUSTSEC-2026-0740` (`zbus`: one message can cut a program off
+  from D-Bus or use up its memory; patched in `^5.19.2` and `>= 6.10.0`) and
+  `RUSTSEC-2026-0741` (`zvariant`: untrusted data can use up memory or cause a
+  panic; patched from `5.15.2`). The lockfile carried `zbus 5.19.0`,
+  `zbus 6.9.0` and `zvariant 5.14.0`. `Cargo.lock` now resolves `zbus 5.19.2`
+  (the Linux/BSD `accesskit_unix` tree, above the `5.19.1` patch line of
+  `RUSTSEC-2026-0724`), `zbus 6.11.1` (the `ashpd` tree) and `zvariant 5.15.2`,
+  with `zbus_macros`, `zbus_utils`, `zvariant_derive`, `zvariant_utils`,
+  `zocket` and `zruntime` moving along. `zbus 5.19.2` fixes
+  `RUSTSEC-2026-0724` too, so the single ignore entry is removed: `deny.toml`
+  and `.cargo/audit.toml` now carry an empty ignore list, and no new ignore
+  entry was added. `Cargo.lock`, `fuzz/Cargo.lock` and the Flatpak offline
+  crate pin (`packaging/flatpak/cargo/cargo-sources.json`) move together;
+  `docs/security.md` records the advisory details and patched bands.
 - fix(ci): **the PAT expiry guard reads the live token expiry and flags a
   stale recorded date.** `pat-expiry-guard.yml` now keeps the authentication
   response headers and parses GitHub's
