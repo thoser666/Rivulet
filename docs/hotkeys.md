@@ -13,6 +13,8 @@ working while the app is unfocused.
 | `mute`            | `F11`    | Mute / unmute capture audio     |
 | `save_replay`     | `F12`    | Save the replay buffer as clip  |
 | `delete_source`   | `Delete` | Delete the selected source/scene item (locked sources are kept) |
+| `monitor_toggle`  | — (unbound) | Toggle monitoring of the selected audio source (off ↔ last active mode) |
+| `monitor_cycle`   | — (unbound) | Cycle monitoring of the selected audio source (off → monitor only → monitor and output → off) |
 | Scene hotkeys     | —        | Switch to a scene (assigned per scene) |
 
 ## Rebinding
@@ -51,6 +53,25 @@ from the next frame and survive a restart.
   all of them stay behind the text-input guard, and `Ctrl`/`Cmd+F` focuses the
   search box wherever the dock is drawn. See
   [`scene-management.md`](scene-management.md#multi-select-and-bulk-actions).
+
+- **Audio monitoring hotkeys (`monitor_toggle`, `monitor_cycle`).** Both actions
+  ship unbound and are rebindable in **Settings → Hotkeys**. They act on the
+  audio source selected in the Mixer (click the source name, or open its
+  **Advanced audio** dialog); scenes carry no audio-source records, so the
+  selection lives in the Mixer rather than in a scene item. Toggle switches
+  monitoring off or back to the last active monitoring mode (default: monitor
+  and output); cycle walks off → monitor only → monitor and output → off. With
+  no selection (or a stale/non-audio selection) the action is a no-op and shows
+  the Mixer status line instead. Both actions stay behind the text-input guard
+  and never fire while a text field is focused; when bound they are registered
+  at the OS level like `mute`. They reuse the #486 monitoring lifecycle: a
+  missing or failed device keeps monitoring off and shows the existing
+  `Monitoring unavailable: …` line, and starting or stopping monitoring never
+  blocks an active recording or stream. Monitoring stays local playback only;
+  no device name or audio leaves the machine. New EN/DE keys:
+  `hotkey_monitor_toggle`, `hotkey_monitor_cycle`, `hotkey_monitor_toggle_hint`,
+  `hotkey_monitor_cycle_hint`, `hotkey_unbound`,
+  `audio_monitoring_no_source`, `audio_monitoring_select_hint`.
 
 ## Platform matrix (honest)
 

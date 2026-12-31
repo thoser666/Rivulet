@@ -94,6 +94,40 @@ impl AudioMonitoring {
             Self::MonitorAndOutput => "audio_monitoring_and_output",
         }
     }
+
+    /// Rememberable active mode: `Some(self)` when the mode plays local
+    /// monitoring audio, `None` for [`Self::Off`]. Used by the monitoring
+    /// hotkeys to restore the last active mode (issue #512).
+    pub fn active_mode(self) -> Option<Self> {
+        self.is_enabled().then_some(self)
+    }
+
+    /// The next mode in the monitoring cycle (issue #512):
+    /// `Off -> MonitorOnly -> MonitorAndOutput -> Off`.
+    pub fn cycled(self) -> Self {
+        match self {
+            Self::Off => Self::MonitorOnly,
+            Self::MonitorOnly => Self::MonitorAndOutput,
+            Self::MonitorAndOutput => Self::Off,
+        }
+    }
+
+    /// Toggle between `Off` and the last active monitoring mode (issue #512).
+    ///
+    /// An enabled mode switches monitoring off. From `Off`, `last_active`
+    /// restores [`Self::MonitorOnly`] or [`Self::MonitorAndOutput`]; an `Off`
+    /// or unknown `last_active` falls back to the OBS default
+    /// [`Self::MonitorAndOutput`].
+    pub fn toggled(self, last_active: Self) -> Self {
+        if self.is_enabled() {
+            Self::Off
+        } else {
+            match last_active {
+                Self::MonitorOnly => Self::MonitorOnly,
+                _ => Self::MonitorAndOutput,
+            }
+        }
+    }
 }
 
 /// Advanced per-source audio properties (issue #486).
@@ -1972,6 +2006,54 @@ mod tests {
             Locale::De.tr(AudioMonitoring::Off.label_key()),
             "audio_monitoring_off"
         );
+    }
+
+    #[test]
+    fn monitoring_cycle_order_is_off_only_and_output() {
+        assert_eq!(AudioMonitoring::Off.cycled(), AudioMonitoring::MonitorOnly);
+        assert_eq!(
+            AudioMonitoring::MonitorOnly.cycled(),
+            AudioMonitoring::MonitorAndOutput
+        );
+        assert_eq!(
+            AudioMonitoring::MonitorAndOutput.cycled(),
+            AudioMonitoring::Off
+        );
+        assert_eq!(
+            AudioMonitoring::Off.cycled().cycled().cycled(),
+            AudioMonitoring::Off,
+            "three cycle steps must return to the start"
+        );
+    }
+
+    #[test]
+    fn monitoring_toggle_restores_the_last_active_mode() {
+        assert_eq!(
+            AudioMonitoring::Off.toggled(AudioMonitoring::MonitorAndOutput),
+            AudioMonitoring::MonitorAndOutput
+        );
+        assert_eq!(
+            AudioMonitoring::Off.toggled(AudioMonitoring::MonitorOnly),
+            AudioMonitoring::MonitorOnly
+        );
+        assert_eq!(
+            AudioMonitoring::Off.toggled(AudioMonitoring::Off),
+            AudioMonitoring::MonitorAndOutput,
+            "no remembered mode falls back to monitor and output"
+        );
+        assert_eq!(
+            AudioMonitoring::MonitorAndOutput.toggled(AudioMonitoring::MonitorOnly),
+            AudioMonitoring::Off
+        );
+        assert_eq!(
+            AudioMonitoring::MonitorOnly.toggled(AudioMonitoring::MonitorOnly),
+            AudioMonitoring::Off
+        );
+        assert_eq!(
+            AudioMonitoring::MonitorOnly.active_mode(),
+            Some(AudioMonitoring::MonitorOnly)
+        );
+        assert_eq!(AudioMonitoring::Off.active_mode(), None);
     }
 
     #[test]

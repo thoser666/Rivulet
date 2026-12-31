@@ -1,5 +1,23 @@
 ## [Unreleased]
 
+- feat(audio): **audio monitoring hotkeys toggle and cycle per-source
+  monitoring (#512).** The hotkey registry gains `monitor_toggle` and
+  `monitor_cycle` for the audio source selected in the Mixer (click the
+  source name or open its **Advanced audio** dialog; scenes carry no
+  audio-source records). Both actions are unbound by default, rebindable in
+  **Settings → Hotkeys**, and persisted in `HotkeyConfig` with
+  `#[serde(default)]`, so old configs load unchanged. `monitor_toggle`
+  switches monitoring off or back to the last active monitoring mode (default:
+  monitor and output); `monitor_cycle` walks off → monitor only → monitor and
+  output → off. A missing or stale/non-audio selection is a no-op with the
+  Mixer status hint. Both actions stay behind the text-input guard and, when
+  bound, join the OS-level bindings like `mute`. They reuse the #486
+  monitoring lifecycle: a missing or failed device keeps monitoring off and
+  shows the existing `Monitoring unavailable: …` line, and starting or
+  stopping playback never blocks an active recording or stream. Monitoring
+  stays local playback only. New EN/DE i18n keys and tooltips,
+  `docs/hotkeys.md`, `docs/m6-audio-routing.md`, the roadmap row and a
+  `ci_pinning` guard are included.
 - fix(ci): **the PAT expiry guard reads the live token expiry and flags a
   stale recorded date.** `pat-expiry-guard.yml` now keeps the authentication
   response headers and parses GitHub's

@@ -325,6 +325,17 @@ impl Locale {
                 ("hotkey_mute", "Mute/Unmute audio"),
                 ("hotkey_save_replay", "Save replay"),
                 ("hotkey_delete_source", "Delete selected source"),
+                ("hotkey_monitor_toggle", "Toggle monitoring of selected audio source"),
+                ("hotkey_monitor_cycle", "Cycle monitoring mode of selected audio source"),
+                ("hotkey_unbound", "Unbound"),
+                (
+                    "hotkey_monitor_toggle_hint",
+                    "Switches monitoring off, or back to the last active monitoring mode. Needs a selected audio source in the Mixer.",
+                ),
+                (
+                    "hotkey_monitor_cycle_hint",
+                    "Cycles the selected audio source: off → monitor only → monitor and output → off.",
+                ),
                 ("hotkeys_section", "Hotkeys"),
                 ("hotkeys_hint", "Rebind in-app hotkeys. On Windows the action hotkeys also work while the app is unfocused; destructive actions (delete) stay in-app."),
                 ("modifier_ctrl", "Ctrl"),
@@ -517,6 +528,14 @@ impl Locale {
                 ("audio_monitoring_error", "Monitoring unavailable: {0}"),
                 ("audio_monitoring_start", "Start monitoring"),
                 ("audio_monitoring_stop", "Stop monitoring"),
+                (
+                    "audio_monitoring_no_source",
+                    "Select an audio source in the Mixer first.",
+                ),
+                (
+                    "audio_monitoring_select_hint",
+                    "Select this audio source for the monitoring hotkeys",
+                ),
                 ("audio_pan", "Pan / Balance"),
                 ("audio_filter_chain", "Filter chain"),
                 ("audio_filter_add", "Add filter"),
@@ -1540,6 +1559,23 @@ Discord Rich Presence. Never includes stream keys, URLs, paths or window titles.
                 ("hotkey_mute", "Audio stummschalten"),
                 ("hotkey_save_replay", "Replay speichern"),
                 ("hotkey_delete_source", "Ausgewählte Quelle löschen"),
+                (
+                    "hotkey_monitor_toggle",
+                    "Monitoring der ausgewählten Audio-Quelle umschalten",
+                ),
+                (
+                    "hotkey_monitor_cycle",
+                    "Monitoring-Modus der ausgewählten Audio-Quelle durchschalten",
+                ),
+                ("hotkey_unbound", "Nicht belegt"),
+                (
+                    "hotkey_monitor_toggle_hint",
+                    "Schaltet das Monitoring aus oder zurück auf den zuletzt aktiven Monitoring-Modus. Braucht eine im Mixer ausgewählte Audio-Quelle.",
+                ),
+                (
+                    "hotkey_monitor_cycle_hint",
+                    "Schaltet die ausgewählte Audio-Quelle durch: aus → nur abhören → abhören und ausgeben → aus.",
+                ),
                 ("hotkeys_section", "Tastenkürzel"),
                 ("hotkeys_hint", "In-App-Tastenkürzel umbelegen. Unter Windows funktionieren die Aktions-Kürzel auch, wenn die App nicht fokussiert ist; zerstörende Aktionen (löschen) bleiben in-app."),
                 ("modifier_ctrl", "Strg"),
@@ -1732,6 +1768,14 @@ Discord Rich Presence. Never includes stream keys, URLs, paths or window titles.
                 ("audio_monitoring_error", "Monitoring nicht verfügbar: {0}"),
                 ("audio_monitoring_start", "Monitoring starten"),
                 ("audio_monitoring_stop", "Monitoring stoppen"),
+                (
+                    "audio_monitoring_no_source",
+                    "Wähle zuerst eine Audio-Quelle im Mixer aus.",
+                ),
+                (
+                    "audio_monitoring_select_hint",
+                    "Diese Audio-Quelle für die Monitoring-Tastenkürzel auswählen",
+                ),
                 ("audio_pan", "Panorama / Balance"),
                 ("audio_filter_chain", "Filterkette"),
                 ("audio_filter_add", "Filter hinzufügen"),
