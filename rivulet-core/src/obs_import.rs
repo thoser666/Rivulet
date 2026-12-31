@@ -19,6 +19,11 @@
 //! | `pos`, `rot`, `bounds`, `crop_*`, `visible`, `locked` | [`crate::Transform`], [`crate::Crop`], binding flags |
 //! | Source type | [`crate::SourceKind`] for the types in [`source_kind`]; unknown plugin types become [`crate::SourceKind::Placeholder`] with their OBS type |
 //! | `device_id` / `window` / `monitor` | [`crate::Source::device_id`] |
+//! | OBS `chroma_key_filter` / `chroma_key_filter_v2` | [`crate::Source::chroma_key`] (enabled, colour, similarity, smoothness, spill reduction) |
+//! | `volume` / `muted` on audio sources | [`crate::AudioSource`] payload in [`crate::Source::audio`] |
+//! | `volume` / `muted` on media sources | [`crate::MediaSource`] payload in [`crate::Source::media`] |
+//! | Any other OBS filter | Not carried; reported per filter as [`ObsImportNote::FilterNotCarried`] with its OBS id |
+//! | `volume` / `muted` on other source kinds | Not carried when non-default; reported as [`ObsImportNote::PayloadNotCarried`] |
 //!
 //! OBS stores the base canvas a collection was authored on: OBS 31+ writes it as
 //! the top-level `resolution`, the canvas every saved `pos` and `bounds` is in
@@ -63,8 +68,10 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::audio_source::{AudioSource, AudioSourceKind};
+use crate::media_source::MediaSource;
 use crate::scene::{Scene, SceneManager};
-use crate::source::{Crop, Source, SourceKind, SourceManager, Transform};
+use crate::source::{ChromaKey, Crop, Source, SourceKind, SourceManager, Transform};
 
 /// The OBS source id of a scene container.
 const OBS_SCENE: &str = "scene";
@@ -101,6 +108,17 @@ pub enum ObsImportNote {
         source: String,
         /// The settings key that held the payload (`url`, `file`, `text`, ...).
         field: String,
+    },
+    /// An OBS filter Rivulet has no counterpart for, or an additional filter
+    /// beyond the single chroma-key slot. The filter is not applied; the
+    /// report names it by its OBS name and type id.
+    FilterNotCarried {
+        /// The OBS source the filter belongs to.
+        source: String,
+        /// The filter name shown in OBS.
+        filter: String,
+        /// The OBS filter type id (`color_filter_v2`, ...).
+        obs_id: String,
     },
     /// The collection was authored on a different base canvas than Rivulet's
     /// 1920x1080 program canvas, so every position and size was scaled.
@@ -174,7 +192,9 @@ impl ObsImportNote {
                 "obs_check_hint_add_source"
             }
             Self::PlaceholderSource { .. } => "obs_check_hint_replace_placeholder",
-            Self::PayloadNotCarried { .. } => "obs_check_hint_recreate_effect",
+            Self::PayloadNotCarried { .. } | Self::FilterNotCarried { .. } => {
+                "obs_check_hint_recreate_effect"
+            }
             Self::CanvasRescaled { .. } | Self::ScaleNotConverted { .. } => {
                 "obs_check_hint_check_layout"
             }
@@ -201,6 +221,13 @@ impl ObsImportNote {
             }
             Self::PayloadNotCarried { source, field } => format!(
                 "{source:?}: OBS setting {field:?} has no counterpart in a Rivulet source (not carried)"
+            ),
+            Self::FilterNotCarried {
+                source,
+                filter,
+                obs_id,
+            } => format!(
+                "{source:?}: OBS filter {filter:?} ({obs_id:?}) has no Rivulet counterpart (not carried)"
             ),
             Self::CanvasRescaled {
                 from_width,
@@ -815,6 +842,51 @@ struct RawSource {
     id: String,
     #[serde(default)]
     settings: RawSettings,
+    /// Per-source video/audio filters, in OBS order.
+    #[serde(default)]
+    filters: Vec<RawFilter>,
+    /// OBS keeps the linear source volume next to `settings`, not inside it.
+    #[serde(default)]
+    volume: Option<f32>,
+    /// OBS source mute flag, next to `settings`.
+    #[serde(default)]
+    muted: Option<bool>,
+}
+
+/// One entry of an OBS source's `filters` array.
+#[derive(Debug, Default, Deserialize)]
+struct RawFilter {
+    /// Display name shown in OBS.
+    #[serde(default)]
+    name: String,
+    /// OBS filter type id (`chroma_key_filter_v2`, `color_filter_v2`, ...).
+    #[serde(default)]
+    id: String,
+    /// Whether OBS applies the filter.
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default)]
+    settings: RawFilterSettings,
+}
+
+/// Filter settings this mapper reads (chroma key only).
+#[derive(Debug, Default, Deserialize)]
+struct RawFilterSettings {
+    /// `green`, `blue`, `magenta` or `custom`; OBS defaults to `green`.
+    #[serde(default)]
+    key_color_type: Option<String>,
+    /// Packed OBS colour (`0xAABBGGRR`), used for `custom`.
+    #[serde(default)]
+    key_color: Option<i64>,
+    /// OBS similarity slider, 1..=1000.
+    #[serde(default)]
+    similarity: Option<f32>,
+    /// OBS smoothness slider, 1..=1000.
+    #[serde(default)]
+    smoothness: Option<f32>,
+    /// OBS spill-reduction slider, 1..=1000.
+    #[serde(default)]
+    spill: Option<f32>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1209,12 +1281,6 @@ fn build(raw: RawCollection) -> ObsImport {
             });
             continue;
         }
-        if let Some(field) = payload_field(&raw_source.settings) {
-            report.notes.push(ObsImportNote::PayloadNotCarried {
-                source: raw_source.name.clone(),
-                field: field.to_string(),
-            });
-        }
         let kind = match source_kind(&raw_source.id) {
             Some(kind) => kind,
             None => {
@@ -1226,6 +1292,18 @@ fn build(raw: RawCollection) -> ObsImport {
                 SourceKind::placeholder(raw_source.id.clone())
             }
         };
+        if let Some(field) = payload_field(&raw_source.settings) {
+            // A media source's file path lands in its `MediaSource` payload.
+            let media_path_carried = kind == SourceKind::Media
+                && matches!(field, "file" | "local_file" | "input_file")
+                && media_path(&raw_source.settings).is_some();
+            if !media_path_carried {
+                report.notes.push(ObsImportNote::PayloadNotCarried {
+                    source: raw_source.name.clone(),
+                    field: field.to_string(),
+                });
+            }
+        }
         let audio_fields = audio_property_fields(&raw_source.settings);
         if !audio_fields.is_empty() {
             report.notes.push(ObsImportNote::AudioPropertiesNotCarried {
@@ -1236,6 +1314,49 @@ fn build(raw: RawCollection) -> ObsImport {
         let mut source = Source::new(raw_source.name.clone(), kind);
         if let Some(device) = device_id(&raw_source.settings) {
             source.device_id = device;
+        }
+        let mut chroma_mapped = false;
+        for filter in &raw_source.filters {
+            if is_chroma_key_filter(&filter.id) && !chroma_mapped {
+                source.chroma_key = chroma_key_from_filter(filter);
+                chroma_mapped = true;
+            } else {
+                let filter_name = if filter.name.trim().is_empty() {
+                    filter.id.clone()
+                } else {
+                    filter.name.clone()
+                };
+                report.notes.push(ObsImportNote::FilterNotCarried {
+                    source: raw_source.name.clone(),
+                    filter: filter_name,
+                    obs_id: filter.id.clone(),
+                });
+            }
+        }
+        match &source.kind {
+            SourceKind::Audio => {
+                source.audio = Some(audio_payload(raw_source, source.id, &source.device_id));
+            }
+            SourceKind::Media => {
+                source.media = Some(media_payload(raw_source));
+            }
+            _ => {
+                if raw_source
+                    .volume
+                    .is_some_and(|volume| (volume - 1.0).abs() > 0.001)
+                {
+                    report.notes.push(ObsImportNote::PayloadNotCarried {
+                        source: raw_source.name.clone(),
+                        field: "volume".to_string(),
+                    });
+                }
+                if raw_source.muted.unwrap_or(false) {
+                    report.notes.push(ObsImportNote::PayloadNotCarried {
+                        source: raw_source.name.clone(),
+                        field: "muted".to_string(),
+                    });
+                }
+            }
         }
         let id = sources.add_source(source);
         source_ids
@@ -1334,6 +1455,120 @@ fn build(raw: RawCollection) -> ObsImport {
         sources,
         report,
     }
+}
+
+/// Whether an OBS filter id is the chroma key filter (v1 or v2).
+fn is_chroma_key_filter(obs_id: &str) -> bool {
+    matches!(obs_id, "chroma_key_filter" | "chroma_key_filter_v2")
+}
+
+/// Map an OBS chroma-key filter onto [`ChromaKey`].
+///
+/// OBS stores similarity, smoothness and spill as sliders from 1 to 1000 and
+/// writes the key colour as a preset (`key_color_type`) or a packed
+/// `0xAABBGGRR` integer (`key_color`). The enabled flag is carried as-is, so a
+/// disabled OBS filter still lands with its configured values.
+fn chroma_key_from_filter(filter: &RawFilter) -> ChromaKey {
+    let settings = &filter.settings;
+    ChromaKey {
+        enabled: filter.enabled,
+        color: obs_key_color(settings),
+        similarity: obs_fraction(settings.similarity, 0.4),
+        smoothness: obs_fraction(settings.smoothness, 0.08),
+        spill_reduction: obs_fraction(settings.spill, 0.1),
+    }
+}
+
+/// The RGB key colour an OBS chroma-key filter targets.
+///
+/// The preset colours are the ones OBS substitutes in its filter update: green
+/// `[0, 255, 0]`, blue `[0, 153, 255]` (packed `0x0099FF`) and magenta
+/// `[255, 0, 255]`. Custom keys unpack `0xAABBGGRR`, red in the low byte.
+fn obs_key_color(settings: &RawFilterSettings) -> [u8; 3] {
+    match settings.key_color_type.as_deref().unwrap_or("green") {
+        "green" => [0, 255, 0],
+        "blue" => [0, 153, 255],
+        "magenta" => [255, 0, 255],
+        _ => {
+            let packed = settings.key_color.unwrap_or(0x00FF00) as u32;
+            [
+                (packed & 0xFF) as u8,
+                ((packed >> 8) & 0xFF) as u8,
+                ((packed >> 16) & 0xFF) as u8,
+            ]
+        }
+    }
+}
+
+/// Convert an OBS 1..=1000 slider value into Rivulet's `0.0..=1.0` range.
+fn obs_fraction(value: Option<f32>, default: f32) -> f32 {
+    match value {
+        Some(value) if value.is_finite() => (value / 1000.0).clamp(0.0, 1.0),
+        _ => default,
+    }
+}
+
+/// The file path of an OBS media source, if it names one.
+fn media_path(settings: &RawSettings) -> Option<&str> {
+    [
+        settings.local_file.as_deref(),
+        settings.file.as_deref(),
+        settings.input_file.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|value| !value.is_empty())
+}
+
+/// The Rivulet audio-source kind for an OBS audio capture type.
+fn audio_source_kind(obs_id: &str) -> AudioSourceKind {
+    if obs_id == "wasapi_process_output_capture" {
+        AudioSourceKind::Application
+    } else if obs_id.contains("output_capture") {
+        AudioSourceKind::OutputDevice
+    } else {
+        AudioSourceKind::InputDevice
+    }
+}
+
+/// The linear OBS source volume, sanitized. OBS omits it when audio is off.
+fn source_volume(raw_source: &RawSource) -> f32 {
+    raw_source
+        .volume
+        .filter(|volume| volume.is_finite())
+        .unwrap_or(1.0)
+        .max(0.0)
+}
+
+/// Build the [`AudioSource`] payload for an OBS audio source.
+fn audio_payload(raw_source: &RawSource, source_id: Uuid, device_id: &str) -> AudioSource {
+    let mut audio = AudioSource::new(
+        raw_source.name.clone(),
+        device_id.to_string(),
+        audio_source_kind(&raw_source.id),
+    );
+    audio.id = source_id;
+    audio.volume = source_volume(raw_source).clamp(0.0, 2.0);
+    audio.muted = raw_source.muted.unwrap_or(false);
+    audio
+}
+
+/// Build the [`MediaSource`] payload for an OBS media source.
+///
+/// OBS stores volume on the source record, not inside the media settings; the
+/// file path is carried when the collection names one, and the payload still
+/// exists without a path so volume and mute are never lost.
+fn media_payload(raw_source: &RawSource) -> MediaSource {
+    let path = media_path(&raw_source.settings);
+    let mut media = path.and_then(MediaSource::new).unwrap_or_default();
+    if let Some(path) = path {
+        if media.path.as_os_str().is_empty() {
+            media.path = PathBuf::from(path);
+        }
+    }
+    media.volume = source_volume(raw_source).clamp(0.0, 1.0);
+    media.muted = raw_source.muted.unwrap_or(false);
+    media
 }
 
 /// OBS audio properties present on a source's settings, in stable order.
@@ -1515,6 +1750,11 @@ mod obs_checklist_tests {
             ObsImportNote::PayloadNotCarried {
                 source: "Overlay".to_string(),
                 field: "url".to_string(),
+            },
+            ObsImportNote::FilterNotCarried {
+                source: "Cam".to_string(),
+                filter: "Colour".to_string(),
+                obs_id: "color_filter_v2".to_string(),
             },
             ObsImportNote::AudioPropertiesNotCarried {
                 source: "Mic".to_string(),

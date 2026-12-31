@@ -9510,6 +9510,7 @@ fn obs_import_surface_is_pinned() {
         "PlaceholderSource",
         "UnsupportedSource",
         "PayloadNotCarried",
+        "FilterNotCarried",
         "CanvasRescaled",
         "ScaleNotConverted",
         "SceneOrderDerived",
@@ -9562,6 +9563,30 @@ fn obs_import_surface_is_pinned() {
         "the importer must prefer absolute bounds over relative scale"
     );
 
+    // Issue #462: OBS chroma key, volume and mute must stay carried, and every
+    // filter without a counterpart must stay reported by its OBS id.
+    for needle in [
+        "pub audio: Option<AudioSource>",
+        "pub media: Option<MediaSource>",
+    ] {
+        assert!(
+            source_model.contains(needle),
+            "Source must carry the OBS audio/media payloads: {needle}"
+        );
+    }
+    for needle in [
+        "chroma_key_from_filter",
+        "FilterNotCarried",
+        "obs_key_color(settings)",
+        "audio_payload(raw_source",
+        "media_payload(raw_source)",
+    ] {
+        assert!(
+            mapper.contains(needle),
+            "obs_import.rs must pin the OBS filter and volume mapping: {needle}"
+        );
+    }
+
     let core_lib = read("rivulet-core/src/lib.rs");
     for needle in ["pub mod obs_import;", "ObsImportNote", "import_collection"] {
         assert!(
@@ -9613,6 +9638,9 @@ fn obs_import_surface_is_pinned() {
         "fn two_unknown_types_with_the_same_name_keep_their_own_obs_type",
         "fn a_source_without_an_obs_type_is_still_skipped_and_reported",
         "fn a_group_that_contains_itself_is_cut_off_and_reported",
+        "fn obs_chroma_key_filter_maps_all_fields_and_the_disabled_case",
+        "fn obs_unknown_filters_are_reported_per_filter_with_their_obs_id",
+        "fn obs_volume_and_mute_land_in_audio_and_media_payloads_other_kinds_report_them",
     ] {
         assert!(
             core_tests.contains(needle),
@@ -9635,6 +9663,10 @@ fn obs_import_surface_is_pinned() {
         "atomic",
         "SourceKind::Placeholder { obs_id }",
         "ObsImportNote::PlaceholderSource",
+        "Source::chroma_key",
+        "ObsImportNote::FilterNotCarried",
+        "Source::audio",
+        "Source::media",
     ] {
         assert!(
             spec.contains(fragment),
@@ -9646,10 +9678,18 @@ fn obs_import_surface_is_pinned() {
         migration.contains("Placeholder { obs_id }") && migration.contains("obs_id()"),
         "api-migration.md must document the placeholder source-surface change"
     );
+    assert!(
+        migration.contains("audio: Option<AudioSource>") && migration.contains("FilterNotCarried"),
+        "api-migration.md must document the OBS import payload change (#462)"
+    );
     let overview = read("docs/api-overview.md");
     assert!(
         overview.contains("Source-surface change in this line (#461)"),
         "api-overview.md must explain the placeholder source-surface change"
+    );
+    assert!(
+        overview.contains("OBS import payload change in this line (#462)"),
+        "api-overview.md must explain the OBS import payload change (#462)"
     );
     let m7 = read("docs/m7-automation.md");
     assert!(
@@ -9665,6 +9705,10 @@ fn obs_import_surface_is_pinned() {
     assert!(
         changelog.contains("#367"),
         "CHANGELOG must record the OBS import"
+    );
+    assert!(
+        changelog.contains("#462"),
+        "CHANGELOG must record the OBS filter and volume/mute import (#462)"
     );
     assert!(
         changelog.contains("#461"),

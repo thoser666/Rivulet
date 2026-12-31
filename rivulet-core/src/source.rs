@@ -10,7 +10,9 @@
 //! pasting the same clipboard content twice yields identical scene state
 //! (scriptable, test-pinned).
 
+use crate::audio_source::AudioSource;
 use crate::browser_source::BrowserSource;
+use crate::media_source::MediaSource;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -333,6 +335,16 @@ pub struct Source {
     /// template until their first tick.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub browser: Option<BrowserSource>,
+    /// Audio payload of a [`SourceKind::Audio`] source: device, volume, mute
+    /// and filter chain. `None` on every other kind and on audio sources
+    /// created before per-source payloads existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio: Option<AudioSource>,
+    /// Media payload of a [`SourceKind::Media`] source: file, playback mode,
+    /// volume and mute. `None` on every other kind and on media sources
+    /// created before per-source payloads existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media: Option<MediaSource>,
 }
 
 impl Source {
@@ -349,6 +361,8 @@ impl Source {
             chroma_key: ChromaKey::default(),
             device_id: String::new(),
             browser: None,
+            audio: None,
+            media: None,
         }
     }
 

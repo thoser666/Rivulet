@@ -1,5 +1,17 @@
 ## [Unreleased]
 
+- feat(obs-import): **OBS Chroma Key filters and source volume/mute survive the
+  import.** `chroma_key_filter` and `chroma_key_filter_v2` map all five fields
+  onto `Source::chroma_key` (enabled, key colour, similarity, smoothness, spill
+  reduction); OBS `volume`/`muted` land in the new `AudioSource`/`MediaSource`
+  payloads (`Source::audio`, `Source::media`) for audio and media sources, and
+  non-default volume/mute on other kinds is reported as `PayloadNotCarried`.
+  Every unsupported filter - including a second chroma key - is reported per
+  filter as `FilterNotCarried` with its OBS id, so nothing is dropped silently.
+  Fixtures cover enabled/disabled chroma keys, unsupported filters, a muted
+  0.5-volume audio source and other-kind reporting; the `docs/scene-management.md`
+  mapping table, `docs/api-migration.md` and the `ci_pinning` guard are updated
+  (#462).
 - fix(deps): **`zbus` and `zvariant` move past `RUSTSEC-2026-0740` and
   `RUSTSEC-2026-0741`, so the `Security` check is green again.** RustSec
   published `RUSTSEC-2026-0740` (`zbus`: one message can cut a program off

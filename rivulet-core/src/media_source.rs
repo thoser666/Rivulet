@@ -1,8 +1,9 @@
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::Duration;
 
 /// Supported media file types for playback.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MediaType {
     /// Video file (MP4, MKV, WebM, AVI, MOV).
     Video,
@@ -37,7 +38,7 @@ impl MediaType {
 }
 
 /// Playback mode for media sources.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum PlaybackMode {
     /// Play once and stop.
     #[default]
@@ -63,7 +64,7 @@ impl PlaybackMode {
 ///
 /// Supports playback modes (once, loop, freeze), speed control, volume,
 /// and restart-on-scene-entry behavior.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MediaSource {
     /// Path to the media file.
     pub path: PathBuf,

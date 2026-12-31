@@ -244,6 +244,17 @@ are recorded in the *Applied migrations* table of
 [`api-migration.md`](api-migration.md); `SourceKind::placeholder` is the
 migration path for consumers that construct or match the new kind.
 
+## OBS import payload change in this line (#462)
+
+The OBS importer now carries chroma-key filters and volume/mute: `Source`
+gained the optional `audio: Option<AudioSource>` and `media: Option<MediaSource>`
+payloads, `MediaSource`, `MediaType` and `PlaybackMode` gained serde derives,
+and `ObsImportNote` gained `FilterNotCarried { source, filter, obs_id }` for
+filters without a counterpart. The module-level export table above is unchanged;
+the additions are recorded in the *Applied migrations* table of
+[`api-migration.md`](api-migration.md), and `Source::new` remains the migration
+path for consumers constructing sources.
+
 ## Scope and limitations
 
 This overview reports the shape of the surface, not its quality. It says that a
